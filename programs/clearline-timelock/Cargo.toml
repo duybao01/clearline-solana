@@ -1,0 +1,11 @@
+[package]
+name = "clearline-timelock"
+version = "0.1.0"
+edition = "2021"
+description = "ClearLine 2-PDA Timelock & Exact-Candle Resolution Controller for PREDICT pm-AMM"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.1.0"

@@ -1,0 +1,46 @@
+name: Build and Deploy ClearLine Timelock Controller (Devnet)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Agave Solana CLI (v2.1.21)
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v2.1.21/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: |
+          solana --version
+          cargo build-sbf --version
+
+      - name: Build clearline-timelock SBF program
+        run: |
+          cargo build-sbf --manifest-path programs/clearline-timelock/Cargo.toml
+          ls -lh programs/clearline-timelock/target/deploy/clearline_timelock.so
+
+      - name: Deploy to Solana Devnet ($0 Devnet SOL only)
+        env:
+          DEVNET_DEPLOYER_KEYPAIR: ${{ secrets.DEVNET_DEPLOYER_KEYPAIR }}
+          CLEARLINE_PROGRAM_KEYPAIR: ${{ secrets.CLEARLINE_PROGRAM_KEYPAIR }}
+        run: |
+          printf '%s' "$DEVNET_DEPLOYER_KEYPAIR" > /tmp/deployer.json
+          printf '%s' "$CLEARLINE_PROGRAM_KEYPAIR" > /tmp/program.json
+          chmod 600 /tmp/deployer.json /tmp/program.json
+          solana config set --url https://api.devnet.solana.com
+          solana balance /tmp/deployer.json
+          solana program deploy \
+            --url https://api.devnet.solana.com \
+            --keypair /tmp/deployer.json \
+            --program-id /tmp/program.json \
+            --commitment confirmed \
+            programs/clearline-timelock/target/deploy/clearline_timelock.so
+          PROGRAM_ID=$(solana-keygen pubkey /tmp/program.json)
+          solana program show "$PROGRAM_ID" --url https://api.devnet.solana.com
+          rm -f /tmp/deployer.json /tmp/program.json
