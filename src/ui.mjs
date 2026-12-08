@@ -2720,7 +2720,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + (Number.isFinite(evalMaxLoss) ? evalMaxLoss.toFixed(4) : "?") + ") — click Re-Evaluate Live before signing."
         );
       }
-      const evalMinExpPct = Math.round(Number(c.minExposureRatio ?? 0) * 10000) / 100;
+      const evalMinExpPct = Number((Number(c.minExposureRatio ?? 0) * 100).toFixed(4));
       const visMinRaw = ($("inMinExp")?.value || "").trim();
       const visMin = visMinRaw === "" ? NaN : Number(visMinRaw);
       if (!Number.isFinite(visMin) || Math.abs(visMin - evalMinExpPct) > 1e-4) {
@@ -2750,7 +2750,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const tsEligible = Boolean(currentData?.decision?.twoStrikeLadder?.bestCandidate?.eligible);
       let abFormFresh = true;
       let abFormErr = "";
-      try { assertEvaluatedRiskFormFresh({ checkTopSlippage: false }); } catch (e) { abFormFresh = false; abFormErr = e?.message || "Re-evaluate first"; }
+      try { assertEvaluatedRiskFormFresh({ checkTopSlippage: true }); } catch (e) { abFormFresh = false; abFormErr = e?.message || "Re-evaluate first"; }
       let tsFormFresh = true;
       let tsFormErr = "";
       try { assertEvaluatedRiskFormFresh({ checkTopSlippage: true }); } catch (e) { tsFormFresh = false; tsFormErr = e?.message || "Re-evaluate first"; }
@@ -2893,6 +2893,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const origPoolStr = $("inAtomicPool").value;
       const origSpendStr = $("inAtomicSpend").value;
       const origSlipStr = $("inAtomicSlip").value;
+      const origTopSlipStr = $("inSlippage").value;
       const origMaxLossStr = $("inMaxLoss").value;
       const origMinExpStr = $("inMinExp").value;
       const trimBaseLots = Number(origLotsStr);
@@ -2920,7 +2921,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           throw new Error("Turn off What-If Stress Test to run Atomic Blend against a REAL on-chain Phoenix position.");
         }
         if (signLive) {
-          assertEvaluatedRiskFormFresh({ checkTopSlippage: false });
+          assertEvaluatedRiskFormFresh({ checkTopSlippage: true });
         }
         const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
         const signer = signLive ? connectedMainnetWallet?.pubkey : evalWallet;
@@ -3066,6 +3067,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               || $("inAtomicPool").value !== origPoolStr
               || $("inAtomicSpend").value !== origSpendStr
               || $("inAtomicSlip").value !== origSlipStr
+              || $("inSlippage").value !== origTopSlipStr
               || $("inMaxLoss").value !== origMaxLossStr
               || $("inMinExp").value !== origMinExpStr
             ) {
