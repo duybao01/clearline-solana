@@ -1804,8 +1804,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const coverStrat = dec.strategies.cover?.scenarios || [];
         const pinCov = coverStrat.find((r) => r.id === "pin_risk");
         const payCov = coverStrat.find((r) => r.id === "payout_boundary");
-        const pinCostStr = pinCov ? (" (" + (pinCov.coverNetMusdc >= 0 ? "+" : "") + "$" + pinCov.coverNetMusdc.toFixed(2) + " net)") : "";
-        const payNetStr = payCov ? (" (" + (payCov.coverNetMusdc >= 0 ? "+" : "") + "$" + payCov.coverNetMusdc.toFixed(2) + " net)") : "";
+        const pinCostStr = pinCov ? (" (" + fmtSigned(pinCov.coverNetMusdc, 2) + " net)") : "";
+        const payNetStr = payCov ? (" (" + fmtSigned(payCov.coverNetMusdc, 2) + " net)") : "";
         cliffStripHtml =
           '<div class="cliff-strip">'
           + '<span style="color:var(--amber);"><span class="cliff-dot open"></span>PIN $' + pinPt.price.toFixed(2) + ' → $0 cover' + escHtml(pinCostStr) + '</span>'
