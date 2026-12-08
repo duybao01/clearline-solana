@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   decodeBase64,
   decodeMarketAccount,
@@ -452,22 +452,89 @@ async function main() {
     `2strike=(${twoStrikePrep.json?.wireBytesLength}B, CU=${twoStrikeSim?.unitsConsumed}, pmSucc=${twoStrikeSim?.pmAmmSuccessCount}, usdc=${twoStrikeSim?.postStateDiff?.usdcDeltaUi}, legs=${JSON.stringify(twoStrikeSim?.postStateDiff?.legs?.map((l) => l.sharesDeltaUi))}), accrue=(CU=${accrueProbeRes.json?.unitsConsumed}, yesDelta=+${accrueProbeRes.json?.accrualDelta?.yesDistributedDeltaRaw})`,
   );
 
-  // V2 Relay Hardening: verify Mainnet relay blocks out-of-bounds fault-injection Phoenix ticks (403)
-  let badPhxRelayStatus = 0;
-  if (ab24578Prep.json?.messageBase64) {
-    const rawMsg = Buffer.from(ab24578Prep.json.messageBase64, "base64");
-    const fakeSigned = Buffer.concat([Buffer.from([1]), Buffer.alloc(64, 7), rawMsg]).toString("base64");
+  // V2 Relay & Simulation Tamper Matrix: test real Ed25519-signed out-of-bounds ticks, non-ReduceOnly, partial-fill IOC, and malformed accrue JSON!
+  const tamperKp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const tamperPub = new PublicKey(new Uint8Array(await crypto.subtle.exportKey("raw", tamperKp.publicKey))).toBase58();
+  const [tamperPassPrep, tamperOobPrep, badAccrueRes] = await Promise.all([
+    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: tamperPub, subaccountIndex: 0, marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2, slippageBps: 200, trimBaseLots: 10, phoenixSide: 1, simulationFault: "none" }),
+    }).then((r) => r.json()),
+    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: tamperPub, subaccountIndex: 0, marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2, slippageBps: 200, trimBaseLots: 10, phoenixSide: 1, simulationFault: "phoenix_ioc_abort_24578" }),
+    }).then((r) => r.json()),
+    fetch(`${targetUrl}/api/pm-amm/accrue-probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{",
+    }),
+  ]);
+
+  const signMsgToWireB64 = async (msgBytes) => {
+    const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", tamperKp.privateKey, msgBytes));
+    const wire = new Uint8Array(1 + 64 + msgBytes.length);
+    wire[0] = 1;
+    wire.set(sig, 1);
+    wire.set(msgBytes, 65);
+    return Buffer.from(wire).toString("base64");
+  };
+
+  let oobRelayStatus = 0, oobRelayMsg = "";
+  let nonReduceRelayStatus = 0, nonReduceSimStatus = 0;
+  let partialFillRelayStatus = 0, partialFillSimStatus = 0;
+
+  if (tamperOobPrep?.messageBase64) {
+    const oobWire = await signMsgToWireB64(Buffer.from(tamperOobPrep.messageBase64, "base64"));
     const r = await fetch(`${targetUrl}/api/rpc/mainnet`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [fakeSigned, { encoding: "base64" }] }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [oobWire, { encoding: "base64" }] }),
     });
-    badPhxRelayStatus = r.status;
+    oobRelayStatus = r.status;
+    oobRelayMsg = (await r.json()).error?.message || "";
   }
+  if (tamperPassPrep?.messageBase64) {
+    const baseMsg = new Uint8Array(Buffer.from(tamperPassPrep.messageBase64, "base64"));
+    let phxOff = -1;
+    for (let i = 0; i <= baseMsg.length - 65; i++) {
+      if (baseMsg[i] === 90 && baseMsg[i + 1] === 118 && baseMsg[i + 2] === 192 && baseMsg[i + 3] === 252) {
+        phxOff = i;
+        break;
+      }
+    }
+    if (phxOff > 0) {
+      // Variant 1: strip ReduceOnly (128 -> 0)
+      const msgNoReduce = new Uint8Array(baseMsg);
+      msgNoReduce[phxOff + 63] = 0;
+      const wireNoReduce = await signMsgToWireB64(msgNoReduce);
+      const [rRelay1, rSim1] = await Promise.all([
+        fetch(`${targetUrl}/api/rpc/mainnet`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [wireNoReduce, { encoding: "base64" }] }) }),
+        fetch(`${targetUrl}/api/swap/simulate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: Buffer.from(msgNoReduce).toString("base64") }) }),
+      ]);
+      nonReduceRelayStatus = rRelay1.status;
+      nonReduceSimStatus = rSim1.status;
+
+      // Variant 2: weaken minBaseLotsToFill (10 -> 1)
+      const msgPartial = new Uint8Array(baseMsg);
+      msgPartial[phxOff + 28] = 1;
+      const wirePartial = await signMsgToWireB64(msgPartial);
+      const [rRelay2, rSim2] = await Promise.all([
+        fetch(`${targetUrl}/api/rpc/mainnet`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [wirePartial, { encoding: "base64" }] }) }),
+        fetch(`${targetUrl}/api/swap/simulate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: Buffer.from(msgPartial).toString("base64") }) }),
+      ]);
+      partialFillRelayStatus = rRelay2.status;
+      partialFillSimStatus = rSim2.status;
+    }
+  }
+  const oobReasonOk = /above allowed ceiling|below allowed floor/i.test(oobRelayMsg);
+  const sub99999HasQuant = Array.isArray(decSolMissingSub?.decision?.pmAmmQuantEdge?.poolComparisons) && decSolMissingSub.decision.pmAmmQuantEdge.poolComparisons.length === 5;
   record(
-    "V2 Security: Mainnet Relay Blocks Fault-Injected / Unverified Phoenix Blend Wire TX (403)",
-    badPhxRelayStatus === 403,
-    `faultedPhoenixBlendRelay -> HTTP ${badPhxRelayStatus}`,
+    "V2 Security: Full Relay + Simulate Tamper Matrix (Signed OOB Ticks, Non-ReduceOnly, Partial-Fill IOC, Bad Accrue JSON)",
+    oobRelayStatus === 403 && oobReasonOk && nonReduceRelayStatus === 403 && nonReduceSimStatus === 400 && partialFillRelayStatus === 403 && partialFillSimStatus === 400 && badAccrueRes.status === 400 && sub99999HasQuant,
+    `oobSignedRelay=${oobRelayStatus}(priceGuard=${oobReasonOk}), nonReduce=(relay:${nonReduceRelayStatus},sim:${nonReduceSimStatus}), partialFill=(relay:${partialFillRelayStatus},sim:${partialFillSimStatus}), badAccrue=${badAccrueRes.status}, sub99999Quant=${sub99999HasQuant}`,
   );
 
   // 4. Independent Solana Devnet RPC Verification of Markets + Short Lifecycle Receipts

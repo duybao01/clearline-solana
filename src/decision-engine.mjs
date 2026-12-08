@@ -1085,6 +1085,16 @@ export function evaluateLadderDecision({
     return { mkt, dec, isTradable };
   });
 
+  // Market-only quantitative edge (independent of whether the pasted wallet has an open Phoenix position)
+  const quantDir = trader?.side === "SHORT" ? "usdcToYes" : "usdcToNo";
+  const pmAmmQuantEdge = computePmAmmQuantEdge({
+    ladderMarkets,
+    nowTs,
+    direction: quantDir,
+    slippageBps,
+    benchmarkSpendUsdc: 5,
+  });
+
   // If trader is FLAT, subaccount missing, or missing market data, pick tradable ATM / preferred pool and return cleanly
   if (evals[0].dec.status !== "OK") {
     const tradableFallback = evals.filter((e) => e.isTradable);
@@ -1100,6 +1110,7 @@ export function evaluateLadderDecision({
         ladderMode: true,
         autoBestStrikeUsd: null,
         sharedLadderBounds: null,
+        pmAmmQuantEdge,
         ladderComparison: evals.map(({ mkt, isTradable }) => ({
           key: mkt.key,
           marketPda: mkt.marketPda,
@@ -1246,14 +1257,6 @@ export function evaluateLadderDecision({
     tickSizeUsd,
   });
 
-  const pmAmmQuantEdge = computePmAmmQuantEdge({
-    ladderMarkets,
-    nowTs,
-    direction: chosen.dec.baseline.coverDirection,
-    slippageBps,
-    benchmarkSpendUsdc: 5,
-  });
-
   const atomicBlendPlan = buildAtomicBlendPlan({
     trader,
     orderbook,
@@ -1333,7 +1336,7 @@ export function evaluateTwoStrikeConvexLadder({
       round6(S0),
       round6(sharedBounds.favPrice),
       round6(sharedBounds.farAdversePrice),
-      ...(sharedBounds.extraCheckPrices || []).map(round6),
+      ...(sharedBounds.unionPrices || []).map(round6),
     ]),
   ).sort((a, b) => a - b);
 
@@ -1410,22 +1413,16 @@ export function evaluateTwoStrikeConvexLadder({
     for (const price of checkPrices) {
       const payA = isCoverWinner(price, entryA.mkt.strikeUsd) ? qA.minOutputUi : 0;
       const payB = isCoverWinner(price, entryB.mkt.strikeUsd) ? qB.minOutputUi : 0;
-      const pnl = perpPnl(price) - totalSpend + payA + payB + fundingAssumptionUsd;
+      const pnl = perpPnl(price) - fundingAssumptionUsd - totalSpend + payA + payB;
       if (pnl < minPnl) {
         minPnl = pnl;
         worstPrice = price;
       }
     }
-    // Touch & Revert: adverse intraday spike reverts to S0 -> both binary covers pay $0
-    const touchPnl = perpPnl(S0) - totalSpend + fundingAssumptionUsd;
-    if (touchPnl < minPnl) {
-      minPnl = touchPnl;
-      worstPrice = S0;
-    }
 
     const favPayA = isCoverWinner(sharedBounds.favPrice, entryA.mkt.strikeUsd) ? qA.minOutputUi : 0;
     const favPayB = isCoverWinner(sharedBounds.favPrice, entryB.mkt.strikeUsd) ? qB.minOutputUi : 0;
-    const favorablePnl = round6(perpPnl(sharedBounds.favPrice) - totalSpend + favPayA + favPayB + fundingAssumptionUsd);
+    const favorablePnl = round6(perpPnl(sharedBounds.favPrice) - fundingAssumptionUsd - totalSpend + favPayA + favPayB);
     const worstCaseLossUsd = round6(Math.max(0, -minPnl));
     const eligible = worstCaseLossUsd <= maxAcceptableLossUsd + 1e-9 && 1 >= minExposureRatio - 1e-9;
 
@@ -1514,54 +1511,103 @@ export function evaluateTwoStrikeConvexLadder({
       ? b.favorablePnl - a.favorablePnl || a.totalSpendUsdc - b.totalSpendUsdc || a.worstCaseLossUsd - b.worstCaseLossUsd
       : a.worstCaseLossUsd - b.worstCaseLossUsd || b.favorablePnl - a.favorablePnl || a.totalSpendUsdc - b.totalSpendUsdc);
 
+  // Reprice EVERY tradable single strike at the EXACT same spend as a given 2-strike candidate
+  // on the exact same shared unionPrices grid & funding sign so comparisons are strictly apples-to-apples!
+  function bestSingleAtExactSpend(spendUsdc) {
+    const singles = [];
+    for (const entry of tradable) {
+      const q = safeQuote(entry.mkt, spendUsdc);
+      if (!q) continue;
+      let minPnl = Infinity;
+      for (const price of checkPrices) {
+        const pay = isCoverWinner(price, entry.mkt.strikeUsd) ? q.minOutputUi : 0;
+        const pnl = perpPnl(price) - fundingAssumptionUsd - q.amountInUi + pay;
+        if (pnl < minPnl) minPnl = pnl;
+      }
+      const favPay = isCoverWinner(sharedBounds.favPrice, entry.mkt.strikeUsd) ? q.minOutputUi : 0;
+      const favPnl = round6(perpPnl(sharedBounds.favPrice) - fundingAssumptionUsd - q.amountInUi + favPay);
+      const worstLoss = round6(Math.max(0, -minPnl));
+      const elig = worstLoss <= maxAcceptableLossUsd + 1e-9 && 1 >= minExposureRatio - 1e-9;
+      singles.push({
+        marketPda: entry.mkt.marketPda,
+        key: entry.mkt.key,
+        strikeUsd: entry.mkt.strikeUsd,
+        spendUsdc: q.amountInUi,
+        minOutShares: q.minOutputUi,
+        worstCaseLossUsd: worstLoss,
+        favorablePnl: favPnl,
+        eligible: elig,
+      });
+    }
+    singles.sort(
+      (a, b) =>
+        Number(b.eligible) - Number(a.eligible) ||
+        a.worstCaseLossUsd - b.worstCaseLossUsd ||
+        b.favorablePnl - a.favorablePnl,
+    );
+    return singles[0] || null;
+  }
+
   allCandidates.sort(rankTwoStrike);
   const bestOverall = allCandidates[0];
+  const matchedSingleForBest = bestSingleAtExactSpend(bestOverall.totalSpendUsdc);
 
   equalBudgetCandidates.sort(
     (a, b) => a.worstCaseLossUsd - b.worstCaseLossUsd || b.favorablePnl - a.favorablePnl || b.totalMinOutputShares - a.totalMinOutputShares,
   );
   const bestAtEqualBudget = equalBudgetCandidates[0] || null;
 
+  const eqPair = matchedSingleForBest ? bestOverall : bestAtEqualBudget;
+  const eqSingle = matchedSingleForBest || bestSingleCover;
   const equalBudgetComparison =
-    bestSingleCover && bestAtEqualBudget
+    eqSingle && eqPair
       ? {
-          budgetUsdc: bestSingleCover.spendUsdc,
-          singleStrikeUsd: bestSingleCover.strikeUsd,
-          singleWorstCaseLossUsd: bestSingleCover.worstCaseLossUsd,
-          singleFavorablePnl: bestSingleCover.favorablePnl,
-          singleMinOutShares: bestSingleCover.minOutShares,
-          twoStrikePair: bestAtEqualBudget.legs.map((l) => `$${l.strikeUsd} (${l.weightPct}%)`).join(" + "),
-          twoStrikeWorstCaseLossUsd: bestAtEqualBudget.worstCaseLossUsd,
-          twoStrikeFavorablePnl: bestAtEqualBudget.favorablePnl,
-          twoStrikeMinOutShares: bestAtEqualBudget.totalMinOutputShares,
-          worstLossImprovementUsd: round6(bestSingleCover.worstCaseLossUsd - bestAtEqualBudget.worstCaseLossUsd),
+          budgetUsdc: eqPair.totalSpendUsdc,
+          singleStrikeUsd: eqSingle.strikeUsd,
+          singleWorstCaseLossUsd: eqSingle.worstCaseLossUsd,
+          singleFavorablePnl: eqSingle.favorablePnl,
+          singleMinOutShares: eqSingle.minOutShares,
+          twoStrikePair: eqPair.legs.map((l) => `$${l.strikeUsd} (${l.weightPct}%)`).join(" + "),
+          twoStrikeWorstCaseLossUsd: eqPair.worstCaseLossUsd,
+          twoStrikeFavorablePnl: eqPair.favorablePnl,
+          twoStrikeMinOutShares: eqPair.totalMinOutputShares,
+          worstLossImprovementUsd: round6(eqSingle.worstCaseLossUsd - eqPair.worstCaseLossUsd),
           beatsSingleAtEqualBudget:
-            bestAtEqualBudget.worstCaseLossUsd < bestSingleCover.worstCaseLossUsd - 1e-4 ||
-            (Math.abs(bestAtEqualBudget.worstCaseLossUsd - bestSingleCover.worstCaseLossUsd) <= 1e-4 &&
-              bestAtEqualBudget.favorablePnl > bestSingleCover.favorablePnl + 1e-4),
+            eqPair.worstCaseLossUsd < eqSingle.worstCaseLossUsd - 1e-4 ||
+            (Math.abs(eqPair.worstCaseLossUsd - eqSingle.worstCaseLossUsd) <= 1e-4 &&
+              eqPair.favorablePnl > eqSingle.favorablePnl + 1e-4),
         }
       : null;
 
   let beatsBestSingleCover = false;
   let advantageReason = null;
   if (bestOverall.eligible) {
-    if (!bestSingleCover || !bestSingleCover.eligible) {
-      beatsBestSingleCover = true;
-      advantageReason = `2-Strike Convex Ladder (${bestOverall.legs.map((l) => `$${l.strikeUsd} ${l.weightPct}%`).join(" + ")}) satisfies max loss <= $${maxAcceptableLossUsd.toFixed(4)} (worst $${bestOverall.worstCaseLossUsd.toFixed(4)}) where NO single strike was eligible.`;
-    } else if (
+    // Strictly require beating the repriced single strike at EQUAL spend AND beating bestSingleCover overall!
+    const beatsEqualSpendSingle =
+      !matchedSingleForBest ||
+      !matchedSingleForBest.eligible ||
+      bestOverall.worstCaseLossUsd < matchedSingleForBest.worstCaseLossUsd - 1e-4 ||
+      bestOverall.favorablePnl > matchedSingleForBest.favorablePnl + 1e-4;
+    const beatsGlobalSingle =
+      !bestSingleCover ||
+      !bestSingleCover.eligible ||
       bestOverall.favorablePnl > bestSingleCover.favorablePnl + 1e-4 ||
       (Math.abs(bestOverall.favorablePnl - bestSingleCover.favorablePnl) <= 1e-4 &&
-        bestOverall.worstCaseLossUsd < bestSingleCover.worstCaseLossUsd - 1e-4)
-    ) {
+        bestOverall.worstCaseLossUsd < bestSingleCover.worstCaseLossUsd - 1e-4);
+
+    if (beatsEqualSpendSingle && beatsGlobalSingle) {
       beatsBestSingleCover = true;
-      advantageReason = `2-Strike Ladder (${bestOverall.legs.map((l) => `$${l.strikeUsd}`).join("+")}) beats best single strike ($${bestSingleCover.strikeUsd}): favorable P&L ${bestOverall.favorablePnl >= 0 ? "+" : ""}$${bestOverall.favorablePnl.toFixed(4)} vs $${bestSingleCover.favorablePnl.toFixed(4)}, worst loss $${bestOverall.worstCaseLossUsd.toFixed(4)} vs $${bestSingleCover.worstCaseLossUsd.toFixed(4)}.`;
+      advantageReason =
+        !matchedSingleForBest?.eligible && !bestSingleCover?.eligible
+          ? `2-Strike Convex Ladder (${bestOverall.legs.map((l) => `$${l.strikeUsd} ${l.weightPct}%`).join(" + ")}) at $${bestOverall.totalSpendUsdc.toFixed(2)} satisfies max loss <= $${maxAcceptableLossUsd.toFixed(4)} (worst $${bestOverall.worstCaseLossUsd.toFixed(4)}) where NO single strike was eligible at equal spend.`
+          : `2-Strike Ladder (${bestOverall.legs.map((l) => `$${l.strikeUsd}`).join("+")}) beats single strike $${matchedSingleForBest?.strikeUsd ?? bestSingleCover?.strikeUsd} at equal $${bestOverall.totalSpendUsdc.toFixed(2)} budget (worst loss $${bestOverall.worstCaseLossUsd.toFixed(4)} vs $${(matchedSingleForBest?.worstCaseLossUsd ?? bestSingleCover?.worstCaseLossUsd ?? 0).toFixed(4)}).`;
     } else {
-      advantageReason = `Single-strike $${bestSingleCover.strikeUsd} dominates under current constraints (favorable $${bestSingleCover.favorablePnl.toFixed(4)} vs 2-strike $${bestOverall.favorablePnl.toFixed(4)}); keeping single-strike as primary while 2-strike atomic bundle remains available for Pin-Risk smoothing.`;
+      advantageReason = `Single-strike $${matchedSingleForBest?.strikeUsd ?? bestSingleCover?.strikeUsd} matches or beats 2-strike at equal $${bestOverall.totalSpendUsdc.toFixed(2)} budget (worst loss $${(matchedSingleForBest?.worstCaseLossUsd ?? 0).toFixed(4)} vs 2-strike $${bestOverall.worstCaseLossUsd.toFixed(4)}); keeping single-strike as primary.`;
     }
   } else if (equalBudgetComparison?.beatsSingleAtEqualBudget) {
-    advantageReason = `At equal $${equalBudgetComparison.budgetUsdc.toFixed(2)} budget, 2-Strike (${equalBudgetComparison.twoStrikePair}) cuts worst-case loss by $${equalBudgetComparison.worstLossImprovementUsd.toFixed(4)} vs single $${equalBudgetComparison.singleStrikeUsd}, though neither alone meets strict $${maxAcceptableLossUsd.toFixed(4)} limit (Blend/Trim needed).`;
+    advantageReason = `At equal $${equalBudgetComparison.budgetUsdc.toFixed(2)} budget, 2-Strike (${equalBudgetComparison.twoStrikePair}) cuts worst-case loss by $${equalBudgetComparison.worstLossImprovementUsd.toFixed(4)} vs single $${equalBudgetComparison.singleStrikeUsd}, though neither alone meets strict $${maxAcceptableLossUsd.toFixed(4)} limit (Phoenix Trim or Atomic Blend required).`;
   } else {
-    advantageReason = `Neither single-strike nor 2-strike pure Cover alone satisfies $${maxAcceptableLossUsd.toFixed(4)} max loss (best 2-strike worst loss $${bestOverall.worstCaseLossUsd.toFixed(4)}); Phoenix Trim or Atomic Blend is required.`;
+    advantageReason = `Neither single-strike nor 2-strike pure Cover alone satisfies $${maxAcceptableLossUsd.toFixed(4)} max loss on the full shared strike-boundary grid (best 2-strike worst loss $${bestOverall.worstCaseLossUsd.toFixed(4)}); Phoenix Trim or Atomic Blend is required.`;
   }
 
   return {
@@ -1571,9 +1617,10 @@ export function evaluateTwoStrikeConvexLadder({
     reason: advantageReason,
     pairsTested,
     candidatesTested,
-    svmConstraintNote: "2-strike atomic bundle fits 1 Legacy Solana TX (~940-1,058 B <= 1,232 B, ~1.27-1.32M CU <= 1.4M CU); 3-strike exceeds 1,232 B.",
+    svmConstraintNote: "2-strike atomic bundle fits 1 Legacy Solana TX (~940-1,058 B <= 1,232 B, ~1.27-1.38M CU <= 1.4M CU); 3-strike exceeds 1,232 B.",
     bestCandidate: bestOverall,
     bestSingleCover,
+    matchedSingleAtBestSpend: matchedSingleForBest,
     equalBudgetComparison,
   };
 }
@@ -1604,7 +1651,7 @@ export function computePmAmmQuantEdge({
     impliedDistributionBins.push({
       label: `<= $${pList[0].strikeUsd}`,
       probPct: round6((1 - pList[0].pYes) * 100),
-      negativeArbFlag: false,
+      monotonicityViolationFlag: false,
     });
     for (let i = 0; i < pList.length - 1; i++) {
       const mass = pList[i].pYes - pList[i + 1].pYes;
@@ -1613,13 +1660,13 @@ export function computePmAmmQuantEdge({
       impliedDistributionBins.push({
         label: `($${pList[i].strikeUsd}, $${pList[i + 1].strikeUsd}]`,
         probPct: round6(mass * 100),
-        negativeArbFlag: neg,
+        monotonicityViolationFlag: neg,
       });
     }
     impliedDistributionBins.push({
       label: `> $${pList[pList.length - 1].strikeUsd}`,
       probPct: round6(pList[pList.length - 1].pYes * 100),
-      negativeArbFlag: false,
+      monotonicityViolationFlag: false,
     });
   }
 
@@ -1674,10 +1721,21 @@ export function computePmAmmQuantEdge({
     impliedDistributionBins,
     monotonicityViolation,
     coherenceStatus: monotonicityViolation
-      ? "MONOTONICITY_ARB_DETECTED (adjacent strike probabilities inverted)"
+      ? "MONOTONICITY_VIOLATION_DETECTED (indicative mid inversion; verify executable quotes & fees)"
       : "COHERENT (strictly non-increasing across $50..$70)",
     poolComparisons,
   };
+}
+
+/**
+ * Single shared Phoenix IOC limit-price bound formula used identically by BOTH
+ * `buildAtomicBlendPlan` (decision) and `/api/atomic-blend/prepare` (execution).
+ */
+export function computeAtomicLimitPriceUsd(refPrice, phoenixSide, slippageBps = 100) {
+  const ref = Number(refPrice);
+  if (!Number.isFinite(ref) || ref <= 0) return null;
+  const slipFrac = Math.max(0.005, Math.min(0.20, Number(slippageBps || 100) / 10_000));
+  return round6(phoenixSide === 1 ? ref * (1 - slipFrac) : ref * (1 + slipFrac));
 }
 
 /**
@@ -1721,11 +1779,7 @@ export function buildAtomicBlendPlan({ trader, orderbook, chosenEval, autoBestEv
     phoenixSide === 1
       ? (orderbook?.topBid ?? orderbook?.bids?.[0]?.[0] ?? null)
       : (orderbook?.topAsk ?? orderbook?.asks?.[0]?.[0] ?? null);
-  const slipMult = Math.max(0.005, Math.min(0.1, (slippageBps || 100) / 10_000));
-  const limitPriceUsd =
-    refPrice != null
-      ? round6(phoenixSide === 1 ? refPrice * (1 - slipMult) : refPrice * (1 + slipMult))
-      : null;
+  const limitPriceUsd = computeAtomicLimitPriceUsd(refPrice, phoenixSide, slippageBps);
 
   return {
     available: Boolean(limitPriceUsd && trimLots >= 1 && trimLots <= totalLots),

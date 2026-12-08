@@ -925,13 +925,43 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           if (orderFlags !== 128) throw new Error("BLOCKED: Phoenix orderFlags must be ReduceOnly (128), got " + orderFlags);
           if (minBaseLots !== numBaseLots || numBaseLots <= 0n) throw new Error("BLOCKED: Phoenix minBaseLotsToFill must equal numBaseLots");
           if (priceInTicks <= 0n) throw new Error("BLOCKED: Phoenix priceInTicks must be > 0");
-          if (keys[aIdx[0]] !== PHOENIX_PROG_ID || keys[aIdx[1]] !== PHOENIX_LOG_ID || aIdx[3] !== 0) {
-            throw new Error("Phoenix account header mismatch");
+          if (keys[aIdx[0]] !== PHOENIX_PROG_ID || isWritableIndex(aIdx[0])) throw new Error("Phoenix account[0] (program) must be readonly");
+          if (keys[aIdx[1]] !== PHOENIX_LOG_ID || isWritableIndex(aIdx[1])) throw new Error("Phoenix account[1] (logAuthority) must be readonly");
+          if (aIdx[3] !== 0) throw new Error("Phoenix trader signer account must be fee payer (index 0)");
+          if (!isWritableIndex(aIdx[2]) || !isWritableIndex(aIdx[4]) || !isWritableIndex(aIdx[5])) {
+            throw new Error("Phoenix globalConfig, traderPda, and perpAssetMap must be writable");
+          }
+          const phxEx = expected.phoenixExchange;
+          const solMeta = phxEx?.marketsBySymbol?.SOL;
+          if (phxEx && solMeta) {
+            const expLen = 6 + phxEx.globalTraderIndex.length + phxEx.activeTraderBuffer.length + 2;
+            if (aIdx.length !== expLen) throw new Error("Phoenix account count mismatch: " + aIdx.length + " vs " + expLen);
+            if (keys[aIdx[2]] !== phxEx.globalConfig) throw new Error("Phoenix globalConfig account mismatch");
+            if (expected.phoenixTraderPda && keys[aIdx[4]] !== expected.phoenixTraderPda) throw new Error("Phoenix traderPda account mismatch");
+            if (keys[aIdx[5]] !== phxEx.perpAssetMap) throw new Error("Phoenix perpAssetMap account mismatch");
+            let cur = 6;
+            for (const gti of phxEx.globalTraderIndex) {
+              if (keys[aIdx[cur]] !== gti || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix globalTraderIndex mismatch");
+              cur++;
+            }
+            for (const atb of phxEx.activeTraderBuffer) {
+              if (keys[aIdx[cur]] !== atb || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix activeTraderBuffer mismatch");
+              cur++;
+            }
+            if (keys[aIdx[cur]] !== solMeta.marketPubkey || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix SOL orderbook mismatch");
+            cur++;
+            if (keys[aIdx[cur]] !== solMeta.splinePubkey || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix SOL spline mismatch");
           }
           if (expected.phoenixSide != null && side !== Number(expected.phoenixSide)) throw new Error("Phoenix side mismatch");
           if (expected.trimBaseLots != null && Number(numBaseLots) !== Number(expected.trimBaseLots)) throw new Error("Phoenix trimBaseLots mismatch");
           if (expected.phoenixPriceInTicks != null && priceInTicks.toString() !== String(expected.phoenixPriceInTicks)) throw new Error("Phoenix priceInTicks mismatch");
-          phoenix = { ixOrder: i, side, priceInTicks: priceInTicks.toString(), numBaseLots: Number(numBaseLots), reduceOnly: true };
+          if (expected.minApprovedTicks != null && priceInTicks < BigInt(expected.minApprovedTicks)) {
+            throw new Error("BLOCKED: Phoenix Ask limit ticks (" + priceInTicks + ") weaker than locally approved floor (" + expected.minApprovedTicks + ")");
+          }
+          if (expected.maxApprovedTicks != null && priceInTicks > BigInt(expected.maxApprovedTicks)) {
+            throw new Error("BLOCKED: Phoenix Bid limit ticks (" + priceInTicks + ") weaker than locally approved ceiling (" + expected.maxApprovedTicks + ")");
+          }
+          phoenix = { ixOrder: i, side, priceInTicks: priceInTicks.toString(), numBaseLots: Number(numBaseLots), traderPda: keys[aIdx[4]], reduceOnly: true };
         } else if (prog === PM_AMM_ID) {
           if (data.length !== 25 || aIdx.length !== 12 || aIdx[0] !== 0) throw new Error("Invalid pm-AMM swap ix");
           for (let k = 0; k < 8; k++) if (data[k] !== SWAP_DISC[k]) throw new Error("Not pm-AMM swap");
@@ -1768,10 +1798,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (qe && Array.isArray(qe.poolComparisons) && qe.poolComparisons.length) {
           $("quantEdgeSection").style.display = "block";
           $("coherenceBadge").className = qe.monotonicityViolation ? "badge fail" : "badge pass";
-          $("coherenceBadge").textContent = qe.monotonicityViolation ? "MONOTONICITY ARB FLAG" : "COHERENT (MONOTONIC)";
+          $("coherenceBadge").textContent = qe.monotonicityViolation ? "MONOTONICITY VIOLATION" : "COHERENT (MONOTONIC)";
           $("quantEdgeMethod").textContent = qe.methodology || "";
           $("impliedBinsWrap").innerHTML = (qe.impliedDistributionBins || []).map((b) =>
-            '<span class="pill ' + (b.negativeArbFlag ? 'amber' : '') + '" style="font-size:11px;padding:4px 8px;">'
+            '<span class="pill ' + (b.monotonicityViolationFlag ? 'amber' : '') + '" style="font-size:11px;padding:4px 8px;">'
             + '<span class="mono">' + escHtml(b.label) + ':</span> <strong>' + escHtml(Number(b.probPct).toFixed(1)) + '%</strong></span>'
           ).join("");
           $("quantEdgeTbody").innerHTML = qe.poolComparisons.map((p) =>
@@ -2002,6 +2032,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     function updateMainnetWalletUiDisconnected(reason) {
       detachMainnetWalletListeners();
       connectedMainnetWallet = null;
+      atomicSimSeq++;
+      twoStrikeSimSeq++;
       bumpExecForm(reason || "Mainnet wallet disconnected");
       $("mnWalletPub").textContent = "Not connected (Dry-run ready)";
       $("mnWalletPub").title = "";
@@ -2039,6 +2071,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
                 return;
               }
               if (nextAcc.address !== connectedMainnetWallet?.pubkey) {
+                atomicSimSeq++;
+                twoStrikeSimSeq++;
                 bumpExecForm("wallet account switched to " + nextAcc.address.slice(0, 8) + "…");
                 connectedMainnetWallet = { ...connectedMainnetWallet, account: nextAcc, pubkey: nextAcc.address };
                 $("mnWalletPub").textContent = nextAcc.address.slice(0, 8) + "…" + nextAcc.address.slice(-6) + " (" + found.name + ")";
@@ -2059,6 +2093,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               return;
             }
             if (nextPk !== connectedMainnetWallet?.pubkey) {
+              atomicSimSeq++;
+              twoStrikeSimSeq++;
               bumpExecForm("injected wallet account switched to " + nextPk.slice(0, 8) + "…");
               connectedMainnetWallet = { ...connectedMainnetWallet, pubkey: nextPk };
               $("mnWalletPub").textContent = nextPk.slice(0, 8) + "…" + nextPk.slice(-6) + " (" + found.name + ")";
@@ -2661,9 +2697,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if ($("btnSignTwoStrike")) $("btnSignTwoStrike").style.display = hasWallet ? "inline-flex" : "none";
     }
 
-    async function signAndBroadcastMainnetBundle(msgBytes, blockhash, label) {
+    async function signAndBroadcastMainnetBundle(msgBytes, blockhash, label, guardCheck) {
       if (!connectedMainnetWallet?.pubkey) throw new Error("Connect Phantom / Solflare (Mainnet) first to sign live.");
-      const w = connectedMainnetWallet;
+      const w = { ...connectedMainnetWallet };
+      if (typeof guardCheck === "function") guardCheck(w.pubkey);
       const unsignedWire = new Uint8Array(1 + 64 + msgBytes.length);
       unsignedWire[0] = 1;
       unsignedWire.set(msgBytes, 65);
@@ -2683,9 +2720,34 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         wireBytes = typeof signed?.serialize === "function" ? new Uint8Array(signed.serialize()) : null;
         if (!wireBytes) throw new Error("Injected wallet did not return serializable signed Legacy transaction");
       }
+      // Recheck captured wallet/mode/form state IMMEDIATELY after wallet approval
+      if (typeof guardCheck === "function") guardCheck(w.pubkey);
       await verifySignedWireLocal(wireBytes, msgBytes, w.pubkey);
+      // Recheck AGAIN immediately after async Ed25519 verification before relaying!
+      if (typeof guardCheck === "function") guardCheck(w.pubkey);
       logExec(label + ": post-sign Ed25519 verified locally. Broadcasting via /api/rpc/mainnet...");
       return await rpcCluster("mainnet-beta", "sendTransaction", [bytesToB64(wireBytes), { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed" }]);
+    }
+
+    function computeLocalAtomicLimitPrice(refPrice, phoenixSide, slippageBps) {
+      const ref = Number(refPrice);
+      if (!Number.isFinite(ref) || ref <= 0) return null;
+      const slipFrac = Math.max(0.005, Math.min(0.20, Number(slippageBps || 100) / 10000));
+      return Math.round((phoenixSide === 1 ? ref * (1 - slipFrac) : ref * (1 + slipFrac)) * 1e6) / 1e6;
+    }
+
+    function localPriceUsdToTicks(priceUsd, tickSize, baseLotsDecimals, side) {
+      const str = Number(priceUsd).toFixed(8);
+      const m = /^(\d+)(?:\.(\d+))?$/.exec(str);
+      if (!m) throw new Error("Invalid local limit price");
+      const scale = 10n ** BigInt((m[2] || "").length);
+      const num = BigInt(m[1] + (m[2] || ""));
+      let scaledNum = num * 1000000n;
+      let denom = scale * BigInt(tickSize);
+      const decScale = 10n ** BigInt(Math.abs(baseLotsDecimals));
+      if (baseLotsDecimals >= 0) denom *= decScale;
+      else scaledNum *= decScale;
+      return side === 0 ? scaledNum / denom : (scaledNum + denom - 1n) / denom;
     }
 
     async function runAtomicBlendAction({ fault = "none", signLive = false } = {}) {
@@ -2717,12 +2779,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       btns.forEach((b) => (b.disabled = true));
       outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying single-TX Atomic Blend on live Mainnet RPC…</div>';
       try {
-        let signer = signLive
-          ? connectedMainnetWallet?.pubkey
-          : (currentData?.snapshots?.phoenixTrader?.wallet || "");
+        if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET") {
+          throw new Error("Turn off What-If Stress Test to run Atomic Blend against a REAL on-chain Phoenix position.");
+        }
+        const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
+        const signer = signLive ? connectedMainnetWallet?.pubkey : evalWallet;
         if (!isValidSolanaPubkey(signer)) throw new Error("Missing valid evaluated Phoenix trader wallet.");
-        if (!signLive && currentData?.positionMode === "HYPOTHETICAL_SIZE_STRESS_TEST") {
-          throw new Error("Turn off What-If Stress Test to run same-wallet Atomic Blend simulation against real on-chain Phoenix lots.");
+        if (signLive && signer !== evalWallet) {
+          outEl.innerHTML =
+            '<div class="notice warn xs" style="margin-bottom:0;">'
+            + '<strong>Wallet Mismatch — Live Signing Blocked:</strong> Connected wallet <span class="mono">' + escHtml(signer.slice(0, 8)) + '…</span> does not match evaluated Phoenix trader <span class="mono">' + escHtml(evalWallet.slice(0, 8)) + '…</span>. Evaluate your connected wallet&apos;s real Phoenix position first: '
+            + '<button type="button" class="btn primary tiny" id="btnEvalConnectedWallet" style="margin-top:4px;">Evaluate Connected Wallet</button>'
+            + '</div>';
+          if ($("btnEvalConnectedWallet")) {
+            $("btnEvalConnectedWallet").onclick = () => {
+              $("inWallet").value = signer;
+              $("inSub").value = "";
+              $("chkStress").checked = false;
+              $("stressInputs").style.display = "none";
+              $("inMaxLoss").value = "";
+              runEvaluate();
+            };
+          }
+          return;
         }
         let signerNote = "";
         if (!signLive) {
@@ -2751,6 +2830,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           }
           signerNote = " (same-wallet dry-run · " + Number(balRes.ataUsdcUi).toFixed(2) + " canonical ATA USDC)";
         }
+
+        const approvedLimitPriceUsd = computeLocalAtomicLimitPrice(ap.refBookPriceUsd, ap.phoenixSide, slippageBps);
+        if (!approvedLimitPriceUsd) throw new Error("Missing live Phoenix reference book price for limit bound.");
+        const phxEx = currentData?.snapshots?.phoenixExchange || null;
+        const solMeta = phxEx?.marketsBySymbol?.SOL || { tickSize: 100, baseLotsDecimals: 2 };
+        const approvedLimitTicks = localPriceUsdToTicks(approvedLimitPriceUsd, solMeta.tickSize, solMeta.baseLotsDecimals, ap.phoenixSide);
+
         const prepRes = await fetch("/api/atomic-blend/prepare", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2763,6 +2849,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             slippageBps,
             trimBaseLots,
             phoenixSide: ap.phoenixSide,
+            limitPriceUsd: approvedLimitPriceUsd,
             simulationFault: signLive ? "none" : fault,
           }),
         });
@@ -2772,17 +2859,34 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
         const msgBytes = b64ToBytes(prep.messageBase64);
         const expectedDirByte = ap.coverDirection === "usdcToNo" ? 1 : 0;
+        const checkBounds = (signLive || fault === "none")
+          ? (ap.phoenixSide === 1 ? { minApprovedTicks: approvedLimitTicks.toString() } : { maxApprovedTicks: approvedLimitTicks.toString() })
+          : {};
         const localVerified = verifyV2BundleMessageLocal(msgBytes, {
           kind: "ATOMIC_PHOENIX_BLEND",
           signer,
+          phoenixExchange: phxEx,
+          phoenixTraderPda: prep.phoenix?.traderPda,
           phoenixSide: ap.phoenixSide,
           trimBaseLots,
           phoenixPriceInTicks: prep.phoenix?.priceInTicks,
+          ...checkBounds,
           legs: [{ marketPda, dirByte: expectedDirByte, amountInRaw: Math.round(amountInUsdc * 1e6), minOutputRaw: prep.quote?.effectiveMinOutputRaw }],
         });
 
         if (signLive) {
-          const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "Atomic Blend");
+          const guardCheck = (expectedSigner) => {
+            if (mySeq !== atomicSimSeq) throw new Error("Broadcast aborted: Atomic Blend state changed while signing.");
+            if (currentAsset !== "SOL") throw new Error("Broadcast aborted: switched away from SOL Mainnet mode.");
+            if (connectedMainnetWallet?.pubkey !== expectedSigner) throw new Error("Broadcast aborted: wallet disconnected or switched.");
+            if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
+              throw new Error("Broadcast aborted: evaluated Phoenix wallet changed.");
+            }
+            if (Number($("inAtomicLots").value) !== trimBaseLots || $("inAtomicPool").value !== marketPda || Number($("inAtomicSpend").value) !== amountInUsdc) {
+              throw new Error("Broadcast aborted: Atomic Blend inputs were edited while signing.");
+            }
+          };
+          const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "Atomic Blend", guardCheck);
           outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE ATOMIC BLEND TX!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
           wireCopySigButtons(outEl);
           refreshMainnetBalances();
@@ -2809,18 +2913,22 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           : okExpectedRollback
             ? "BIDIRECTIONAL ATOMIC ROLLBACK VERIFIED (" + rb.direction + ")"
             : "ATOMIC SIMULATION RETURNED ERROR";
+        const diffSourceTag = d.stateObservationMode === "SVM_TX_REVERTED_INFERRED_UNCHANGED"
+          ? "SVM-reverted (RPC accounts: null → state unchanged)"
+          : "Measured from sim accounts & Phoenix Program return";
 
         logExec("V2 Atomic Blend [" + fault + "]: wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " err=" + JSON.stringify(sim.err) + " phxLots=" + phx.beforeBaseLots + "->" + phx.afterBaseLots + " usdc=" + d.usdcDeltaUi);
         outEl.innerHTML =
           '<div class="notice ' + boxCls + ' xs" style="margin-bottom:0;">'
           + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">'
           + '<strong>' + escHtml(headline) + '</strong>'
-          + '<span class="badge pass">✓ LOCAL BYTES VERIFIED (ReduceOnly=128)</span>'
+          + '<span class="badge pass">✓ LOCAL 10-ACCT PHOENIX + 12-ACCT PREDICT VERIFIED</span>'
           + '</div>'
           + '<div class="mono" style="margin-top:4px;">Slot ' + escHtml(sim.slot) + ' · Wire ' + escHtml(localVerified.wireBytesLength) + '/1232 B · CU ' + escHtml(sim.unitsConsumed ?? "null") + '/1,400,000 · err=' + escHtml(JSON.stringify(sim.err)) + escHtml(signerNote) + '</div>'
           + '<div class="mono" style="margin-top:4px;color:#93c5fd;">'
+          + 'State Mode: ' + escHtml(diffSourceTag) + '<br/>'
           + 'Leg 1 (Phoenix ' + escHtml(phx.side || "") + '): Lots <strong>' + escHtml(phx.beforeBaseLots ?? "—") + ' → ' + escHtml(phx.afterBaseLots ?? "—") + '</strong>'
-          + (sim.simulationPassed ? (' · Filled ' + escHtml(phx.effectiveFilledBaseLots) + ' lots ($' + escHtml(Number(phx.filledQuoteUsd || 0).toFixed(4)) + ' @ $' + escHtml(Number(phx.avgFillPriceUsd || 0).toFixed(2)) + ')') : (' · Rolled back by SVM (' + escHtml(phx.filledBaseLotsInLog || 0) + ' pre-revert lots undone)'))
+          + (sim.simulationPassed ? (' · Filled ' + escHtml(phx.effectiveFilledBaseLots) + ' lots ($' + escHtml(Number(phx.filledQuoteUsd || 0).toFixed(4)) + ' @ $' + escHtml(Number(phx.avgFillPriceUsd || 0).toFixed(2)) + ')') : (' · Reverted by SVM (' + escHtml(phx.filledBaseLotsInLog || 0) + ' pre-revert lots undone)'))
           + '<br/>Leg 2 (PREDICT): Canonical USDC <strong>' + (Number(d.usdcDeltaUi || 0) >= 0 ? '+' : '') + escHtml(Number(d.usdcDeltaUi || 0).toFixed(6)) + '</strong> · '
           + escHtml(leg0?.side || "OUT") + ' Shares <strong>' + (Number(leg0?.sharesDeltaUi || 0) >= 0 ? '+' : '') + escHtml(Number(leg0?.sharesDeltaUi || 0).toFixed(6)) + '</strong>'
           + '</div>'
@@ -2903,7 +3011,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         });
 
         if (signLive) {
-          const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "2-Strike Bundle");
+          const guardCheck = (expectedSigner) => {
+            if (mySeq !== twoStrikeSimSeq) throw new Error("Broadcast aborted: 2-Strike state changed while signing.");
+            if (currentAsset !== "SOL") throw new Error("Broadcast aborted: switched away from SOL Mainnet mode.");
+            if (connectedMainnetWallet?.pubkey !== expectedSigner) throw new Error("Broadcast aborted: wallet disconnected or switched.");
+          };
+          const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "2-Strike Bundle", guardCheck);
           outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE 2-STRIKE BUNDLE!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
           wireCopySigButtons(outEl);
           refreshMainnetBalances();

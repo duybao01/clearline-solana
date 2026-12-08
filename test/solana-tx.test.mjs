@@ -640,4 +640,61 @@ test("V2 Module B + Browser V2 Verifier: Atomic 2-Strike Bundle fits 1232B, dedu
       }),
     /minOutputRaw mismatch/i,
   );
+
+  // Browser verifier MUST check all 10 Phoenix accounts & locally approved tick floor on Atomic Blend
+  const blend = buildUnsignedAtomicBlendTx({
+    signerPubkeyStr: signer,
+    subaccountIndex: 0,
+    phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+    phoenixSymbol: "SOL",
+    phoenixSide: 1,
+    numBaseLots: 10,
+    priceInTicks: 5917n,
+    marketPdaStr: pdaA,
+    marketDecoded: decA,
+    direction: "usdcToNo",
+    amountInRaw: 2_000_000,
+    minOutputRaw: 2_400_000,
+    recentBlockhash: "11111111111111111111111111111111",
+  });
+  const okBlend = verifyV2BundleMessageLocal(blend.messageBytes, {
+    kind: "ATOMIC_PHOENIX_BLEND",
+    signer,
+    phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+    phoenixTraderPda: blend.phoenix.traderPda,
+    phoenixSide: 1,
+    trimBaseLots: 10,
+    phoenixPriceInTicks: "5917",
+    minApprovedTicks: "5900",
+    legs: [{ marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 2_400_000 }],
+  });
+  assert.equal(okBlend.phoenix.traderPda, blend.phoenix.traderPda);
+  assert.throws(
+    () =>
+      verifyV2BundleMessageLocal(blend.messageBytes, {
+        kind: "ATOMIC_PHOENIX_BLEND",
+        signer,
+        phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+        phoenixTraderPda: blend.phoenix.traderPda,
+        phoenixSide: 1,
+        trimBaseLots: 10,
+        phoenixPriceInTicks: "5917",
+        minApprovedTicks: "6000", // weaker than locally approved floor!
+        legs: [{ marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 2_400_000 }],
+      }),
+    /weaker than locally approved floor/i,
+  );
+  assert.throws(
+    () =>
+      verifyV2BundleMessageLocal(blend.messageBytes, {
+        kind: "ATOMIC_PHOENIX_BLEND",
+        signer,
+        phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+        phoenixTraderPda: pdaB, // wrong trader PDA!
+        phoenixSide: 1,
+        trimBaseLots: 10,
+        legs: [{ marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 2_400_000 }],
+      }),
+    /traderPda account mismatch/i,
+  );
 });

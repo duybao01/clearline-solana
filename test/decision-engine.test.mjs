@@ -643,4 +643,79 @@ test("V2 Module B & C: 2-Strike Convex Ladder search (10 pairs), live pm-AMM vs 
     minExposureRatio: 0.6,
   });
   assert.equal(invRes.decision.pmAmmQuantEdge.monotonicityViolation, true);
+  assert.match(invRes.decision.pmAmmQuantEdge.coherenceStatus, /MONOTONICITY_VIOLATION_DETECTED/i);
+  assert.doesNotMatch(invRes.decision.pmAmmQuantEdge.coherenceStatus, /ARB/i);
+
+  // Audit V2 P0 + P1 regressions:
+  // 1. 2-strike worstCaseLossUsd MUST check EVERY strike boundary in sharedBounds.unionPrices (e.g. $55.01!)
+  const p0Res = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 6.49,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  const bc = p0Res.decision.twoStrikeLadder.bestCandidate;
+  // Manually recompute worst loss across EVERY union price for bestCandidate (must match worstCaseLossUsd!)
+  const S0 = p0Res.decision.baseline.S0;
+  let manualMinPnl = Infinity;
+  for (const p of p0Res.decision.sharedLadderBounds.unionPrices) {
+    const pay0 = p <= bc.legs[0].strikeUsd ? bc.legs[0].minOutputShares : 0;
+    const pay1 = p <= bc.legs[1].strikeUsd ? bc.legs[1].minOutputShares : 0;
+    const pnl = (p - S0) * solTrader.qtyBase - bc.totalSpendUsdc + pay0 + pay1;
+    if (pnl < manualMinPnl) manualMinPnl = pnl;
+  }
+  const manualWorstLoss = Math.max(0, -manualMinPnl);
+  assert.ok(
+    bc.worstCaseLossUsd + 1e-4 >= manualWorstLoss,
+    `2-strike worstCaseLossUsd (${bc.worstCaseLossUsd}) must include all unionPrices (manual ${manualWorstLoss})`,
+  );
+  if (p0Res.decision.twoStrikeLadder.recommended) {
+    assert.ok(bc.worstCaseLossUsd <= 6.49 + 1e-6, "Recommended 2-strike must never breach maxAcceptableLossUsd");
+  }
+
+  // 2. Funding sign consistency: funding=+1 MUST reduce BOTH Hold favorablePnl AND 2-strike favorablePnl by $1
+  const fund0 = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 10,
+    minExposureRatio: 0.6,
+    fundingAssumptionUsd: 0,
+  });
+  const fund1 = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 10,
+    minExposureRatio: 0.6,
+    fundingAssumptionUsd: 1,
+  });
+  assert.ok(
+    fund1.decision.strategies.hold.favorablePnl < fund0.decision.strategies.hold.favorablePnl - 0.99,
+    "funding=+1 must reduce Hold favorablePnl",
+  );
+  // Compare same pair/budget on funding=0 vs funding=1 via equalBudgetComparison or bestCandidate worst loss
+  assert.ok(
+    fund1.decision.twoStrikeLadder.bestCandidate.favorablePnl < fund0.decision.twoStrikeLadder.bestCandidate.favorablePnl - 0.5 ||
+      fund1.decision.twoStrikeLadder.bestCandidate.worstCaseLossUsd > fund0.decision.twoStrikeLadder.bestCandidate.worstCaseLossUsd + 0.5,
+    "funding=+1 must worsen 2-strike P&L consistently with Hold",
+  );
+
+  // 3. Market-only pmAmmQuantEdge MUST still be present even when trader is FLAT / SUBACCOUNT_NOT_FOUND
+  const flatLadder = evaluateLadderDecision({
+    trader: { ...solTrader, positionState: "SUBACCOUNT_NOT_FOUND", subaccountExists: false, side: "FLAT", basePositionLots: 0, qtyBase: 0, qtyAvgo: 0, activePosition: null },
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 5,
+    minExposureRatio: 0.6,
+  });
+  assert.equal(flatLadder.decision.status, "SUBACCOUNT_NOT_FOUND");
+  assert.equal(flatLadder.decision.pmAmmQuantEdge.impliedDistributionBins.length, 6);
+  assert.equal(flatLadder.decision.pmAmmQuantEdge.poolComparisons.length, 5);
 });

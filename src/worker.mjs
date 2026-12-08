@@ -37,6 +37,7 @@ import {
 } from "./pm-amm-core.mjs";
 import {
   buildSharedLadderBounds,
+  computeAtomicLimitPriceUsd,
   evaluateDecision,
   evaluateLadderDecision,
   parsePhoenixTrader,
@@ -630,12 +631,13 @@ async function handleApiDecision(url, env, { defaultAsset = "AVGO" } = {}) {
   }
 
   // 8. Fetch ONLY the required cluster pools for the active asset (zero cross-cluster coupling!)
-  const [cfgRes, obRes, candlesRes, devnetMktsRes, mainnetLadderRes] = await Promise.all([
+  const [cfgRes, obRes, candlesRes, devnetMktsRes, mainnetLadderRes, phoenixExRes] = await Promise.all([
     fetchMarketConfig(asset, 60),
     fetchMarketOrderbook(asset, 10),
     fetchMarketCandles(asset, { timeframe: "1m", includePartial: false, ttlSec: 15 }).catch(() => null),
     asset === "AVGO" ? loadLiveMarkets(env) : Promise.resolve(null),
     asset === "SOL" ? loadMainnetSolLadder(env) : Promise.resolve(null),
+    asset === "SOL" ? fetchPhoenixExchange(60).catch(() => null) : Promise.resolve(null),
   ]);
 
   // 9. Resolve Trader Snapshot
@@ -801,6 +803,7 @@ async function handleApiDecision(url, env, { defaultAsset = "AVGO" } = {}) {
           cacheHit: traderRes.cacheHit,
         },
         phoenixLatestFinal1mCandle: latestFinalBar,
+        phoenixExchange: phoenixExRes?.exchange || null,
         mainnetPmAmm: {
           slot: mainnetLadderRes.mainnetSlot,
           chainNowTs: mainnetLadderRes.chainNowTs,
@@ -1449,8 +1452,11 @@ async function handleApiAtomicBlendPrepare(request, env) {
       return jsonResponse({ ok: false, error: "limitPriceUsd must be a positive finite number" }, 400);
     }
   } else {
-    const slipFrac = Math.max(0.005, slippageBps / 10_000);
-    limitPriceUsd = phoenixSide === 1 ? obRes.orderbook.topBid * (1 - slipFrac) : obRes.orderbook.topAsk * (1 + slipFrac);
+    const refBook = phoenixSide === 1 ? obRes.orderbook.topBid : obRes.orderbook.topAsk;
+    limitPriceUsd = computeAtomicLimitPriceUsd(refBook, phoenixSide, slippageBps);
+    if (!limitPriceUsd) {
+      return jsonResponse({ ok: false, error: "Unable to compute Phoenix IOC limit price from live orderbook" }, 502);
+    }
   }
 
   let priceInTicks;
@@ -1679,10 +1685,16 @@ async function handleApiTwoStrikePrepare(request, env) {
  */
 async function handleApiAccrueProbe(request, env) {
   let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
+  const rawText = await request.text();
+  if (rawText.trim() !== "") {
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResponse({ ok: false, error: "JSON body must be an object" }, 400);
+    }
   }
   const reqMkt = String(body?.marketPda || body?.marketKey || "sol_55").trim();
   const spec = MAINNET_SOL_LADDER_POOLS.find((p) => p.marketPda === reqMkt || p.key === reqMkt);
@@ -1951,6 +1963,11 @@ async function handleApiSwapSimulate(request, env) {
     disclosure: "Dry-run RPC simulateTransaction (sigVerify=false). Proves exact instruction/account execution & state diff on live RPC state; NOT an on-chain signed receipt.",
     verifiedSwap: verified,
     postStateDiff: {
+      stateObservationMode:
+        parsedSim.err === null
+          ? "MEASURED_SIM_ACCOUNTS_AND_PROGRAM_RETURN"
+          : "SVM_TX_REVERTED_INFERRED_UNCHANGED",
+      rpcPostAccountsReturned: Boolean(Array.isArray(parsedSim.accounts) && parsedSim.accounts.some(Boolean)),
       usdcBeforeUi,
       usdcAfterUi,
       usdcDeltaUi,
@@ -2014,9 +2031,12 @@ async function handleApiRpcProxy(request, env, cluster = "devnet") {
         needsPhoenix ? fetchMarketOrderbook("SOL", 10) : Promise.resolve(null),
       ]);
       let phoenixPriceBounds = null;
-      if (needsPhoenix && phxExRes?.exchange?.marketsBySymbol?.SOL && phxObRes?.orderbook?.mid > 0) {
-        const solMeta = phxExRes.exchange.marketsBySymbol.SOL;
-        const mid = phxObRes.orderbook.mid;
+      if (needsPhoenix) {
+        const solMeta = phxExRes?.exchange?.marketsBySymbol?.SOL;
+        const mid = Number(phxObRes?.orderbook?.mid);
+        if (!solMeta || !Number.isFinite(mid) || mid <= 0) {
+          throw new Error("Live Phoenix SOL exchange metadata or orderbook midpoint unavailable; failing closed on Phoenix relay price guard");
+        }
         phoenixPriceBounds = {
           minTicks: priceUsdToPhoenixTicks(mid * 0.75, { tickSize: solMeta.tickSize, baseLotsDecimals: solMeta.baseLotsDecimals, side: 0 }).toString(),
           maxTicks: priceUsdToPhoenixTicks(mid * 1.25, { tickSize: solMeta.tickSize, baseLotsDecimals: solMeta.baseLotsDecimals, side: 1 }).toString(),
