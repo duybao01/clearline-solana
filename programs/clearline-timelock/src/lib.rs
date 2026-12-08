@@ -285,20 +285,47 @@ fn process_create_locked_market(
         )?;
     }
 
-    // 4. Create & write immutable ControllerState PDA
+    // 4. Create & write immutable ControllerState PDA (handles prefunded PDA griefing safely)
     let rent_lamports = Rent::get()?.minimum_balance(STATE_SIZE);
     let ctrl_seeds: &[&[u8]] = &[SEED_CONTROLLER, market.key.as_ref(), &[controller_bump]];
-    invoke_signed(
-        &system_instruction::create_account(
-            payer.key,
-            controller_state.key,
-            rent_lamports,
-            STATE_SIZE as u64,
-            program_id,
-        ),
-        &[payer.clone(), controller_state.clone(), system_program.clone()],
-        &[ctrl_seeds],
-    )?;
+    if controller_state.owner != &solana_program::system_program::ID || !controller_state.data_is_empty() {
+        return Err(ProgramError::AccountAlreadyInitialized);
+    }
+    let existing_lamports = controller_state.lamports();
+    if existing_lamports == 0 {
+        invoke_signed(
+            &system_instruction::create_account(
+                payer.key,
+                controller_state.key,
+                rent_lamports,
+                STATE_SIZE as u64,
+                program_id,
+            ),
+            &[payer.clone(), controller_state.clone(), system_program.clone()],
+            &[ctrl_seeds],
+        )?;
+    } else {
+        if existing_lamports < rent_lamports {
+            invoke(
+                &system_instruction::transfer(
+                    payer.key,
+                    controller_state.key,
+                    rent_lamports - existing_lamports,
+                ),
+                &[payer.clone(), controller_state.clone(), system_program.clone()],
+            )?;
+        }
+        invoke_signed(
+            &system_instruction::allocate(controller_state.key, STATE_SIZE as u64),
+            &[controller_state.clone(), system_program.clone()],
+            &[ctrl_seeds],
+        )?;
+        invoke_signed(
+            &system_instruction::assign(controller_state.key, program_id),
+            &[controller_state.clone(), system_program.clone()],
+            &[ctrl_seeds],
+        )?;
+    }
 
     let state = ControllerState {
         market: *market.key,
@@ -386,6 +413,8 @@ fn process_resolve_locked_market(
         || *market_authority.key != expected_auth
         || state.market != *market.key
         || state.market_authority != *market_authority.key
+        || market_authority.owner != &solana_program::system_program::ID
+        || !market_authority.data_is_empty()
     {
         return Err(ProgramError::Custom(ERR_INVALID_PDA));
     }

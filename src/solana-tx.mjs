@@ -266,8 +266,16 @@ export function verifySwapMessageBytes(messageBytes, expected) {
       if (data.length !== 1 || data[0] !== 1) {
         throw new Error("Only ATA CreateIdempotent ([1]) is allowed");
       }
-      if (acctIndices[0] !== 0) {
+      if (acctIndices.length < 4 || acctIndices[0] !== 0) {
         throw new Error("ATA instruction payer must be fee payer (signer index 0)");
+      }
+      const ataOwner = keys[acctIndices[2]];
+      const ataMint = keys[acctIndices[3]];
+      if (expected.allowedAtaOwners && !expected.allowedAtaOwners.includes(ataOwner)) {
+        throw new Error(`Unexpected ATA owner in swap tx: ${ataOwner}`);
+      }
+      if (expected.allowedAtaMints && !expected.allowedAtaMints.includes(ataMint)) {
+        throw new Error(`Unexpected ATA mint in swap tx: ${ataMint}`);
       }
     } else if (programId === PM_AMM_PROGRAM_ID) {
       swapCount++;

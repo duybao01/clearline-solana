@@ -374,11 +374,17 @@ async function handleApiFaucet(request, env) {
       devnetRpc(env, "getTokenAccountsByOwner", [wallet, { mint: MUSDC_MINT }, { encoding: "jsonParsed", commitment: "confirmed" }]),
     ]);
     balLamports = Number(balRes?.value ?? -1);
-    if (!Number.isFinite(balLamports) || balLamports < 0) throw new Error("Invalid balance response");
-    for (const t of tokRes?.value || []) {
-      balMusdcRaw += BigInt(t.account?.data?.parsed?.info?.tokenAmount?.amount || "0");
+    if (!Number.isFinite(balLamports) || balLamports < 0 || !Array.isArray(tokRes?.value)) {
+      throw new Error("Incomplete balance or token account response");
     }
-  } catch (err) {
+    for (const t of tokRes.value) {
+      const amtStr = t?.account?.data?.parsed?.info?.tokenAmount?.amount;
+      if (typeof amtStr !== "string" || !/^\d+$/.test(amtStr)) {
+        throw new Error("Malformed token account balance");
+      }
+      balMusdcRaw += BigInt(amtStr);
+    }
+  } catch {
     return jsonResponse(
       {
         ok: false,
@@ -419,9 +425,22 @@ async function handleApiFaucet(request, env) {
           recentBlockhash: bh.value.blockhash,
         });
         const sig = await devnetRpc(env, "sendTransaction", [signed.rawBase64, { encoding: "base64", preflightCommitment: "confirmed" }]);
+        // Quick confirmation check (up to 4s) so response distinguishes confirmed vs broadcast_pending honestly
+        let confirmed = false;
+        for (let i = 0; i < 4; i++) {
+          await new Promise((r) => setTimeout(r, 900));
+          const st = await devnetRpc(env, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }]).catch(() => null);
+          const s0 = st?.value?.[0];
+          if (s0 && !s0.err && (s0.confirmationStatus === "confirmed" || s0.confirmationStatus === "finalized")) {
+            confirmed = true;
+            break;
+          }
+        }
         reserveDrip = {
           attempted: true,
           sent: true,
+          confirmed,
+          status: confirmed ? "confirmed" : "broadcast_pending",
           lamports: needSol,
           sol: needSol / 1e9,
           musdcUi: Number(needMusdc) / 1e6,
@@ -458,13 +477,14 @@ async function handleApiFaucet(request, env) {
       ? "clearline_devnet_practice_reserve"
       : "already_funded";
 
+  const upstreamAmount = Number.isFinite(Number(faucetData?.amount)) ? Number(faucetData.amount) : null;
   return jsonResponse({
     ok: true,
     cluster: "devnet",
     wallet,
     source: fundingSource,
     musdc: {
-      amount: predictOk ? (faucetData.amount ?? 1000) : (reserveDrip.sent ? reserveDrip.musdcUi : 0),
+      amount: predictOk ? upstreamAmount : (reserveDrip.sent ? reserveDrip.musdcUi : 0),
       existingBalanceUi: Number(balMusdcRaw) / 1e6,
       signature: predictOk ? (faucetData.signature ?? null) : (reserveDrip.signature ?? null),
       upstreamStatus: faucetStatus,
@@ -591,25 +611,68 @@ async function handleApiRpcProxy(request, env) {
       403,
     );
   }
-  const params = Array.isArray(body?.params) ? body.params : [];
-  if (params.length > 3) {
-    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Too many RPC params" } }, 400);
+  if (!Array.isArray(body?.params)) {
+    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "RPC params must be an array" } }, 400);
   }
+  const params = body.params;
+  const B58_PK = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+  const B58_SIG = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
+  const VALID_COMMIT = new Set(["processed", "confirmed", "finalized"]);
+  const pickCommit = (o) => (o && VALID_COMMIT.has(o.commitment) ? o.commitment : "confirmed");
+
+  let sanitizedParams;
   if (method === "sendTransaction") {
-    if (typeof params[0] !== "string" || params[0].length === 0 || params[0].length > 4096) {
+    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || params[0].length === 0 || params[0].length > 4096) {
       return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid serialized transaction parameter" } }, 400);
     }
-  } else if (method === "getBalance" || method === "getAccountInfo" || method === "getTokenAccountsByOwner") {
-    if (typeof params[0] !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(params[0])) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid Solana pubkey parameter" } }, 400);
+    const opts = params[1] && typeof params[1] === "object" ? params[1] : {};
+    sanitizedParams = [
+      params[0],
+      {
+        encoding: "base64",
+        skipPreflight: Boolean(opts.skipPreflight),
+        preflightCommitment: VALID_COMMIT.has(opts.preflightCommitment) ? opts.preflightCommitment : "confirmed",
+      },
+    ];
+  } else if (method === "getBalance") {
+    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_PK.test(params[0])) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getBalance pubkey" } }, 400);
     }
+    sanitizedParams = [params[0], { commitment: pickCommit(params[1]) }];
+  } else if (method === "getAccountInfo") {
+    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_PK.test(params[0])) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getAccountInfo pubkey" } }, 400);
+    }
+    const enc = params[1]?.encoding === "jsonParsed" ? "jsonParsed" : "base64";
+    sanitizedParams = [params[0], { encoding: enc, commitment: pickCommit(params[1]) }];
+  } else if (method === "getTokenAccountsByOwner") {
+    if (params.length < 2 || params.length > 3 || typeof params[0] !== "string" || !B58_PK.test(params[0]) || typeof params[1]?.mint !== "string" || !B58_PK.test(params[1].mint)) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getTokenAccountsByOwner params" } }, 400);
+    }
+    sanitizedParams = [params[0], { mint: params[1].mint }, { encoding: "jsonParsed", commitment: pickCommit(params[2]) }];
   } else if (method === "getSignatureStatuses") {
-    if (!Array.isArray(params[0]) || params[0].length === 0 || params[0].length > 5) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "getSignatureStatuses accepts 1-5 signatures" } }, 400);
+    if (params.length < 1 || params.length > 2 || !Array.isArray(params[0]) || params[0].length === 0 || params[0].length > 5 || !params[0].every((s) => typeof s === "string" && B58_SIG.test(s))) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getSignatureStatuses signatures" } }, 400);
     }
+    sanitizedParams = [params[0], { searchTransactionHistory: Boolean(params[1]?.searchTransactionHistory) }];
+  } else if (method === "getTransaction") {
+    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_SIG.test(params[0])) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getTransaction signature" } }, 400);
+    }
+    sanitizedParams = [params[0], { encoding: "jsonParsed", commitment: pickCommit(params[1]), maxSupportedTransactionVersion: 0 }];
+  } else if (method === "getLatestBlockhash" || method === "getSlot") {
+    if (params.length > 1) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid params length" } }, 400);
+    }
+    sanitizedParams = [{ commitment: pickCommit(params[0]) }];
+  } else if (method === "getBlockTime") {
+    if (params.length !== 1 || !Number.isInteger(params[0]) || params[0] < 0) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid slot for getBlockTime" } }, 400);
+    }
+    sanitizedParams = [params[0]];
   }
   try {
-    const rpcBody = await devnetRpcRaw(env, method, params);
+    const rpcBody = await devnetRpcRaw(env, method, sanitizedParams);
     if (rpcBody?.error) {
       return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: Number(rpcBody.error.code) || -32000, message: sanitizeError(rpcBody.error.message || "RPC error") } }, 200);
     }

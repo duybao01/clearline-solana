@@ -493,7 +493,15 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
           const units = dv.getUint32(1, true);
           if (units === 0 || units > 1400000) throw new Error("ComputeBudget units out of range");
         } else if (prog === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL") {
-          if (data.length !== 1 || data[0] !== 1 || aIdx[0] !== 0) throw new Error("Unexpected ATA instruction");
+          if (data.length !== 1 || data[0] !== 1 || aIdx.length < 4 || aIdx[0] !== 0) throw new Error("Unexpected ATA instruction");
+          const ataOwner = keys[aIdx[2]];
+          const ataMint = keys[aIdx[3]];
+          if (expected.allowedAtaOwners && !expected.allowedAtaOwners.includes(ataOwner)) {
+            throw new Error("Blocked ATA creation for unexpected owner: " + ataOwner);
+          }
+          if (expected.allowedAtaMints && !expected.allowedAtaMints.includes(ataMint)) {
+            throw new Error("Blocked ATA creation for unexpected mint: " + ataMint);
+          }
         } else if (prog === PM_AMM_ID) {
           swapCount++;
           if (swapCount > 1) throw new Error("Multiple pm-AMM instructions blocked");
@@ -942,16 +950,27 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
           return;
         }
         const msgBytes = b64ToBytes(j.messageBase64);
-        const expectedMarketPda = LIVE_MARKETS?.[marketKey]?.marketPda || j.preSignCard.marketPda;
+        const localMkt = LIVE_MARKETS?.[marketKey];
+        if (!localMkt?.marketPda) throw new Error("Unknown local market selection: " + marketKey);
+        const expectedMarketPda = localMkt.marketPda;
         const expectedDirByte = direction === "usdcToNo" ? 1 : 0;
         const expectedAmountRaw = Math.round(amountInUsdc * 1e6);
+        const quotedOutRaw = Math.floor(Number(j.quote?.outRaw || 0));
+        if (quotedOutRaw <= 0) throw new Error("Invalid quote outRaw");
+        const localExpectedMinOut = mode === "test_6007"
+          ? quotedOutRaw * 2
+          : Math.floor((quotedOutRaw * (10000 - slippageBps)) / 10000);
+        const allowedAtaOwners = [burner.pubkey, "4qXyczAr5DuBVaHUwmZT5Xt6hgQ6RwqBYcFGtrv8QEph", localMkt.authority].filter(Boolean);
+        const allowedAtaMints = [MANIFEST.collateralMint, localMkt.yesMint, localMkt.noMint].filter(Boolean);
         const verified = verifySwapMessageLocal(msgBytes, {
           signer: burner.pubkey,
           market: expectedMarketPda,
           collateralMint: MANIFEST.collateralMint,
           dirByte: expectedDirByte,
           amountInRaw: expectedAmountRaw,
-          minOutputRaw: j.preSignCard.minOutputRaw,
+          minOutputRaw: localExpectedMinOut,
+          allowedAtaOwners,
+          allowedAtaMints,
           mode,
         });
         pendingPrepared = { data: j, msgBytes, preparedAtMs: Date.now(), mode };
@@ -959,21 +978,21 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
         $("preSignCardWrap").style.display = "block";
         $("preSignCardWrap").innerHTML =
           '<div class="presign-box">'
-          + '<div style="display:flex;justify-content:space-between;align-items:center;"><strong>PRE-SIGN VERIFICATION CARD (' + (mode === "test_6007" ? "DELIBERATE 6007 REJECTION TEST" : "LIVE DEVNET SWAP") + ')</strong><span class="badge pass">✓ LOCAL BYTES VERIFIED</span></div>'
+          + '<div style="display:flex;justify-content:space-between;align-items:center;"><strong>PRE-SIGN VERIFICATION CARD (' + escHtml(mode === "test_6007" ? "DELIBERATE 6007 REJECTION TEST" : "LIVE DEVNET SWAP") + ')</strong><span class="badge pass">✓ LOCAL BYTES VERIFIED</span></div>'
           + '<div class="presign-grid">'
-          + '<div>Cluster: <strong>' + c.cluster + '</strong></div>'
-          + '<div>Program: <strong>' + c.programId.slice(0, 10) + '…</strong></div>'
-          + '<div>Market: <strong>' + c.marketName + '</strong></div>'
-          + '<div>Market PDA: <strong>' + c.marketPda.slice(0, 10) + '…</strong></div>'
-          + '<div>Direction: <strong>' + c.direction + ' (' + c.tokenSide + ')</strong></div>'
-          + '<div>Max Spend: <strong>' + c.maxSpendMusdc.toFixed(4) + ' mUSDC</strong></div>'
-          + '<div>Expected Out: <strong>' + c.expectedOutShares.toFixed(4) + ' ' + c.tokenSide + '</strong></div>'
-          + '<div>Min Out (6007 Cap): <strong class="' + (mode === "test_6007" ? "warn-txt" : "pos") + '">' + c.minOutputShares.toFixed(4) + ' ' + c.tokenSide + '</strong></div>'
-          + '<div>Price/Share: <strong>$' + (c.pricePerShare ?? 0).toFixed(4) + '</strong></div>'
-          + '<div>Max Cap: <strong>$' + (c.maxPricePerShare ?? 0).toFixed(4) + '</strong></div>'
+          + '<div>Cluster: <strong>' + escHtml(c.cluster) + '</strong></div>'
+          + '<div>Program: <strong>' + escHtml(c.programId.slice(0, 10)) + '…</strong></div>'
+          + '<div>Market: <strong>' + escHtml(c.marketName) + '</strong></div>'
+          + '<div>Market PDA: <strong>' + escHtml(expectedMarketPda.slice(0, 10)) + '…</strong></div>'
+          + '<div>Direction: <strong>' + escHtml(direction) + ' (' + escHtml(c.tokenSide) + ')</strong></div>'
+          + '<div>Max Spend: <strong>' + escHtml((expectedAmountRaw / 1e6).toFixed(4)) + ' mUSDC</strong></div>'
+          + '<div>Expected Out: <strong>' + escHtml((quotedOutRaw / 1e6).toFixed(4)) + ' ' + escHtml(c.tokenSide) + '</strong></div>'
+          + '<div>Min Out (6007 Cap): <strong class="' + (mode === "test_6007" ? "warn-txt" : "pos") + '">' + escHtml((localExpectedMinOut / 1e6).toFixed(4)) + ' ' + escHtml(c.tokenSide) + '</strong></div>'
+          + '<div>Price/Share: <strong>$' + escHtml((c.pricePerShare ?? 0).toFixed(4)) + '</strong></div>'
+          + '<div>Max Cap: <strong>$' + escHtml((localExpectedMinOut > 0 ? expectedAmountRaw / localExpectedMinOut : 0).toFixed(4)) + '</strong></div>'
           + '</div>'
           + '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">'
-          + '<button class="btn ' + (mode === "test_6007" ? "warn" : "primary") + '" id="btnConfirmSign" type="button">' + (mode === "test_6007" ? "Confirm & Broadcast 6007 Test (skipPreflight)" : "Confirm & Sign Devnet Swap") + '</button>'
+          + '<button class="btn ' + (mode === "test_6007" ? "warn" : "primary") + '" id="btnConfirmSign" type="button">' + escHtml(mode === "test_6007" ? "Confirm & Broadcast 6007 Test (skipPreflight)" : "Confirm & Sign Devnet Swap") + '</button>'
           + '<button class="btn danger" id="btnCancelSign" type="button">Cancel / Discard Quote</button>'
           + '</div></div>';
 
@@ -1030,7 +1049,8 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
           $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Unconfirmed / Pending Receipt:</strong> ' + link + '<br/><span class="mono xs">Confirmed transaction metadata was not returned within 30s. Check Solscan before retrying.</span></div>';
         } else if (pendingPrepared.mode === "test_6007") {
           const errStr = JSON.stringify(txInfo.meta.err);
-          const ok6007 = Boolean(txInfo.meta.err && errStr.includes("6007"));
+          const customCode = Array.isArray(txInfo.meta.err?.InstructionError) ? txInfo.meta.err.InstructionError[1]?.Custom : null;
+          const ok6007 = customCode === 6007;
           const pre = {}, post = {};
           for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === burner.pubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
           for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === burner.pubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
@@ -1045,13 +1065,14 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
           const pre = {}, post = {};
           for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === burner.pubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
           for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === burner.pubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          const deltas = [...new Set([...Object.keys(pre), ...Object.keys(post)])].map((m) => {
+          const nonZeroMints = [...new Set([...Object.keys(pre), ...Object.keys(post)])].filter((m) => (post[m] ?? 0n) !== (pre[m] ?? 0n));
+          const deltas = nonZeroMints.map((m) => {
             const d = Number((post[m] ?? 0n) - (pre[m] ?? 0n)) / 1e6;
             const lbl = m === MANIFEST.collateralMint ? "mUSDC" : "Outcome Shares";
             return (d >= 0 ? "+" : "") + d.toFixed(6) + " " + lbl;
           }).join(" · ");
-          logExec("CONFIRMED Devnet Swap! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + deltas);
-          $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>CONFIRMED Live Devnet Swap!</strong> ' + link + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "verified") + '</span></div>';
+          logExec("CONFIRMED Devnet Swap! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + (deltas || "none"));
+          $("execReceiptWrap").innerHTML = '<div class="notice ' + (nonZeroMints.length > 0 ? "ok" : "warn") + '"><strong>' + (nonZeroMints.length > 0 ? "CONFIRMED Live Devnet Swap!" : "Confirmed (verify token deltas on Solscan):") + '</strong> ' + link + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "no non-zero delta parsed") + '</span></div>';
         }
         $("preSignCardWrap").style.display = "none";
         pendingPrepared = null;
