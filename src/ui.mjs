@@ -859,6 +859,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let prepareSeq = 0;
     let simulateSeq = 0;
     let inFlightPrepareCount = 0;
+    let lastReceiptWasSimulation = false;
     let quoteIdCounter = 0;
     let isExecutingSwap = false;
     let burner = null;
@@ -899,8 +900,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       prepareSeq++;
       simulateSeq++;
       clearPendingQuote(reason);
+      if (lastReceiptWasSimulation && $("execReceiptWrap")) {
+        $("execReceiptWrap").innerHTML = "";
+        lastReceiptWasSimulation = false;
+      }
       if ($("btnPrepareNormal")) $("btnPrepareNormal").disabled = false;
       if ($("btnPrepare6007")) $("btnPrepare6007").disabled = false;
+    }
+
+    // Single shared predicate so Manual Override banner and Quote-Drift signing lock can NEVER disagree
+    function isMatchingRecommendedExecOrder(data, cluster, selectedExecVal, direction, amountInUsdc, slippageBps) {
+      const rec = data?.decision?.recommendedStrategy;
+      if (!rec || !(rec.coverSpendMusdc > 0)) return false;
+      const v = data?.decision?.verdict;
+      if (v !== "COVER" && v !== "TRIM_AND_COVER_BLEND") return false;
+      const recExecVal = cluster === "mainnet-beta"
+        ? (data?.executionMarket?.marketPda || data?.selectedMarket?.marketPda)
+        : (data?.earningsClosedRedirect ? "practice" : (data?.executionMarket?.key || data?.selectedMarket?.key));
+      if (!recExecVal || selectedExecVal !== recExecVal) return false;
+      if (direction !== data?.decision?.baseline?.coverDirection) return false;
+      const recSlip = Number(data?.decision?.constraints?.slippageBps ?? slippageBps);
+      if (Number(slippageBps) !== recSlip) return false;
+      const recSpend = Number(Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc))).toFixed(4));
+      return Math.abs(Number(amountInUsdc) - recSpend) <= 1e-6;
     }
 
     function setExportEnabled(enabled) {
@@ -2009,23 +2031,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const c = j.preSignCard;
         const unitLbl = c.unitLabel || (cluster === "mainnet-beta" ? "USDC" : "mUSDC");
 
-        // Lock recommended signing ONLY when pool, direction, spend, AND slippageBps match the evaluated recommendation
+        // Lock recommended signing ONLY when the exact recommended order tuple matches (shared with Manual Override check!)
         let driftNotice = "";
         let quoteDriftedBelowRec = false;
         const rec = currentData?.decision?.recommendedStrategy;
-        const recExecVal = cluster === "mainnet-beta"
-          ? (currentData?.executionMarket?.marketPda || currentData?.selectedMarket?.marketPda)
-          : (currentData?.earningsClosedRedirect ? "practice" : (currentData?.executionMarket?.key || currentData?.selectedMarket?.key));
-        const matchesRecOrder = Boolean(
+        const matchesRecOrder =
           mode === "normal" &&
-          rec?.coverSpendMusdc > 0 &&
-          (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND") &&
-          recExecVal &&
-          selectedExecVal === recExecVal &&
-          direction === currentData?.decision?.baseline?.coverDirection &&
-          slippageBps === Number(currentData?.decision?.constraints?.slippageBps ?? slippageBps) &&
-          Math.abs(amountInUsdc - Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc)))) < 0.0005,
-        );
+          isMatchingRecommendedExecOrder(currentData, cluster, selectedExecVal, direction, amountInUsdc, slippageBps);
         if (matchesRecOrder) {
           const freshMinOutUi = localExpectedMinOut / 1e6;
           if (freshMinOutUi + 1e-6 < rec.coverMinOutputShares) {
@@ -2126,6 +2138,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const passed = j.simulationPassed === true;
         const lastLog = Array.isArray(j.logs) && j.logs.length ? j.logs[j.logs.length - 1] : "no program logs";
         logExec("Mainnet simulateTransaction (SIMULATION_ONLY): passed=" + passed + " slot=" + j.slot + " CU=" + j.unitsConsumed + " pmAmmSuccess=" + j.pmAmmSucceeded + " err=" + JSON.stringify(j.err));
+        lastReceiptWasSimulation = true;
         $("execReceiptWrap").innerHTML =
           '<div class="notice ' + (passed ? "ok" : "warn") + '">'
           + '<strong>Mainnet RPC Dry-Run Simulation — ' + (passed ? 'GV1FMGHR::swap PASSED' : 'DID NOT COMPLETE SWAP') + ' (SIMULATION_ONLY, NOT signed):</strong><br/>'
@@ -2257,6 +2270,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const linkHtml = renderTxVerificationLinks(txSig, snap.cluster);
         const expectedMint = snap.cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
         const unitLbl = snap.cluster === "mainnet-beta" ? "USDC" : "mUSDC";
+        lastReceiptWasSimulation = false;
 
         if (!txInfo || !txInfo.meta) {
           logExec("UNCONFIRMED / PENDING: RPC did not return confirmed metadata within 30s for " + txSig);
@@ -2384,24 +2398,22 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       a.click();
     };
 
-    // Auto-invalidate pending quote AND in-flight prepare requests whenever execution form inputs change!
+    // Auto-invalidate pending quote AND in-flight prepare/simulate requests whenever execution form inputs change!
     ["execMarket", "execDir", "execSpend", "execSlip"].forEach((id) => {
       const onExecEdit = () => {
         bumpExecForm("execution form modified (" + id + ")");
         const rec = currentData?.decision?.recommendedStrategy;
         if (rec?.coverSpendMusdc > 0 && (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND")) {
           const recSpend = Number(Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc))).toFixed(4));
-          const curSpend = Number($("execSpend").value);
-          const recExecVal = currentCluster() === "mainnet-beta"
-            ? (currentData?.executionMarket?.marketPda || currentData?.selectedMarket?.marketPda)
-            : (currentData?.earningsClosedRedirect ? "practice" : (currentData?.executionMarket?.key || currentData?.selectedMarket?.key));
-          const recSlip = Number(currentData?.decision?.constraints?.slippageBps ?? 100);
-          if (
-            Math.abs(curSpend - recSpend) > 1e-6 ||
-            $("execDir").value !== currentData?.decision?.baseline?.coverDirection ||
-            (recExecVal && $("execMarket").value !== recExecVal) ||
-            Number($("execSlip").value) !== recSlip
-          ) {
+          const stillMatches = isMatchingRecommendedExecOrder(
+            currentData,
+            currentCluster(),
+            $("execMarket").value,
+            $("execDir").value,
+            Number($("execSpend").value),
+            Number($("execSlip").value),
+          );
+          if (!stillMatches) {
             $("execSyncBanner").innerHTML =
               '<div class="notice warn xs"><strong>Manual Override:</strong> Form inputs differ from recommended '
               + escHtml(currentData.decision.verdict) + ' (' + escHtml(recSpend.toFixed(4)) + ' ' + escHtml(currentData.decision.coverUnit || "USDC") + '). '
