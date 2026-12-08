@@ -19,7 +19,7 @@ ClearLine evaluates perpetual futures catalyst risk **before** you trade. On the
 
 1. **Mode 1 — Live Solana Mainnet 5-Strike `SOL` Ladder (`src/worker.mjs`, `src/decision-engine.mjs`)**
    - Reads live Phoenix Mainnet `SOL` perp positions + L2 orderbook (`124+` bid / `157+` ask levels) and batch-reads all 5 official PREDICT Mainnet `SOL` Dec 15 `20:00 UTC` pools (`$50 / $55 / $60 / $65 / $70`, real `EPjFWdd5…` USDC, `$0` founder seed capital) via `getMultipleAccounts`.
-   - Models strict `>` (`"SOL above $K"`), automatically selects the **single optimal strike** under user constraints, and prints explicit rejection / ranking reasons for the other 4 pools (showing directly on live Mainnet `5 USDC` vaults when thin `pm-AMM` liquidity forces `Trim` or `Blend` over pure `Cover`).
+   - Models strict `>` (`"SOL above $K"`), automatically selects the **single optimal strike** under user constraints, and prints explicit rejection / ranking reasons for the other 4 pools (showing directly on live Mainnet vault depth when `pm-AMM` price impact forces `Trim` or `Blend` over pure `Cover`).
    - Supports **Wallet Standard / Phantom / Solflare** live Mainnet signing with local raw-byte message verification + zero-wallet Mainnet RPC dry-run simulation (`POST /api/swap/simulate`, explicitly labeled `SIMULATION_ONLY`).
 
 2. **Mode 2 — `AVGO` Q4 Earnings Catalyst & Zero-Wallet Devnet Burner (`src/ui.mjs`, `src/solana-tx.mjs`)**

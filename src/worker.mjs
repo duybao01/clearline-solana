@@ -1479,7 +1479,8 @@ export default {
           for (const [k, v] of Object.entries(devFallback.markets || {})) cleanDevnetMarkets[k] = stripInternal(v);
           cleanMainnetPools = (mainFallback.pools || []).map(stripInternal);
         }
-        return htmlResponse(renderDeskPage({ ...PROOF_MANIFEST, commitSha: resolveCommitSha(env) }, initial, cleanDevnetMarkets, cleanMainnetPools));
+        const ssrStatus = initial?.error && Number.isInteger(initial.status) ? initial.status : 200;
+        return htmlResponse(renderDeskPage({ ...PROOF_MANIFEST, commitSha: resolveCommitSha(env) }, initial, cleanDevnetMarkets, cleanMainnetPools), ssrStatus);
       }
 
       const accept = request.headers.get("Accept") || "";

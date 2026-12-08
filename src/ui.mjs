@@ -347,7 +347,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         <span class="badge pass">OPTIMAL STRIKE AUTO-SELECTED</span>
       </div>
       <div class="xs muted" style="margin-bottom:10px;">
-        All 5 official PREDICT Mainnet pools batch-read via <span class="mono">getMultipleAccounts</span>. ClearLine picks the single best strike under your risk limits and shows exactly why the other 4 pools were rejected or ranked lower (thin <span class="mono">5 USDC</span> vault depth impact vs Pin-Risk Cliff).
+        All 5 official PREDICT Mainnet pools batch-read via <span class="mono">getMultipleAccounts</span>. ClearLine picks the single best strike under your risk limits and shows exactly why the other 4 pools were rejected or ranked lower (live Mainnet vault depth impact vs Pin-Risk Cliff).
       </div>
       <div style="overflow-x:auto;">
         <table>
@@ -730,7 +730,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("btnModeAvgo").className = "mode-btn active-dev";
         $("headerClusterPill").className = "pill amber";
         $("headerClusterPill").textContent = "Mainnet Perp × Devnet mUSDC";
-        $("modeHint").textContent = "Live Phoenix Mainnet AVGO Perp (Dec 9 AMC) × Zero-Wallet Devnet WebCrypto Ed25519 Burner";
+        $("modeHint").textContent = "Live Phoenix Mainnet AVGO Perp × Zero-Wallet Devnet WebCrypto Ed25519 Burner (Earnings + Practice)";
         $("inMarketLabel").textContent = "Quote Pool (Devnet)";
         $("stressAssetLabel").textContent = "AVGO";
         $("thCoverCol").textContent = "Cover (Perp + mUSDC)";
@@ -931,7 +931,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
       }
 
-      const legend = strats.map((st, i) => '<g transform="translate(' + (PL + i * 175) + ',14)"><line x1="0" y1="0" x2="18" y2="0" stroke="' + st.color + '" stroke-width="2.5" stroke-dasharray="' + st.dash + '"/><text x="24" y="4" fill="#cbd5e1" font-size="11" font-family="monospace">' + escHtml(st.label) + '</text></g>').join("");
+      const legend = strats.map((st, i) => '<g transform="translate(' + (PL + i * 165) + ',14)"><line x1="0" y1="0" x2="18" y2="0" stroke="' + st.color + '" stroke-width="2.5" stroke-dasharray="' + st.dash + '"/><text x="24" y="4" fill="#cbd5e1" font-size="11" font-family="monospace">' + escHtml(st.label) + '</text></g>').join("");
 
       let lastTickX = -999;
       const xTicks = pts.map((p) => {
@@ -943,14 +943,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }).join("");
 
       const maxLossTag = "MAX LOSS -$" + dec.constraints.maxAcceptableLossUsd.toFixed(4);
-      const maxLossBoxY = Math.min(H - PB - 16, Math.max(PT + 4, limitY - 14));
+      const maxLossLegend =
+        '<g transform="translate(' + (W - PR - 172) + ',14)">'
+        + '<line x1="0" y1="0" x2="18" y2="0" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3"/>'
+        + '<text x="24" y="4" fill="#fbbf24" font-size="10.5" font-family="monospace">' + escHtml(maxLossTag) + '</text>'
+        + '</g>';
 
       return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;display:block;background:#080f1d;border:1px solid #1e2d4a;border-radius:10px;">'
         + legend
+        + maxLossLegend
         + '<line x1="' + PL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#334155" stroke-width="1"/>'
         + '<line x1="' + PL + '" y1="' + limitY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + limitY.toFixed(1) + '" stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="5 4"/>'
-        + '<rect x="' + (PL + 4) + '" y="' + maxLossBoxY.toFixed(1) + '" width="156" height="16" rx="3" fill="#080f1d" fill-opacity="0.92" stroke="#f59e0b" stroke-opacity="0.45"/>'
-        + '<text x="' + (PL + 10) + '" y="' + (maxLossBoxY + 11.5).toFixed(1) + '" fill="#fbbf24" font-size="10" font-family="monospace">' + escHtml(maxLossTag) + '</text>'
         + '<line x1="' + strikeX.toFixed(1) + '" y1="' + PT + '" x2="' + strikeX.toFixed(1) + '" y2="' + (H - PB) + '" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="4 3"/>'
         + '<text x="' + (labelOnLeft ? (strikeX - 6) : (strikeX + 6)).toFixed(1) + '" y="' + (PT + 14) + '" text-anchor="' + (labelOnLeft ? "end" : "start") + '" fill="#f87171" font-size="10.5" font-family="monospace">STRIKE $' + dec.baseline.strike.toFixed(2) + ' (PIN CLIFF)</text>'
         + lines
@@ -1400,6 +1403,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const isMainnetDryRunOnly = cluster === "mainnet-beta" && !connectedMainnetWallet;
 
       clearPendingQuote();
+      $("execReceiptWrap").innerHTML = "";
       const bNorm = $("btnPrepareNormal");
       const b6007 = $("btnPrepare6007");
       bNorm.disabled = true;
