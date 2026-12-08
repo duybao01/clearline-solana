@@ -2393,11 +2393,14 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const task = (async () => {
         if (!forceNew) {
           let curRaw = preStoredRaw;
-          for (let attempt = 0; attempt < 4 && curRaw; attempt++) {
+          let lastValid = null;
+          for (let attempt = 0; attempt < 32 && curRaw; attempt++) {
             try {
               const saved = JSON.parse(curRaw);
               const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
               if (mySeq !== burnerSeq) return burner;
+              const pubBytes = b64ToBytes(saved.pubB64);
+              lastValid = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
               // Re-read localStorage AFTER await importKey so overlapping cross-tab rotations NEVER commit a superseded key!
               let latestRaw = null;
               try { latestRaw = localStorage.getItem(KEY); } catch {}
@@ -2405,14 +2408,21 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
                 curRaw = latestRaw;
                 continue;
               }
-              const pubBytes = b64ToBytes(saved.pubB64);
-              burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
+              burner = lastValid;
               $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
               $("burnerPub").title = burner.pubkey;
               return burner;
             } catch {
+              lastValid = null;
               break;
             }
+          }
+          // Never fall through to generateKey/localStorage.setItem if valid cross-tab keys kept rotating!
+          if (lastValid) {
+            burner = lastValid;
+            $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
+            $("burnerPub").title = burner.pubkey;
+            return burner;
           }
         }
         try {
@@ -2422,6 +2432,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           if (mySeq !== burnerSeq) return burner;
           const pubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
           if (mySeq !== burnerSeq) return burner;
+          if (!forceNew) {
+            // If another tab persisted a valid burner while this tab was generating an initial key, adopt it instead of overwriting!
+            let racedRaw = null;
+            try { racedRaw = localStorage.getItem(KEY); } catch {}
+            if (racedRaw) {
+              try {
+                const saved = JSON.parse(racedRaw);
+                const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
+                if (mySeq !== burnerSeq) return burner;
+                const rPubBytes = b64ToBytes(saved.pubB64);
+                burner = { privKey, pubBytes: rPubBytes, pubkey: encodeBase58(rPubBytes) };
+                $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
+                $("burnerPub").title = burner.pubkey;
+                return burner;
+              } catch {}
+            }
+          }
           try {
             localStorage.setItem(KEY, JSON.stringify({ privJwk, pubB64: bytesToB64(pubBytes) }));
             burnerStorageMode = "localStorage";
