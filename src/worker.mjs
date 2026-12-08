@@ -1974,6 +1974,15 @@ async function handleApiSwapSimulate(request, env) {
     }
   }
 
+  const phoenixPreSlot = verified.phoenix ? (preTraderRes?.rawTrader?.slot ?? null) : null;
+  const exactSlotMatch = Boolean(
+    preStateSlot !== null &&
+      parsedSim.slot !== null &&
+      preStateSlot === parsedSim.slot &&
+      (!verified.phoenix || phoenixPreSlot === parsedSim.slot),
+  );
+  const slotDelta = preStateSlot !== null && parsedSim.slot !== null ? parsedSim.slot - preStateSlot : null;
+
   return jsonResponse({
     ok: true,
     txKind: verified.txKind,
@@ -1995,13 +2004,14 @@ async function handleApiSwapSimulate(request, env) {
           ? "SVM_TX_REVERTED_INFERRED_UNCHANGED"
           : !(preAccsOk && preTraderOk && rpcPostAccountsReturned)
             ? "PARTIAL_PRE_STATE_UNAVAILABLE"
-            : preStateSlot !== null && parsedSim.slot !== null && preStateSlot === parsedSim.slot
+            : exactSlotMatch
               ? "MEASURED_SAME_SLOT_SIM_AND_RETURN"
               : "MEASURED_CROSS_SLOT_SIM_AND_RETURN",
       preStateComplete: preAccsOk && preTraderOk,
-      exactSlotMatch: preStateSlot !== null && parsedSim.slot !== null && preStateSlot === parsedSim.slot,
-      slotDelta: preStateSlot !== null && parsedSim.slot !== null ? parsedSim.slot - preStateSlot : null,
+      exactSlotMatch,
+      slotDelta,
       preStateSlot,
+      phoenixPreSlot,
       simSlot: parsedSim.slot,
       rpcPostAccountsReturned,
       usdcBeforeUi,

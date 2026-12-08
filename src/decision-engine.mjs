@@ -1667,7 +1667,7 @@ export function evaluateTwoStrikeConvexLadder({
     reason: advantageReason,
     pairsTested,
     candidatesTested,
-    svmConstraintNote: "2-strike atomic bundle fits 1 Legacy Solana TX (~940-1,058 B <= 1,232 B, ~1.27-1.38M CU <= 1.4M CU); 3-strike exceeds 1,232 B.",
+    svmConstraintNote: "2-strike Legacy TX fits <= 1,232 B (~940–1,058 B without ALTs); CU depends on ATA creates & pm-AMM iterations (sampled auto-selected pairs ~1.27–1.38M CU <= 1.4M CU; some pairs can hit 1.4M CU and are preflight-simulated before live signing; 3-strike exceeds 1,232 B).",
     bestCandidate: bestOverall,
     bestSingleCover,
     matchedSingleAtBestSpend: matchedSingleForBest,

@@ -1052,6 +1052,16 @@ test("Codex Audit Round 2 P1/P2 regressions: worker /api/rpc/mainnet fails close
     assert.equal(simCrossJson.postStateDiff.preStateSlot, 999);
     assert.equal(simCrossJson.postStateDiff.simSlot, 1000);
     assert.equal(simCrossJson.postStateDiff.slotDelta, 1);
+
+    // 4. proof-data.mjs disclosures MUST stay in exact parity with proof/submission.json (including Mainnet RPC disclosure!)
+    const fsMod = await import("node:fs");
+    const pathMod = await import("node:path");
+    const { PROOF_MANIFEST } = await import("../src/proof-data.mjs");
+    const diskManifest = JSON.parse(
+      fsMod.readFileSync(pathMod.resolve(import.meta.dirname, "..", "proof", "submission.json"), "utf8"),
+    );
+    assert.deepEqual(PROOF_MANIFEST.disclosures, diskManifest.disclosures);
+    assert.match(PROOF_MANIFEST.disclosures.costBudget, /Mainnet RPC/i);
   } finally {
     globalThis.fetch = origFetch;
   }

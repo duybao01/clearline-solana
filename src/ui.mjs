@@ -2830,10 +2830,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         outEl.innerHTML = '<div class="notice warn xs">No active Phoenix SOL position to build an Atomic Blend TX.</div>';
         return;
       }
-      const trimBaseLots = Number($("inAtomicLots").value);
-      const marketPda = $("inAtomicPool").value;
-      const amountInUsdc = Number($("inAtomicSpend").value);
-      const slippageBps = Number($("inAtomicSlip").value);
+      const origLotsStr = $("inAtomicLots").value;
+      const origPoolStr = $("inAtomicPool").value;
+      const origSpendStr = $("inAtomicSpend").value;
+      const origSlipStr = $("inAtomicSlip").value;
+      const origMaxLossStr = $("inMaxLoss").value;
+      const origMinExpStr = $("inMinExp").value;
+      const trimBaseLots = Number(origLotsStr);
+      const marketPda = origPoolStr;
+      const amountInUsdc = Number(origSpendStr);
+      const slippageBps = Number(origSlipStr);
       if (!Number.isInteger(trimBaseLots) || trimBaseLots < 1 || trimBaseLots > 100000) {
         outEl.innerHTML = '<div class="notice err xs">Trim Lots must be a positive integer.</div>';
         return;
@@ -2947,6 +2953,34 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         });
 
         if (signLive) {
+          const tr = currentData?.decision?.trader;
+          const livePre = prep.preState;
+          if (
+            !tr
+            || !livePre
+            || livePre.traderSide == null
+            || livePre.traderBaseLots == null
+            || livePre.traderSide !== tr.side
+            || Number(livePre.traderBaseLots) !== Number(tr.basePositionLots)
+          ) {
+            throw new Error(
+              "Live Atomic Blend signing BLOCKED: live Phoenix position ("
+              + (livePre?.traderSide ?? "unavailable") + " " + (livePre?.traderBaseLots ?? "?")
+              + " lots) differs from evaluated position ("
+              + (tr?.side ?? "?") + " " + (tr?.basePositionLots ?? "?")
+              + " lots). Re-evaluate before signing."
+            );
+          }
+          const minExpRatio = Number(currentData?.decision?.constraints?.minExposureRatio ?? 0);
+          const totalAbsLots = Math.abs(Number(tr.basePositionLots));
+          const remExpRatio = totalAbsLots > 0 ? Math.max(0, (totalAbsLots - trimBaseLots) / totalAbsLots) : 0;
+          if (remExpRatio < minExpRatio - 1e-9) {
+            throw new Error(
+              "Live Atomic Blend signing BLOCKED: trimming " + trimBaseLots + "/" + totalAbsLots
+              + " lots leaves " + (remExpRatio * 100).toFixed(1) + "% exposure < minExposureRatio ("
+              + (minExpRatio * 100).toFixed(1) + "%)."
+            );
+          }
           const evaluatedMaxLoss = Number(currentData?.decision?.constraints?.maxAcceptableLossUsd);
           const freshWorstLoss = computePreparedAtomicBlendWorstLoss(localVerified, currentData, solMeta);
           if (freshWorstLoss == null || !Number.isFinite(evaluatedMaxLoss) || freshWorstLoss > evaluatedMaxLoss + 1e-9) {
@@ -2965,15 +2999,15 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
               throw new Error("Broadcast aborted: evaluated Phoenix wallet changed.");
             }
-            const curMaxLoss = $("inMaxLoss")?.value?.trim() ? Number($("inMaxLoss").value) : evaluatedMaxLoss;
             if (
-              Number($("inAtomicLots").value) !== trimBaseLots
-              || $("inAtomicPool").value !== marketPda
-              || Number($("inAtomicSpend").value) !== amountInUsdc
-              || Number($("inAtomicSlip").value) !== slippageBps
-              || curMaxLoss !== evaluatedMaxLoss
+              $("inAtomicLots").value !== origLotsStr
+              || $("inAtomicPool").value !== origPoolStr
+              || $("inAtomicSpend").value !== origSpendStr
+              || $("inAtomicSlip").value !== origSlipStr
+              || $("inMaxLoss").value !== origMaxLossStr
+              || $("inMinExp").value !== origMinExpStr
             ) {
-              throw new Error("Broadcast aborted: Atomic Blend inputs or maxLoss cap were edited while signing.");
+              throw new Error("Broadcast aborted: Atomic Blend inputs or risk constraints were edited/cleared while signing.");
             }
           };
           const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "Atomic Blend", guardCheck);
@@ -3009,7 +3043,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             ? "Partial pre-state RPC unavailable (deltas omitted where unmeasured)"
             : d.stateObservationMode === "MEASURED_SAME_SLOT_SIM_AND_RETURN"
               ? "Measured same-slot (slot " + d.simSlot + ", sim accounts & Phoenix return)"
-              : "Measured across slots (pre " + (d.preStateSlot ?? "?") + " → sim " + (d.simSlot ?? "?") + ", sim accounts & Phoenix return)";
+              : "Measured across slots (rpcPre " + (d.preStateSlot ?? "?") + (d.phoenixPreSlot != null ? (", phxPre " + d.phoenixPreSlot) : "") + " → sim " + (d.simSlot ?? "?") + ", sim accounts & Phoenix return)";
         const fmtMaybeDelta = (v) => v == null ? "N/A" : ((Number(v) >= 0 ? "+" : "") + Number(v).toFixed(6));
 
         logExec("V2 Atomic Blend [" + fault + "]: wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " err=" + JSON.stringify(sim.err) + " phxLots=" + phx.beforeBaseLots + "->" + phx.afterBaseLots + " usdc=" + d.usdcDeltaUi);
@@ -3099,6 +3133,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         spendUsdc: Math.max(0.05, Math.round(l.spendUsdc * scaleFactor * 1e4) / 1e4),
       }));
       const totalSpend = Math.round((legs[0].spendUsdc + legs[1].spendUsdc) * 1e4) / 1e4;
+      const origSlipStr = $("inSlippage").value;
+      const origMaxLossStr = $("inMaxLoss").value;
+      const origMinExpStr = $("inMinExp").value;
       const slippageBps = Number(currentData?.decision?.constraints?.slippageBps || 200);
       const evaluatedMaxLoss = Number(currentData?.decision?.constraints?.maxAcceptableLossUsd);
       const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
@@ -3196,6 +3233,20 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               + ". Re-evaluate before signing."
             );
           }
+          // Live SVM preflight check BEFORE wallet prompt so high-CU (1.4M) pairs never waste user gas!
+          const preSimRes = await fetch("/api/swap/simulate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: prep.messageBase64 }),
+          });
+          const preSim = await preSimRes.json().catch(() => ({}));
+          if (mySeq !== twoStrikeSimSeq) return;
+          if (!preSimRes.ok || !preSim?.ok || !preSim.simulationPassed) {
+            throw new Error(
+              "Live 2-Strike signing BLOCKED: live SVM preflight failed before signing (CU="
+              + (preSim?.unitsConsumed ?? "?") + "/1,400,000, err=" + JSON.stringify(preSim?.err ?? preSim?.error ?? "unknown") + ")."
+            );
+          }
           const guardCheck = (expectedSigner) => {
             if (mySeq !== twoStrikeSimSeq) throw new Error("Broadcast aborted: 2-Strike state changed while signing.");
             if (currentAsset !== "SOL") throw new Error("Broadcast aborted: switched away from SOL Mainnet mode.");
@@ -3203,10 +3254,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
               throw new Error("Broadcast aborted: evaluated Phoenix wallet or stress mode changed while signing.");
             }
-            const curSlip = $("inSlippage")?.value?.trim() ? Number($("inSlippage").value) : slippageBps;
-            const curMaxLoss = $("inMaxLoss")?.value?.trim() ? Number($("inMaxLoss").value) : evaluatedMaxLoss;
-            if (curSlip !== slippageBps || curMaxLoss !== evaluatedMaxLoss) {
-              throw new Error("Broadcast aborted: decision constraints (maxLoss/slippage) changed while signing.");
+            if (
+              $("inSlippage").value !== origSlipStr
+              || $("inMaxLoss").value !== origMaxLossStr
+              || $("inMinExp").value !== origMinExpStr
+            ) {
+              throw new Error("Broadcast aborted: decision constraints (maxLoss/minExp/slippage) were edited or cleared while signing.");
             }
           };
           const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "2-Strike Bundle", guardCheck);

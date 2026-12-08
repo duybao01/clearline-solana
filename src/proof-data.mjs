@@ -491,8 +491,8 @@ export const PROOF_MANIFEST = {
   },
   "step0CapturedAt": "2026-12-08T05:01:22.994Z",
   "disclosures": {
-    "costBudget": "$0 spent. Read-only Phoenix Mainnet REST + Solana Devnet test SOL/mUSDC + free tiers only.",
-    "unitSeparation": "Phoenix Perps P&L is Mainnet USD; PREDICT pm-AMM execution is Solana Devnet mUSDC practice numeraire (not a live Mainnet cash hedge).",
+    "costBudget": "$0 new founder spend: read-only Phoenix Mainnet REST, Solana Mainnet RPC reads & simulateTransaction dry-runs against official PREDICT Mainnet pools, Solana Devnet test SOL/mUSDC, and free tiers only.",
+    "unitSeparation": "Mode 1 (SOL Mainnet Ladder) uses live Phoenix Mainnet USD and live Solana Mainnet USDC (EPjFWdd5...); Mode 2 (AVGO Devnet) uses read-only Mainnet USD and Devnet test mUSDC practice numeraire (not a live Mainnet cash hedge).",
     "internalQaVsExternal": "Short lifecycle receipts (swap, 6007 rejection, dual-side QA coverage, resolve, claim +mUSDC) are labeled internal QA from dedicated QA signer separate from market authority.",
     "liquidationBoundary": "Binary Cover settles strictly after the committed Phoenix markClose candle (isFinal=true) and can pay $0 on touch-and-revert spikes; it does NOT prevent Phoenix liquidation."
   }
