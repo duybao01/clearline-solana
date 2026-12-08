@@ -231,6 +231,16 @@ input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(
 }
 .chart-legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .chart-swatch { display: inline-block; width: 16px; height: 2px; }
+.cliff-strip {
+  display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+  padding: 6px 10px; margin-bottom: 8px; border-radius: 4px;
+  background: var(--inset); border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px;
+}
+.cliff-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+.cliff-dot.open { background: var(--bg); border: 1.8px solid var(--amber); }
+.cliff-dot.closed { background: var(--accent); border: 1px solid var(--accent); }
+.table-scroll-hint { display: none; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+@media (max-width: 768px) { .table-scroll-hint { display: block; } }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); }
 tbody tr { min-height: 40px; }
@@ -375,19 +385,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             </div>
             <div class="xs mono muted" id="atomicPlanMeta" style="margin-bottom:8px;color:var(--text);"></div>
             <div class="form-row" style="margin-bottom:8px;">
-              <div class="field" style="width:82px;">
+              <div class="field" style="width:72px;">
                 <label>Trim Lots</label>
                 <input id="inAtomicLots" type="number" min="1" max="100000" step="1" value="10" />
               </div>
-              <div class="field" style="flex:1;min-width:130px;">
+              <div class="field" style="flex:1;min-width:155px;">
                 <label>PREDICT Pool</label>
                 <select id="inAtomicPool"></select>
               </div>
-              <div class="field" style="width:88px;">
+              <div class="field" style="width:82px;">
                 <label>Cover USDC</label>
                 <input id="inAtomicSpend" type="number" min="0.01" max="200" step="0.25" value="2" />
               </div>
-              <div class="field" style="width:80px;">
+              <div class="field" style="width:72px;">
                 <label>Slip bps</label>
                 <input id="inAtomicSlip" type="number" min="10" max="2000" step="50" value="200" />
               </div>
@@ -1704,9 +1714,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const isCompact = typeof window !== "undefined" && window.innerWidth <= 640;
       const W = isCompact ? 340 : 720;
       const H = isCompact ? 208 : 244;
-      const PL = isCompact ? 48 : 60;
-      const PR = isCompact ? 14 : 20;
-      const PT = 20;
+      const PL = isCompact ? 50 : 62;
+      const PR = isCompact ? 32 : 38;
+      const PT = 22;
       const PB = isCompact ? 34 : 36;
       const minX = pts[0].price, maxX = pts[pts.length - 1].price;
       const allVals = [];
@@ -1736,8 +1746,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const strikePrice = dec.baseline.strike;
       const strikeX = sx(strikePrice);
       const pinPt = pts.find((p) => p.id === "pin_risk");
-      const trigPt = pts.find((p) => p.id === "cover_triggers") || pts.find((p) => p.coverTriggers);
-      const compRule = (dec.baseline.comparison || "gte") === "gt" ? ">" : ">=";
+      const trigPt = pts.find((p) => p.id === "payout_boundary");
+      const rawComp = dec.baseline.comparison || "gte";
+      const yesRule = rawComp === "gt" ? ">" : ">=";
+      const coverSide = dec.baseline.coverSide || (dec.baseline.coverDirection === "usdcToYes" ? "YES" : "NO");
+      const activePayRule = coverSide === "YES"
+        ? (rawComp === "gt" ? ">" : ">=")
+        : (rawComp === "gt" ? "<=" : "<");
 
       // Four horizontal gridlines + Y labels
       let gridSvg = "";
@@ -1762,7 +1777,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         pinBandSvg = '<rect x="' + bandX.toFixed(1) + '" y="' + PT + '" width="' + bandW.toFixed(1) + '" height="' + (H - PT - PB) + '" fill="rgba(229,183,107,0.12)"/>';
       }
 
-      // Plot curves + open/closed boundary marks at the cliff
+      // Plot curves + exact open (pin_risk) & closed (payout_boundary) boundary marks
       let lines = "";
       for (const st of strats) {
         const rows = (st.obj?.scenarios || []).filter((r) => r.id !== "touch_and_revert").sort((a, b) => a.price - b.price);
@@ -1772,68 +1787,83 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           const cx = sx(r.price).toFixed(1);
           const cy = sy(r.combinedPnl).toFixed(1);
           if (r.id === "pin_risk") {
-            // Open circle at the $0-payout cliff boundary
+            // Open circle at the exact $0-payout cliff boundary
             lines += '<circle cx="' + cx + '" cy="' + cy + '" r="4.2" fill="#090A0C" stroke="#E5B76B" stroke-width="1.8"/>';
-          } else if (r.id === "cover_triggers") {
-            // Closed circle where binary payout switches ON ($1/sh)
-            lines += '<circle cx="' + cx + '" cy="' + cy + '" r="3.6" fill="' + st.color + '" stroke="#090A0C" stroke-width="1"/>';
+          } else if (r.id === "payout_boundary") {
+            // Closed circle at the exact 1-tick boundary where active cover pays $1/share
+            lines += '<circle cx="' + cx + '" cy="' + cy + '" r="4.0" fill="' + st.color + '" stroke="#090A0C" stroke-width="1.3"/>';
           } else {
             lines += '<circle cx="' + cx + '" cy="' + cy + '" r="2.6" fill="' + st.color + '"/>';
           }
         }
       }
 
-      // 2-Point Cliff Inset Callout (explains the exact 1-tick $0 -> $1/sh jump even when subpixel)
-      let cliffInsetSvg = "";
-      if (pinPt && !isCompact) {
+      // 2-Point Cliff Callout Strip above SVG (visible on desktop AND 390px mobile, zero curve overlap!)
+      let cliffStripHtml = "";
+      if (pinPt && trigPt) {
         const coverStrat = dec.strategies.cover?.scenarios || [];
         const pinCov = coverStrat.find((r) => r.id === "pin_risk");
-        const payCov = coverStrat.find((r) => r.coverTriggers);
-        const boxW = 216, boxH = 44;
-        const placeLeft = strikeX > W * 0.56;
-        const bx = placeLeft ? (PL + 8) : (W - PR - boxW - 8);
-        const by = PT + 6;
-        const pinLabel = "PIN $" + pinPt.price.toFixed(2) + " → $0 cover";
-        const payPrice = payCov ? ("$" + payCov.price.toFixed(2)) : (compRule + " $" + strikePrice.toFixed(2));
-        const payLabel = "PAY " + payPrice + " → " + (payCov ? ((payCov.coverNetMusdc >= 0 ? "+" : "") + "$" + payCov.coverNetMusdc.toFixed(2)) : "$1/sh");
-        cliffInsetSvg =
-          '<g transform="translate(' + bx.toFixed(1) + ',' + by + ')">'
-          + '<rect x="0" y="0" width="' + boxW + '" height="' + boxH + '" rx="2" fill="#0C0E12" stroke="#323846" stroke-width="1"/>'
-          + '<circle cx="11" cy="14" r="3.2" fill="#090A0C" stroke="#E5B76B" stroke-width="1.6"/>'
-          + '<text x="20" y="17.5" fill="#E5B76B" font-size="10.5" font-family="ui-monospace,Consolas,monospace">' + escHtml(pinLabel) + '</text>'
-          + '<circle cx="11" cy="31" r="3.2" fill="#71D6AF"/>'
-          + '<text x="20" y="34.5" fill="#71D6AF" font-size="10.5" font-family="ui-monospace,Consolas,monospace">' + escHtml(payLabel) + '</text>'
-          + '</g>';
+        const payCov = coverStrat.find((r) => r.id === "payout_boundary");
+        const pinCostStr = pinCov ? (" (" + (pinCov.coverNetMusdc >= 0 ? "+" : "") + "$" + pinCov.coverNetMusdc.toFixed(2) + " net)") : "";
+        const payNetStr = payCov ? (" (" + (payCov.coverNetMusdc >= 0 ? "+" : "") + "$" + payCov.coverNetMusdc.toFixed(2) + " net)") : "";
+        cliffStripHtml =
+          '<div class="cliff-strip">'
+          + '<span style="color:var(--amber);"><span class="cliff-dot open"></span>PIN $' + pinPt.price.toFixed(2) + ' → $0 cover' + escHtml(pinCostStr) + '</span>'
+          + '<span style="color:var(--accent);"><span class="cliff-dot closed"></span>' + escHtml(coverSide) + ' PAYS ' + escHtml(activePayRule) + ' $' + strikePrice.toFixed(2) + ' ($' + trigPt.price.toFixed(2) + ' → $1/sh' + escHtml(payNetStr) + ')</span>'
+          + '</div>';
       }
 
-      let lastTickX = -999;
-      const minGap = isCompact ? 54 : 66;
-      const xTicks = pts.map((p) => {
+      // Collision-free X ticks: skip subpixel duplicate cliff tick on the axis (both exact cliff prices are shown in cliffStripHtml above)
+      const minAxisGap = isCompact ? 56 : 64;
+      const tickItems = [];
+      for (const p of pts) {
         const x = sx(p.price);
-        const stagger = (x - lastTickX) < minGap;
-        if (!stagger) lastTickX = x;
-        const y = stagger ? (H - 5) : (H - 18);
-        return '<text x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="middle" fill="' + (p.id === "pin_risk" ? "#E5B76B" : "#8A93A6") + '" font-size="11" font-family="ui-monospace,Consolas,monospace">$' + p.price.toFixed(2) + '</text>';
+        if (tickItems.length > 0) {
+          const prev = tickItems[tickItems.length - 1];
+          if (Math.abs(x - prev.x) < 18) {
+            // Keep the exact strike/boundary label cleanly without overlapping subpixel pairs like $60.00/$60.01
+            if (p.id === "pin_risk" || Math.abs(p.price - strikePrice) < 1e-6) {
+              prev.p = p;
+              prev.x = x;
+            }
+            continue;
+          }
+        }
+        tickItems.push({ p, x });
+      }
+      let lastRow1X = -999;
+      let lastRow2X = -999;
+      const xTicks = tickItems.map(({ p, x }) => {
+        let y = H - 18;
+        if (x - lastRow1X < minAxisGap) {
+          if (x - lastRow2X < minAxisGap) return "";
+          y = H - 4;
+          lastRow2X = x;
+        } else {
+          lastRow1X = x;
+        }
+        const clampedX = Math.max(PL + 16, Math.min(W - PR - 14, x));
+        return '<text x="' + clampedX.toFixed(1) + '" y="' + y + '" text-anchor="middle" fill="' + (p.id === "pin_risk" || p.id === "payout_boundary" ? "#E5B76B" : "#8A93A6") + '" font-size="11" font-family="ui-monospace,Consolas,monospace">$' + p.price.toFixed(2) + '</text>';
       }).join("");
 
-      const strikeAlignLeft = strikeX > W * 0.65;
+      const strikeAlignLeft = strikeX > W * 0.62;
       const maxLossTag = "Max Loss -$" + dec.constraints.maxAcceptableLossUsd.toFixed(2);
       const legendHtml =
         '<div class="chart-legend">'
         + strats.map((st) => '<span class="chart-legend-item"><span class="chart-swatch" style="background:' + st.color + ';' + (st.dash ? 'border-top:2px dashed ' + st.color + ';background:transparent;height:0;' : '') + '"></span>' + escHtml(st.label) + '</span>').join("")
         + '<span class="chart-legend-item" style="color:var(--amber);"><span class="chart-swatch" style="border-top:2px dashed #E5B76B;background:transparent;height:0;"></span>' + escHtml(maxLossTag) + '</span>'
-        + '<span class="chart-legend-item" style="color:var(--muted);">○ Pin ($0 cover) · ● Payout (' + escHtml(compRule) + ' $' + strikePrice.toFixed(2) + ')</span>'
+        + '<span class="chart-legend-item" style="color:var(--muted);">○ Pin ($0 cover) · ● ' + escHtml(coverSide) + ' Payout (' + escHtml(activePayRule) + ' $' + strikePrice.toFixed(2) + ')</span>'
         + '</div>';
 
-      return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;display:block;background:#0C0E12;border:1px solid #232730;border-radius:4px;">'
+      return cliffStripHtml
+        + '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;display:block;background:#0C0E12;border:1px solid #232730;border-radius:4px;">'
         + gridSvg
         + pinBandSvg
         + '<line x1="' + PL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#3A4150" stroke-width="1.2"/>'
         + '<line x1="' + PL + '" y1="' + limitY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + limitY.toFixed(1) + '" stroke="#E5B76B" stroke-width="1.3" stroke-dasharray="5 4"/>'
         + '<line x1="' + strikeX.toFixed(1) + '" y1="' + PT + '" x2="' + strikeX.toFixed(1) + '" y2="' + (H - PB) + '" stroke="#F17D70" stroke-width="1.3" stroke-dasharray="4 3"/>'
-        + '<text x="' + (strikeAlignLeft ? (strikeX - 6) : (strikeX + 6)).toFixed(1) + '" y="' + (PT + 11) + '" text-anchor="' + (strikeAlignLeft ? "end" : "start") + '" fill="#F17D70" font-size="11" font-family="ui-monospace,Consolas,monospace">STRIKE ' + escHtml(compRule) + ' $' + strikePrice.toFixed(2) + '</text>'
+        + '<text x="' + (strikeAlignLeft ? (strikeX - 6) : (strikeX + 6)).toFixed(1) + '" y="' + (PT + 11) + '" text-anchor="' + (strikeAlignLeft ? "end" : "start") + '" fill="#F17D70" font-size="11" font-family="ui-monospace,Consolas,monospace">STRIKE ' + escHtml(yesRule) + ' $' + strikePrice.toFixed(2) + ' (' + escHtml(coverSide) + ' ' + escHtml(activePayRule) + ')</text>'
         + lines
-        + cliffInsetSvg
         + xTicks
         + '</svg>'
         + legendHtml;
@@ -4045,6 +4075,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if ($("atomicSimResult")) $("atomicSimResult").innerHTML = "";
       if ($("twoStrikeSimResult")) $("twoStrikeSimResult").innerHTML = "";
       if ($("accrueProbeResult")) $("accrueProbeResult").innerHTML = "";
+      // Immediately clear previous cluster/asset results so stale SOL cards never flash under Devnet header (and vice versa)
+      if ($("v2AtomicSection")) $("v2AtomicSection").style.display = "none";
+      if ($("heroSplit")) $("heroSplit").classList.add("single");
+      if ($("ladderSection")) $("ladderSection").style.display = "none";
+      if ($("quantEdgeSection")) $("quantEdgeSection").style.display = "none";
+      if ($("pinRiskChartCard")) $("pinRiskChartCard").style.display = "none";
+      if ($("scenariosSection")) $("scenariosSection").style.display = "none";
+      if ($("strategyCards")) $("strategyCards").innerHTML = "";
+      if ($("verdictContainer")) {
+        $("verdictContainer").innerHTML =
+          '<div class="verdict-box"><span class="badge info">LOADING ' + escHtml(asset) + ' LIVE SNAPSHOT</span>'
+          + '<div class="verdict-headline" style="font-size:20px;">Fetching Phoenix ' + escHtml(asset) + ' &amp; PREDICT pools…</div></div>';
+      }
       bumpExecForm("switched mode to " + asset);
       $("execReceiptWrap").innerHTML = "";
       $("inSub").value = "";
@@ -4412,12 +4455,13 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     <section class="card" style="border-color:rgba(113,214,175,0.35);">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
         <h2 style="margin:0;">Mode 1 — Solana Mainnet ${liveMainnetCheck?.continuityFallbackActive ? "SOL Dec 31 Continuity Pool" : "5-Strike SOL Ladder"} (<span class="mono">EPjFWdd5… USDC</span>)</h2>
-        <span class="badge pass">LIVE MAINNET RPC · SIMULATION ONLY FOR DRY-RUNS</span>
+        ${mnPools.length > 0 ? '<span class="badge pass">LIVE MAINNET RPC · SIMULATION ONLY FOR DRY-RUNS</span>' : '<span class="badge fail">MAINNET RPC UNAVAILABLE</span>'}
       </div>
       <div class="xs muted" style="margin-bottom:10px;">
         Pool state on <span class="mono">/proof</span> is read directly from Solana Mainnet RPC via <span class="mono">getMultipleAccounts</span> on every request (live dry-run <span class="mono">simulateTransaction</span> proofs execute on the <a href="/">Decision Desk</a> and in <span class="mono">npm run verify:submission</span>). Zero new founder Mainnet pool seeding spent: ClearLine routes into PREDICT&apos;s official pre-seeded Mainnet SOL pools (Dec 15 ladder + official Dec 31 continuity fallback) and discloses exact resolver authority &amp; basis risk.
       </div>
       ${liveMainnetCheck?.continuityFallbackActive && liveMainnetCheck?.continuityNotice ? `<div class="notice warn xs" style="margin-bottom:10px;"><strong>Continuity Mode Active:</strong> ${esc(liveMainnetCheck.continuityNotice)}</div>` : ""}
+      <div class="table-scroll-hint">Scroll table horizontally to inspect full ledger →</div>
       <div style="overflow-x:auto;">
         <table>
           <thead>
@@ -4454,6 +4498,7 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       <div class="xs muted" style="margin-bottom:10px;">
         Internal QA / deployer seed transactions are explicitly separated from external user runs. Because Solscan may rate-limit automated requests, every signature also has a copy button for direct RPC verification via <span class="mono">getTransaction</span>.
       </div>
+      <div class="table-scroll-hint">Scroll table horizontally to inspect full ledger →</div>
       <div style="overflow-x:auto;">
         <table>
           <thead>
