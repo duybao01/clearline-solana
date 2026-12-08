@@ -2394,10 +2394,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const importLatestStored = async (initialRaw) => {
           let curRaw = initialRaw;
           while (curRaw) {
-            let saved;
-            try { saved = JSON.parse(curRaw); } catch { return null; }
-            let privKey;
+            let saved, pubBytes, pubkey, privKey;
             try {
+              saved = JSON.parse(curRaw);
+              if (!saved || typeof saved !== "object" || typeof saved.pubB64 !== "string" || !saved.privJwk) return null;
+              pubBytes = b64ToBytes(saved.pubB64);
+              if (!(pubBytes instanceof Uint8Array) || pubBytes.length !== 32) return null;
+              pubkey = encodeBase58(pubBytes);
               privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
             } catch {
               return null;
@@ -2409,8 +2412,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               curRaw = latestRaw;
               continue;
             }
-            const pubBytes = b64ToBytes(saved.pubB64);
-            burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
+            burner = { privKey, pubBytes, pubkey };
             $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
             $("burnerPub").title = burner.pubkey;
             return burner;
