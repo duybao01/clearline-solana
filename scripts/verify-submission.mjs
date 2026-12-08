@@ -44,15 +44,38 @@ function record(name, pass, evidence) {
 }
 
 async function rpc(method, params) {
-  const res = await fetch(DEVNET_RPC, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = await res.json();
-  if (body.error) throw new Error(JSON.stringify(body.error));
-  return body.result;
+  const urls = [...new Set([DEVNET_RPC, "https://api.devnet.solana.com"])];
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const url = urls[attempt % urls.length];
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`RPC HTTP ${res.status}`);
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        continue;
+      }
+      const body = await res.json();
+      if (body.error) {
+        if (body.error.code === 429 || String(body.error.message || "").toLowerCase().includes("too many requests")) {
+          lastErr = new Error(JSON.stringify(body.error));
+          await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(JSON.stringify(body.error));
+      }
+      return body.result;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+    }
+  }
+  throw lastErr || new Error("Devnet RPC unavailable");
 }
 
 function txTokenDeltasForOwner(tx, ownerStr) {

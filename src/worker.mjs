@@ -112,8 +112,8 @@ function getRpcCandidates(env, cluster = "devnet") {
   const urls = [];
   if (cluster === "mainnet-beta") {
     if (env?.HELIUS_MAINNET_RPC) urls.push(env.HELIUS_MAINNET_RPC);
-    urls.push("https://api.mainnet-beta.solana.com");
     if (env?.SOLANA_MAINNET_FALLBACK_RPC) urls.push(env.SOLANA_MAINNET_FALLBACK_RPC);
+    urls.push("https://api.mainnet-beta.solana.com");
   } else {
     if (env?.HELIUS_DEVNET_RPC) urls.push(env.HELIUS_DEVNET_RPC);
     urls.push(env?.SOLANA_DEVNET_FALLBACK_RPC || "https://api.devnet.solana.com");
@@ -141,7 +141,7 @@ async function clusterRpcRaw(env, cluster, method, params) {
         });
         continue;
       }
-      if (res.status >= 500) {
+      if (res.status === 401 || res.status === 403 || res.status >= 500) {
         lastErr = new HttpError(502, `${cluster} RPC HTTP ${res.status}`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
         continue;
       }
@@ -149,6 +149,10 @@ async function clusterRpcRaw(env, cluster, method, params) {
       if (body?.error?.code === 429 || String(body?.error?.message || "").toLowerCase().includes("too many requests")) {
         saw429 = true;
         lastErr = new HttpError(429, `${cluster} RPC rate-limited`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 10 });
+        continue;
+      }
+      if (body?.error?.code === 403 || String(body?.error?.message || "").toLowerCase().includes("blocked")) {
+        lastErr = new HttpError(502, `${cluster} RPC blocked on candidate endpoint`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
         continue;
       }
       return body;
