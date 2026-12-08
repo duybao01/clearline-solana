@@ -180,14 +180,15 @@ function strictOptCluster(v) {
   return v === "devnet" || v === "mainnet-beta" ? v : null;
 }
 
-const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
 
 function assertLegacyMessageStructure(msgBytes) {
   if (!(msgBytes instanceof Uint8Array) || msgBytes.length < 36 || msgBytes.length > 1167) {
     throw new Error("Malformed or oversized Legacy Solana transaction message");
   }
-  if ((msgBytes[0] & 0x80) !== 0 || msgBytes[0] !== 1) {
-    throw new Error("Non-Legacy or unsupported signer-count transaction message");
+  // Fee payer is account[0] and MUST be a writable signer: when numRequiredSignatures === 1, numReadonlySignedAccounts MUST be 0!
+  if ((msgBytes[0] & 0x80) !== 0 || msgBytes[0] !== 1 || msgBytes[1] !== 0) {
+    throw new Error("Non-Legacy or invalid fee-payer signer header in transaction message");
   }
   const readCu16 = (buf, off) => {
     let val = 0, shift = 0, p = off;
@@ -203,8 +204,8 @@ function assertLegacyMessageStructure(msgBytes) {
   let pos = 3;
   const [keyCount, afterKeysLen] = readCu16(msgBytes, pos);
   pos = afterKeysLen;
-  if (keyCount < 1 || keyCount > 64) throw new Error("Invalid account key count in transaction message");
-  if (msgBytes[1] > 1 || msgBytes[2] > keyCount - 1) throw new Error("Invalid message header readonly counts");
+  if (keyCount < 2 || keyCount > 64) throw new Error("Invalid account key count in transaction message");
+  if (msgBytes[2] > keyCount - 1) throw new Error("Invalid message header readonly counts");
   const keysEnd = pos + keyCount * 32;
   if (keysEnd + 32 >= msgBytes.length) throw new Error("Truncated account keys or blockhash in transaction message");
   pos = keysEnd + 32; // skip 32-byte recentBlockhash
@@ -214,7 +215,7 @@ function assertLegacyMessageStructure(msgBytes) {
   for (let i = 0; i < ixCount; i++) {
     if (pos >= msgBytes.length) throw new Error("Truncated instruction header");
     const progIdx = msgBytes[pos++];
-    if (progIdx >= keyCount) throw new Error("Instruction programIdIndex out of bounds");
+    if (progIdx < 1 || progIdx >= keyCount) throw new Error("Instruction programIdIndex out of bounds");
     const [accLen, afterAccLen] = readCu16(msgBytes, pos);
     pos = afterAccLen;
     if (pos + accLen > msgBytes.length) throw new Error("Truncated instruction account indices");
@@ -229,19 +230,31 @@ function assertLegacyMessageStructure(msgBytes) {
   if (pos !== msgBytes.length) throw new Error("Trailing unexpected bytes in transaction message");
 }
 
-async function readJsonObject(request, { maxBytes = 16_384, allowEmpty = false } = {}) {
+async function readBoundedWireText(request, maxBytes) {
   const clHeader = request.headers.get("content-length");
   if (clHeader !== null && /^\d+$/.test(clHeader.trim()) && Number(clHeader.trim()) > maxBytes) {
-    return { errorRes: jsonResponse({ ok: false, error: `Request payload exceeds ${maxBytes}-byte limit` }, 413) };
+    return { oversize: true };
   }
-  let rawText;
+  let rawBytes;
   try {
-    rawText = await request.text();
+    rawBytes = new Uint8Array(await request.arrayBuffer());
   } catch {
-    return { errorRes: jsonResponse({ ok: false, error: "Unable to read request body" }, 400) };
+    return { readError: true };
   }
-  if (UTF8_ENCODER.encode(rawText).byteLength > maxBytes) {
+  // Enforce exact raw wire byte length BEFORE UTF-8 decoding so leading UTF-8 BOMs cannot bypass maxBytes!
+  if (rawBytes.byteLength > maxBytes) {
+    return { oversize: true };
+  }
+  return { rawText: UTF8_DECODER.decode(rawBytes) };
+}
+
+async function readJsonObject(request, { maxBytes = 16_384, allowEmpty = false } = {}) {
+  const { rawText, oversize, readError } = await readBoundedWireText(request, maxBytes);
+  if (oversize) {
     return { errorRes: jsonResponse({ ok: false, error: `Request payload exceeds ${maxBytes}-byte limit` }, 413) };
+  }
+  if (readError) {
+    return { errorRes: jsonResponse({ ok: false, error: "Unable to read request body" }, 400) };
   }
   if (rawText.trim() === "") {
     if (allowEmpty) return { body: {} };
@@ -2321,17 +2334,11 @@ async function handleApiSwapSimulate(request, env) {
 }
 
 async function handleApiRpcProxy(request, env, cluster = "devnet") {
-  const clHeader = request.headers.get("content-length");
-  if (clHeader !== null && /^\d+$/.test(clHeader.trim()) && Number(clHeader.trim()) > 12_288) {
+  const { rawText, oversize, readError } = await readBoundedWireText(request, 12_288);
+  if (oversize) {
     return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "RPC payload exceeds 12KB limit" } }, 413);
   }
-  let rawText;
-  try {
-    rawText = await request.text();
-    if (UTF8_ENCODER.encode(rawText).byteLength > 12_288) {
-      return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "RPC payload exceeds 12KB limit" } }, 413);
-    }
-  } catch {
+  if (readError) {
     return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid request body" } }, 400);
   }
   let body;

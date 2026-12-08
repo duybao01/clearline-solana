@@ -1334,7 +1334,41 @@ test("Codex Re-Audit Round 2 regressions: UTF-8 413 cap, pre-metadata malformed 
     );
     assert.equal(r413Rpc.status, 413);
 
-    // 2. Malformed Legacy message structure MUST fail BEFORE any RPC/Phoenix metadata I/O!
+    // 1b. Chunked raw-wire UTF-8 BOM body at 16,387 bytes (swap) and 12,291 bytes (rpc) MUST return 413 (BOM cannot bypass maxBytes!)
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+    const swapAscii16384 = Buffer.from(`{"pad":"${"a".repeat(16_384 - 10)}"}`, "utf8");
+    assert.equal(swapAscii16384.byteLength, 16_384);
+    const bomSwapBody = new Uint8Array(bom.length + swapAscii16384.length);
+    bomSwapBody.set(bom, 0);
+    bomSwapBody.set(swapAscii16384, 3);
+    assert.equal(bomSwapBody.byteLength, 16_387);
+    const r413BomSwap = await worker.fetch(
+      new Request("https://clearline.test/api/swap/prepare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bomSwapBody,
+      }),
+      mockEnv,
+    );
+    assert.equal(r413BomSwap.status, 413);
+
+    const rpcAscii12288 = Buffer.from(`{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["${"a".repeat(12_288 - 60)}"]}`, "utf8");
+    assert.equal(rpcAscii12288.byteLength, 12_288);
+    const bomRpcBody = new Uint8Array(bom.length + rpcAscii12288.length);
+    bomRpcBody.set(bom, 0);
+    bomRpcBody.set(rpcAscii12288, 3);
+    assert.equal(bomRpcBody.byteLength, 12_291);
+    const r413BomRpc = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/devnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bomRpcBody,
+      }),
+      mockEnv,
+    );
+    assert.equal(r413BomRpc.status, 413);
+
+    // 2. Malformed Legacy message structure (AND readonly fee-payer header msg[0]=1,msg[1]=1!) MUST fail BEFORE any RPC/Phoenix metadata I/O!
     anyRpcCalls = 0;
     phoenixCalls = 0;
     const fakeMalformedMsg = new Uint8Array(40);
@@ -1351,6 +1385,26 @@ test("Codex Re-Audit Round 2 regressions: UTF-8 413 cap, pre-metadata malformed 
     assert.equal(badSim.status, 400);
     assert.equal(anyRpcCalls, 0, "Malformed Legacy message must fail before RPC I/O");
     assert.equal(phoenixCalls, 0, "Malformed Legacy message must fail before Phoenix I/O");
+
+    // Valid length & framing EXCEPT numReadonlySignedAccounts=1 (readonly fee payer!) -> MUST reject 400 with ZERO RPC/Phoenix calls!
+    const roFeePayerMsg = new Uint8Array(3 + 1 + 64 + 32 + 1 + 4);
+    roFeePayerMsg[0] = 1; // 1 signer
+    roFeePayerMsg[1] = 1; // INVALID: readonly fee payer!
+    roFeePayerMsg[2] = 1;
+    roFeePayerMsg[3] = 2; // 2 account keys (64 bytes)
+    roFeePayerMsg[3 + 1 + 64 + 32] = 1; // 1 instruction
+    roFeePayerMsg[3 + 1 + 64 + 32 + 1] = 1; // progIdx = 1
+    const badRoSim = await worker.fetch(
+      new Request("https://clearline.test/api/swap/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: Buffer.from(roFeePayerMsg).toString("base64") }),
+      }),
+      mockEnv,
+    );
+    assert.equal(badRoSim.status, 400);
+    assert.equal(anyRpcCalls, 0, "Readonly fee-payer header must reject before RPC I/O");
+    assert.equal(phoenixCalls, 0, "Readonly fee-payer header must reject before Phoenix I/O");
 
     const fakeMalformedWire = new Uint8Array(1 + 64 + fakeMalformedMsg.length);
     fakeMalformedWire[0] = 1;

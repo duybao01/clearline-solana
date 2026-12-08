@@ -287,11 +287,11 @@ async function main() {
     `getProgramAccounts -> ${badRpcRes.status}, forgedDevnetTx(${forgedWireB64.length}b) -> ${badDevRelayRes.status}, forgedMainnetTx -> ${badMnRelayRes.status}`,
   );
 
-  // Pick a live funded Mainnet canonical-ATA holder via /api/swap/dry-run-payer for honest GV1FMGHR::swap dry-run simulation
+  // Pick a live funded Mainnet canonical-ATA holder via /api/swap/dry-run-payer and active tradable Mainnet pool dynamically (zero hardcoded pre-cutoff pool/trader!)
   const devSigner = "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs";
-  let mnSimSigner = "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N";
+  let mnSimSigner = null;
   let mnSimAmount = 0.1;
-  let mnSimRole = "fallback_authority_ata";
+  let mnSimRole = "unavailable";
   try {
     const dr = await (await fetch(`${targetUrl}/api/swap/dry-run-payer?minUsdc=0.1`)).json();
     if (dr?.ok && dr.payer) {
@@ -300,18 +300,23 @@ async function main() {
     }
   } catch {}
 
-  const liveSingleSwapPda = isContinuityMode ? decSol.selectedMarket.marketPda : MAINNET_SOL_LADDER_POOLS[2].marketPda;
+  const activeSolPoolsPre = (decSol.mainnetSolLadder || []).filter((p) => p.tradable);
+  const liveSingleSwapPda = decSol.selectedMarket?.tradable
+    ? decSol.selectedMarket.marketPda
+    : activeSolPoolsPre[0]?.marketPda || null;
   const [prepRes, mnPrepRes] = await Promise.all([
     fetch(`${targetUrl}/api/swap/prepare`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cluster: "devnet", signer: devSigner, marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100, mode: "normal" }),
     }),
-    fetch(`${targetUrl}/api/swap/prepare`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cluster: "mainnet-beta", signer: mnSimSigner, marketPda: liveSingleSwapPda, direction: "usdcToNo", amountInUsdc: mnSimAmount, slippageBps: 100 }),
-    }),
+    mnSimSigner && liveSingleSwapPda
+      ? fetch(`${targetUrl}/api/swap/prepare`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cluster: "mainnet-beta", signer: mnSimSigner, marketPda: liveSingleSwapPda, direction: "usdcToNo", amountInUsdc: mnSimAmount, slippageBps: 100 }),
+        })
+      : Promise.resolve({ ok: false, json: async () => ({ error: "Missing live dry-run payer or active Mainnet pool" }) }),
   ]);
   const prep = await prepRes.json();
   const mnPrep = await mnPrepRes.json();

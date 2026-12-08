@@ -1135,6 +1135,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let twoStrikeSimSeq = 0;
     let accrueSeq = 0;
     let burnerSeq = 0;
+    let burnerInFlight = null;
     let burnerStorageMode = "localStorage";
     let burnerConfirmedSolLamports = null;
     let burnerConfirmedMusdcRaw = null;
@@ -2352,7 +2353,15 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>WebCrypto Unavailable:</strong> Browser Ed25519 key generation requires HTTPS or localhost.</div>';
         return null;
       }
-      const mySeq = forceNew ? ++burnerSeq : burnerSeq;
+      // If a rotation or initial load is already in-flight and this is a non-forced call, join it so
+      // an auto-import can NEVER read stale pre-rotation localStorage and overwrite a newer burner (#15)!
+      if (!forceNew && burnerInFlight) {
+        return await burnerInFlight;
+      }
+      if (!forceNew && burner) {
+        return burner;
+      }
+      const mySeq = ++burnerSeq;
       if (forceNew) {
         burnerConfirmedSolLamports = null;
         burnerConfirmedMusdcRaw = null;
@@ -2360,49 +2369,57 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("burnerMusdc").textContent = "—";
         bumpExecForm("generated new burner keypair");
       }
-      let storedRaw = null;
-      try {
-        storedRaw = localStorage.getItem(KEY);
-        burnerStorageMode = "localStorage";
-      } catch {
-        burnerStorageMode = "session";
-      }
-      if (!forceNew && storedRaw) {
+      const task = (async () => {
+        let storedRaw = null;
         try {
-          const saved = JSON.parse(storedRaw);
-          const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
-          if (mySeq !== burnerSeq) return burner;
-          const pubBytes = b64ToBytes(saved.pubB64);
-          burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
-          $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
-          $("burnerPub").title = burner.pubkey;
-          return burner;
-        } catch {}
-      }
-      try {
-        const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
-        if (mySeq !== burnerSeq) return burner;
-        const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
-        if (mySeq !== burnerSeq) return burner;
-        const pubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
-        if (mySeq !== burnerSeq) return burner;
-        try {
-          localStorage.setItem(KEY, JSON.stringify({ privJwk, pubB64: bytesToB64(pubBytes) }));
+          storedRaw = localStorage.getItem(KEY);
           burnerStorageMode = "localStorage";
         } catch {
           burnerStorageMode = "session";
         }
-        burner = { privKey: kp.privateKey, pubBytes, pubkey: encodeBase58(pubBytes) };
-        $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
-        $("burnerPub").title = burner.pubkey;
-        logExec("Generated local WebCrypto Ed25519 Devnet burner (" + burnerStorageMode + "): " + burner.pubkey);
-        return burner;
-      } catch (err) {
-        if (mySeq !== burnerSeq) return burner;
-        logExec("WebCrypto Ed25519 burner generation failed: " + (err?.message || err));
-        $("burnerPub").textContent = "Ed25519 unsupported";
-        $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Browser Ed25519 Unsupported:</strong> ' + escHtml(err?.message || err) + '</div>';
-        return null;
+        if (!forceNew && storedRaw) {
+          try {
+            const saved = JSON.parse(storedRaw);
+            const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
+            if (mySeq !== burnerSeq) return burner;
+            const pubBytes = b64ToBytes(saved.pubB64);
+            burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
+            $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
+            $("burnerPub").title = burner.pubkey;
+            return burner;
+          } catch {}
+        }
+        try {
+          const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+          if (mySeq !== burnerSeq) return burner;
+          const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+          if (mySeq !== burnerSeq) return burner;
+          const pubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+          if (mySeq !== burnerSeq) return burner;
+          try {
+            localStorage.setItem(KEY, JSON.stringify({ privJwk, pubB64: bytesToB64(pubBytes) }));
+            burnerStorageMode = "localStorage";
+          } catch {
+            burnerStorageMode = "session";
+          }
+          burner = { privKey: kp.privateKey, pubBytes, pubkey: encodeBase58(pubBytes) };
+          $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
+          $("burnerPub").title = burner.pubkey;
+          logExec("Generated local WebCrypto Ed25519 Devnet burner (" + burnerStorageMode + "): " + burner.pubkey);
+          return burner;
+        } catch (err) {
+          if (mySeq !== burnerSeq) return burner;
+          logExec("WebCrypto Ed25519 burner generation failed: " + (err?.message || err));
+          $("burnerPub").textContent = "Ed25519 unsupported";
+          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Browser Ed25519 Unsupported:</strong> ' + escHtml(err?.message || err) + '</div>';
+          return null;
+        }
+      })();
+      burnerInFlight = task;
+      try {
+        return await task;
+      } finally {
+        if (burnerInFlight === task) burnerInFlight = null;
       }
     }
 
@@ -2841,6 +2858,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const expectedMint = cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
       const unitLbl = cluster === "mainnet-beta" ? "USDC" : "mUSDC";
       const startCluster = cluster;
+      let txBarSlotEl = null;
       const paintReceipt = (html, { allowDismiss = false } = {}) => {
         if (containerEl && currentCluster() === startCluster) {
           containerEl.innerHTML = html;
@@ -2848,11 +2866,20 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
         const bar = $("liveTxStatusBar");
         if (bar) {
-          bar.innerHTML = allowDismiss && html.endsWith("</div>")
-            ? html.slice(0, -6) + ' <button type="button" class="btn ghost tiny" id="btnDismissLiveTx" style="margin-left:6px;">Dismiss</button></div>'
+          // Each broadcast TX gets its own independent child slot inside #liveTxStatusBar so overlapping polls
+          // completing in ANY order NEVER erase each other's Solscan receipt links (#11)!
+          if (!txBarSlotEl || !txBarSlotEl.parentNode) {
+            txBarSlotEl = document.createElement("div");
+            txBarSlotEl.setAttribute("data-tx-slot", txSig);
+            if (bar.firstChild) bar.insertBefore(txBarSlotEl, bar.firstChild);
+            else bar.appendChild(txBarSlotEl);
+          }
+          txBarSlotEl.innerHTML = allowDismiss && html.endsWith("</div>")
+            ? html.slice(0, -6) + ' <button type="button" class="btn ghost tiny" data-dismiss-tx="1" style="margin-left:6px;">Dismiss</button></div>'
             : html;
-          wireCopySigButtons(bar);
-          if ($("btnDismissLiveTx")) $("btnDismissLiveTx").onclick = () => { bar.innerHTML = ""; };
+          wireCopySigButtons(txBarSlotEl);
+          const disBtn = txBarSlotEl.querySelector('[data-dismiss-tx="1"]');
+          if (disBtn) disBtn.onclick = () => { if (txBarSlotEl?.parentNode) txBarSlotEl.parentNode.removeChild(txBarSlotEl); };
         }
       };
       lastReceiptWasSimulation = false;
@@ -3898,9 +3925,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       a.click();
     };
 
-    ["inWallet", "inSub", "inMaxLoss", "inMinExp", "inSlippage"].forEach((id) => {
+    ["inWallet", "inSub", "inMaxLoss", "inMinExp", "inSlippage", "inStressSide", "inStressQty"].forEach((id) => {
       const onRiskEdit = () => {
         if (id === "inWallet") walletSource = "user";
+        // Cancel any in-flight evaluation so a slow response can NEVER overwrite the user's edited risk input or URL!
+        evalRequestSeq++;
+        if (evalAbortController) {
+          try { evalAbortController.abort(); } catch {}
+          evalAbortController = null;
+        }
+        if ($("btnEvaluate")) {
+          $("btnEvaluate").disabled = false;
+          $("btnEvaluate").textContent = "Re-Evaluate Live";
+        }
         atomicSimSeq++;
         twoStrikeSimSeq++;
         cancelInProgressV2Cards("risk inputs edited");
