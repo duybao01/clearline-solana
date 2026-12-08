@@ -48,7 +48,7 @@ function record(name, pass, evidence) {
 async function rpc(method, params) {
   const urls = [...new Set([DEVNET_RPC, "https://api.devnet.solana.com"])];
   let lastErr = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     const url = urls[attempt % urls.length];
     try {
       const res = await fetch(url, {
@@ -59,14 +59,14 @@ async function rpc(method, params) {
       });
       if (res.status === 429 || res.status >= 500) {
         lastErr = new Error(`RPC HTTP ${res.status}`);
-        await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, Math.min(5000, 1100 * (attempt + 1))));
         continue;
       }
       const body = await res.json();
       if (body.error) {
-        if (body.error.code === 429 || String(body.error.message || "").toLowerCase().includes("too many requests")) {
+        if (body.error.code === 429 || body.error.code === -32005 || String(body.error.message || "").toLowerCase().includes("too many requests")) {
           lastErr = new Error(JSON.stringify(body.error));
-          await new Promise((r) => setTimeout(r, 1100 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, Math.min(5000, 1200 * (attempt + 1))));
           continue;
         }
         throw new Error(JSON.stringify(body.error));
@@ -74,14 +74,14 @@ async function rpc(method, params) {
       return body.result;
     } catch (err) {
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, Math.min(5000, 1000 * (attempt + 1))));
     }
   }
   throw lastErr || new Error("Devnet RPC unavailable");
 }
 
 async function rpcGetTx(sig) {
-  await new Promise((r) => setTimeout(r, 160));
+  await new Promise((r) => setTimeout(r, 260));
   return rpc("getTransaction", [sig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
 }
 
@@ -364,45 +364,70 @@ async function main() {
   );
 
   // 3b. V2 Checks: Atomic Cross-Protocol Blend (Phoenix + PREDICT in 1 TX), Bidirectional Rollback (24578 & 6007), 2-Strike Atomic Bundle, Accrue Probe, and Full Tamper Matrix
-  // Dynamically read live trader, side, subaccount, and active Mainnet pool from /api/decision?asset=SOL so verification survives wallet changes & Dec 15 cutoff!
+  // Strictly read live trader, side, subaccount, and active Mainnet pools dynamically from /api/decision?asset=SOL (zero hardcoded pre-cutoff keys or fallback traders!)
   const apLive = decSol.decision?.atomicBlendPlan;
-  const atomicSigner = decSol.snapshots?.phoenixTrader?.wallet || "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ";
-  const atomicSub = apLive?.subaccountIndex ?? 0;
-  const atomicSide = apLive?.phoenixSide ?? 1;
-  const atomicLots = Math.max(1, Math.min(10, apLive?.currentBaseLots || 10));
-  const atomicMktKey = isContinuityMode ? decSol.selectedMarket.key : "sol_65";
-  const atomicSpendUsdc = isContinuityMode ? 0.25 : 2;
+  const activeSolPools = (decSol.mainnetSolLadder || []).filter((p) => p.tradable);
+  const atomicSigner = decSol.snapshots?.phoenixTrader?.wallet || null;
+  const atomicSub = apLive?.subaccountIndex ?? decSol.decision?.trader?.subaccountIndex ?? 0;
+  const atomicSide = apLive?.phoenixSide ?? (decSol.decision?.trader?.side === "SHORT" ? 0 : 1);
+  const atomicLots = Math.max(1, Math.min(10, Math.abs(Number(apLive?.currentBaseLots ?? decSol.decision?.trader?.basePositionLots ?? 0)) || 1));
+  const sortedByDepth = [...activeSolPools].sort((a, b) => Number(b.vaultUsdcUi || 0) - Number(a.vaultUsdcUi || 0));
+  const atomicPoolObj =
+    activeSolPools.find((p) => p.marketPda === apLive?.coverMarketPda) ||
+    sortedByDepth[0] ||
+    decSol.selectedMarket ||
+    null;
+  const atomicMktKey = atomicPoolObj?.key || null;
+  const atomicSpendUsdc = Number(atomicPoolObj?.vaultUsdcUi || 0) < 3 ? 0.25 : 2;
   const atomicDir = atomicSide === 1 ? "usdcToNo" : "usdcToYes";
-  const accrueMktKey = isContinuityMode ? decSol.selectedMarket.key : "sol_55";
+  const twoStrikePools = sortedByDepth.slice(0, 2);
+  const canRunTwoStrike = twoStrikePools.length >= 2;
+  const accruePoolObj = activeSolPools.find((p) => p.tradable && Number(p.lEffUi || 0) > 0) || activeSolPools[0] || null;
+  const accrueMktKey = accruePoolObj?.key || null;
 
   const [abPassPrep, ab24578Prep, ab6007Prep, twoStrikePrep, accrueProbeRes] = await Promise.all([
-    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ signer: atomicSigner, subaccountIndex: atomicSub, marketKey: atomicMktKey, direction: atomicDir, amountInUsdc: atomicSpendUsdc, slippageBps: 200, trimBaseLots: atomicLots, phoenixSide: atomicSide, simulationFault: "none" }),
-    }).then(async (r) => ({ status: r.status, json: await r.json() })),
-    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ signer: atomicSigner, subaccountIndex: atomicSub, marketKey: atomicMktKey, direction: atomicDir, amountInUsdc: atomicSpendUsdc, slippageBps: 200, trimBaseLots: atomicLots, phoenixSide: atomicSide, simulationFault: "phoenix_ioc_abort_24578" }),
-    }).then(async (r) => ({ status: r.status, json: await r.json() })),
-    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ signer: atomicSigner, subaccountIndex: atomicSub, marketKey: atomicMktKey, direction: atomicDir, amountInUsdc: atomicSpendUsdc, slippageBps: 200, trimBaseLots: atomicLots, phoenixSide: atomicSide, simulationFault: "predict_slippage_6007" }),
-    }).then(async (r) => ({ status: r.status, json: await r.json() })),
-    isContinuityMode
+    atomicSigner && atomicMktKey
+      ? fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signer: atomicSigner, subaccountIndex: atomicSub, marketKey: atomicMktKey, direction: atomicDir, amountInUsdc: atomicSpendUsdc, slippageBps: 200, trimBaseLots: atomicLots, phoenixSide: atomicSide, simulationFault: "none" }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() }))
+      : Promise.resolve({ status: 0, json: { error: "Missing live atomicSigner or active Mainnet pool" } }),
+    atomicSigner && atomicMktKey
+      ? fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signer: atomicSigner, subaccountIndex: atomicSub, marketKey: atomicMktKey, direction: atomicDir, amountInUsdc: atomicSpendUsdc, slippageBps: 200, trimBaseLots: atomicLots, phoenixSide: atomicSide, simulationFault: "phoenix_ioc_abort_24578" }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() }))
+      : Promise.resolve({ status: 0, json: { error: "Missing live atomicSigner or active Mainnet pool" } }),
+    atomicSigner && atomicMktKey
+      ? fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signer: atomicSigner, subaccountIndex: atomicSub, marketKey: atomicMktKey, direction: atomicDir, amountInUsdc: atomicSpendUsdc, slippageBps: 200, trimBaseLots: atomicLots, phoenixSide: atomicSide, simulationFault: "predict_slippage_6007" }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() }))
+      : Promise.resolve({ status: 0, json: { error: "Missing live atomicSigner or active Mainnet pool" } }),
+    !canRunTwoStrike
       ? Promise.resolve({ status: 200, json: { continuitySinglePool: true } })
       : fetch(`${targetUrl}/api/two-strike/prepare`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ signer: atomicSigner, slippageBps: 500, legs: [{ marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2 }, { marketKey: "sol_60", direction: "usdcToNo", amountInUsdc: 2 }] }),
+          body: JSON.stringify({
+            signer: atomicSigner,
+            slippageBps: 500,
+            legs: [
+              { marketKey: twoStrikePools[0].key, direction: atomicDir, amountInUsdc: 2 },
+              { marketKey: twoStrikePools[1].key, direction: atomicDir, amountInUsdc: 2 },
+            ],
+          }),
         }).then(async (r) => ({ status: r.status, json: await r.json() })),
-    fetch(`${targetUrl}/api/pm-amm/accrue-probe`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ marketKey: accrueMktKey }),
-    }).then(async (r) => ({ status: r.status, json: await r.json() })),
+    accrueMktKey
+      ? fetch(`${targetUrl}/api/pm-amm/accrue-probe`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ marketKey: accrueMktKey }),
+        }).then(async (r) => ({ status: r.status, json: await r.json() }))
+      : Promise.resolve({ status: 0, json: { error: "No active Mainnet SOL pool for accrue probe" } }),
   ]);
 
   const [abPassSim, ab24578Sim, ab6007Sim, twoStrikeSim] = await Promise.all([
@@ -420,6 +445,10 @@ async function main() {
       : Promise.resolve(null),
   ]);
 
+  const passBeforeLots = abPassSim?.postStateDiff?.phoenix?.beforeBaseLots;
+  const passAfterLots = abPassSim?.postStateDiff?.phoenix?.afterBaseLots;
+  const expectedAfterLots =
+    Number.isInteger(passBeforeLots) ? passBeforeLots + (atomicSide === 1 ? -atomicLots : atomicLots) : null;
   const abPassOk = Boolean(
     abPassPrep.status === 200 &&
       abPassPrep.json.wireBytesLength <= 1232 &&
@@ -427,6 +456,9 @@ async function main() {
       abPassSim.err === null &&
       abPassSim.phoenixSucceeded === true &&
       abPassSim.pmAmmSucceeded === true &&
+      Number.isInteger(passBeforeLots) &&
+      Number.isInteger(passAfterLots) &&
+      passAfterLots === expectedAfterLots &&
       abPassSim.postStateDiff?.phoenix?.effectiveFilledBaseLots === atomicLots &&
       Math.abs((abPassSim.postStateDiff?.usdcDeltaUi ?? 0) + atomicSpendUsdc) < 1e-5 &&
       abPassSim.postStateDiff?.legs?.[0]?.sharesDeltaUi > 0,
@@ -434,9 +466,11 @@ async function main() {
   record(
     "V2 Module A: Atomic Cross-Protocol Blend (Phoenix Perp Trim + PREDICT Swap in 1 Legacy TX)",
     abPassOk,
-    `pool=${atomicMktKey}, wire=${abPassPrep.json?.wireBytesLength}B, CU=${abPassSim?.unitsConsumed}, err=${JSON.stringify(abPassSim?.err)}, lots=${abPassSim?.postStateDiff?.phoenix?.beforeBaseLots}->${abPassSim?.postStateDiff?.phoenix?.afterBaseLots}, usdc=${abPassSim?.postStateDiff?.usdcDeltaUi}, out=+${abPassSim?.postStateDiff?.legs?.[0]?.sharesDeltaUi}`,
+    `pool=${atomicMktKey}, wire=${abPassPrep.json?.wireBytesLength}B, CU=${abPassSim?.unitsConsumed}, err=${JSON.stringify(abPassSim?.err)}, lots=${passBeforeLots}->${passAfterLots}, usdc=${abPassSim?.postStateDiff?.usdcDeltaUi}, out=+${abPassSim?.postStateDiff?.legs?.[0]?.sharesDeltaUi}`,
   );
 
+  const rbBeforeLots = ab6007Sim?.postStateDiff?.phoenix?.beforeBaseLots;
+  const rbAfterLots = ab6007Sim?.postStateDiff?.phoenix?.afterBaseLots;
   const abRollbackOk = Boolean(
     ab24578Sim?.rollbackProof?.direction === "LEG1_PHOENIX_IOC_ABORT_24578" &&
       ab24578Sim.pmAmmInvoked === false &&
@@ -444,12 +478,14 @@ async function main() {
       ab6007Sim?.rollbackProof?.direction === "LEG2_PREDICT_SLIPPAGE_6007_ROLLED_BACK_PHOENIX" &&
       ab6007Sim.phoenixSucceeded === true &&
       ab6007Sim.postStateDiff?.usdcDeltaUi === 0 &&
-      ab6007Sim.postStateDiff?.phoenix?.beforeBaseLots === ab6007Sim.postStateDiff?.phoenix?.afterBaseLots,
+      Number.isInteger(rbBeforeLots) &&
+      Number.isInteger(rbAfterLots) &&
+      rbBeforeLots === rbAfterLots,
   );
   record(
     "V2 Module A/D: Bidirectional Atomic Rollback Proof (Phoenix 24578 Abort + PREDICT 6007 Rolls Back Phoenix)",
     abRollbackOk,
-    `leg1Abort=${ab24578Sim?.rollbackProof?.direction}(pmInvoked=${ab24578Sim?.pmAmmInvoked},usdc=${ab24578Sim?.postStateDiff?.usdcDeltaUi}), leg2Rollback=${ab6007Sim?.rollbackProof?.direction}(phxPreFill=${ab6007Sim?.phoenixSucceeded},lots=${ab6007Sim?.postStateDiff?.phoenix?.beforeBaseLots}->${ab6007Sim?.postStateDiff?.phoenix?.afterBaseLots})`,
+    `leg1Abort=${ab24578Sim?.rollbackProof?.direction}(pmInvoked=${ab24578Sim?.pmAmmInvoked},usdc=${ab24578Sim?.postStateDiff?.usdcDeltaUi}), leg2Rollback=${ab6007Sim?.rollbackProof?.direction}(phxPreFill=${ab6007Sim?.phoenixSucceeded},lots=${rbBeforeLots}->${rbAfterLots})`,
   );
 
   const accrueDeltaYes = BigInt(accrueProbeRes.json?.accrualDelta?.yesDistributedDeltaRaw || 0);
@@ -460,9 +496,12 @@ async function main() {
       accrueProbeRes.json?.unitsConsumed > 0 &&
       accrueProbeRes.json?.beforeSlot > 0 &&
       accrueProbeRes.json?.simSlot > 0 &&
-      (accrueDeltaYes > 0n || accrueDeltaNo > 0n || (accrueProbeRes.json?.accrualDelta?.elapsedSeconds ?? 0) > 0),
+      accrueProbeRes.json?.sameSlotObservation === true &&
+      accrueProbeRes.json?.accrualObserved === true &&
+      (accrueProbeRes.json?.accrualDelta?.elapsedSeconds ?? 0) > 0 &&
+      (accrueDeltaYes > 0n || accrueDeltaNo > 0n),
   );
-  const twoStrikeOk = isContinuityMode
+  const twoStrikeOk = !canRunTwoStrike
     ? decSol.decision?.twoStrikeLadder?.available === false
     : Boolean(
         twoStrikePrep.status === 200 &&
@@ -476,9 +515,9 @@ async function main() {
   record(
     "V2 Module B/C: Atomic 2-Strike PREDICT Bundle (1 TX) + Live Mainnet pm-AMM Accrue Probe",
     twoStrikeOk && accrueOk,
-    isContinuityMode
-      ? `2strike=continuity_1pool(honest unavailable), accrue=(pool=${accrueMktKey}, slots=${accrueProbeRes.json?.beforeSlot}->${accrueProbeRes.json?.simSlot}, CU=${accrueProbeRes.json?.unitsConsumed}, yesDelta=+${accrueDeltaYes}, noDelta=+${accrueDeltaNo})`
-      : `2strike=(${twoStrikePrep.json?.wireBytesLength}B, CU=${twoStrikeSim?.unitsConsumed}, pmSucc=${twoStrikeSim?.pmAmmSuccessCount}, usdc=${twoStrikeSim?.postStateDiff?.usdcDeltaUi}, legs=${JSON.stringify(twoStrikeSim?.postStateDiff?.legs?.map((l) => l.sharesDeltaUi))}), accrue=(slots=${accrueProbeRes.json?.beforeSlot}->${accrueProbeRes.json?.simSlot}, CU=${accrueProbeRes.json?.unitsConsumed}, yesDelta=+${accrueDeltaYes})`,
+    !canRunTwoStrike
+      ? `2strike=continuity_1pool(honest unavailable), accrue=(pool=${accrueMktKey}, mode=${accrueProbeRes.json?.slotObservationMode}, slots=${accrueProbeRes.json?.beforeSlot}->${accrueProbeRes.json?.simSlot}, CU=${accrueProbeRes.json?.unitsConsumed}, yesDelta=+${accrueDeltaYes}, noDelta=+${accrueDeltaNo})`
+      : `2strike=(pools=${twoStrikePools.map((p) => p.key).join("+")}, ${twoStrikePrep.json?.wireBytesLength}B, CU=${twoStrikeSim?.unitsConsumed}, pmSucc=${twoStrikeSim?.pmAmmSuccessCount}, usdc=${twoStrikeSim?.postStateDiff?.usdcDeltaUi}, legs=${JSON.stringify(twoStrikeSim?.postStateDiff?.legs?.map((l) => l.sharesDeltaUi))}), accrue=(pool=${accrueMktKey}, mode=${accrueProbeRes.json?.slotObservationMode}, slots=${accrueProbeRes.json?.beforeSlot}->${accrueProbeRes.json?.simSlot}, CU=${accrueProbeRes.json?.unitsConsumed}, yesDelta=+${accrueDeltaYes})`,
   );
 
   // V2 Relay & Simulation Tamper Matrix: test real Ed25519-signed out-of-bounds ticks, non-ReduceOnly, partial-fill IOC, malformed accrue JSON & strict schema rejections!

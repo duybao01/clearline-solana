@@ -1260,3 +1260,139 @@ test("Chaos & Longevity regression: strict JSON schemas, 413 cap, safe-int sub, 
     globalThis.fetch = origFetch;
   }
 });
+
+test("Codex Re-Audit Round 2 regressions: UTF-8 413 cap, pre-metadata malformed tx 0-I/O reject, RPC error:{} failover, and ttl=0 Phoenix coalescing", async () => {
+  const worker = (await import("../src/worker.mjs")).default;
+  const { fetchPhoenixTrader } = await import("../src/phoenix.mjs");
+
+  const origFetch = globalThis.fetch;
+  let primaryHits = 0;
+  let secondaryHits = 0;
+  let phoenixCalls = 0;
+  let anyRpcCalls = 0;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://perp-api.phoenix.trade/")) {
+      phoenixCalls++;
+      await new Promise((r) => setTimeout(r, 25));
+      return new Response(JSON.stringify({ authority: "coalesce-test", slot: 123, snapshot: { subaccounts: [] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    anyRpcCalls++;
+    if (u === "https://rpc-empty-err.test") {
+      primaryHits++;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u === "https://rpc-ok.test") {
+      secondaryHits++;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { context: { slot: 999 }, value: 0 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const mockEnv = {
+    HELIUS_DEVNET_RPC: "https://rpc-empty-err.test",
+    SOLANA_DEVNET_FALLBACK_RPC: "https://rpc-ok.test",
+    HELIUS_MAINNET_RPC: "https://rpc-empty-err.test",
+    SOLANA_MAINNET_FALLBACK_RPC: "https://rpc-ok.test",
+  };
+
+  try {
+    // 1. UTF-8 multi-byte oversize body (>16,384 UTF-8 bytes even though UTF-16 length < 16,384!) -> HTTP 413
+    const utf8Over16k = JSON.stringify({ pad: "€".repeat(6000) });
+    assert.ok(utf8Over16k.length < 16_384, "UTF-16 length is under 16KB");
+    assert.ok(Buffer.byteLength(utf8Over16k, "utf8") > 16_384, "UTF-8 byte length exceeds 16KB");
+    const r413Swap = await worker.fetch(
+      new Request("https://clearline.test/api/swap/prepare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: utf8Over16k,
+      }),
+      mockEnv,
+    );
+    assert.equal(r413Swap.status, 413);
+
+    const utf8Over12k = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: ["€".repeat(4500)] });
+    assert.ok(utf8Over12k.length < 12_288);
+    assert.ok(Buffer.byteLength(utf8Over12k, "utf8") > 12_288);
+    const r413Rpc = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/devnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: utf8Over12k,
+      }),
+      mockEnv,
+    );
+    assert.equal(r413Rpc.status, 413);
+
+    // 2. Malformed Legacy message structure MUST fail BEFORE any RPC/Phoenix metadata I/O!
+    anyRpcCalls = 0;
+    phoenixCalls = 0;
+    const fakeMalformedMsg = new Uint8Array(40);
+    fakeMalformedMsg[0] = 1; // numRequiredSignatures = 1
+    fakeMalformedMsg[3] = 5; // claims 5 keys (needs 160 bytes) but buffer is only 40 bytes!
+    const badSim = await worker.fetch(
+      new Request("https://clearline.test/api/swap/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: Buffer.from(fakeMalformedMsg).toString("base64") }),
+      }),
+      mockEnv,
+    );
+    assert.equal(badSim.status, 400);
+    assert.equal(anyRpcCalls, 0, "Malformed Legacy message must fail before RPC I/O");
+    assert.equal(phoenixCalls, 0, "Malformed Legacy message must fail before Phoenix I/O");
+
+    const fakeMalformedWire = new Uint8Array(1 + 64 + fakeMalformedMsg.length);
+    fakeMalformedWire[0] = 1;
+    fakeMalformedWire.set(fakeMalformedMsg, 65);
+    const badRelay = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [Buffer.from(fakeMalformedWire).toString("base64")] }),
+      }),
+      mockEnv,
+    );
+    assert.equal(badRelay.status, 403);
+    assert.equal(anyRpcCalls, 0, "Malformed wire TX must fail before RPC I/O");
+
+    // 3. Empty JSON-RPC error:{} MUST fail over from primary to secondary!
+    primaryHits = 0;
+    secondaryHits = 0;
+    const balRes = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/devnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: ["88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS"] }),
+      }),
+      mockEnv,
+    );
+    const balJson = await balRes.json();
+    assert.equal(balRes.status, 200);
+    assert.equal(primaryHits, 1);
+    assert.equal(secondaryHits, 1);
+    assert.equal(balJson.result.value, 0);
+
+    // 4. Three concurrent ttlSec=0 fresh Phoenix reads coalesce into 1 upstream HTTP call!
+    phoenixCalls = 0;
+    const results = await Promise.all([
+      fetchPhoenixTrader("96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ", 0),
+      fetchPhoenixTrader("96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ", 0),
+      fetchPhoenixTrader("96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ", 0),
+    ]);
+    assert.equal(results.length, 3);
+    assert.equal(phoenixCalls, 1, "3 concurrent ttl=0 Phoenix reads must coalesce into 1 upstream fetch");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

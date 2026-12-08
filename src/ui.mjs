@@ -284,6 +284,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       </div>
       <div class="xs muted" id="modeHint">Live Phoenix Mainnet SOL Perp × 5 Live PREDICT Mainnet USDC Pools ($50–$70, Dec 15)</div>
     </div>
+    <div id="liveTxStatusBar"></div>
 
     <!-- ROW 1: LIVE PHOENIX POSITION & RISK CONSTRAINTS -->
     <section class="card">
@@ -1123,6 +1124,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let currentData = INITIAL_PAYLOAD?.error ? null : INITIAL_PAYLOAD;
     let currentFundingUsd = Number(new URLSearchParams(location.search).get("funding") || INITIAL_PAYLOAD?.decision?.constraints?.fundingAssumptionUsd || 0) || 0;
     let walletSource = new URLSearchParams(location.search).get("wallet") ? "url" : "auto";
+    let marketExplicitlyChosen = Boolean(new URLSearchParams(location.search).get("market") || new URLSearchParams(location.search).get("strike"));
     let lastEvaluatedQueryString = INITIAL_PAYLOAD?.error ? null : (location.search.replace(/^\\?/, "") || null);
     let evalRequestSeq = 0;
     let evalAbortController = null;
@@ -1145,11 +1147,31 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let pendingPrepared = null;
 
     function cancelInProgressV2Cards(reason) {
-      for (const id of ["atomicSimResult", "twoStrikeSimResult"]) {
-        const el = $(id);
-        if (el && el.querySelector('[data-in-progress="1"]')) {
-          el.innerHTML = '<div class="notice warn xs" style="margin-bottom:0;">Cancelled — ' + escHtml(reason || "inputs changed") + '. Click Simulate to run again.</div>';
-        }
+      let hadAtomic = false;
+      let hadTwoStrike = false;
+      const aEl = $("atomicSimResult");
+      if (aEl && aEl.querySelector('[data-in-progress="1"]')) {
+        hadAtomic = true;
+        aEl.innerHTML = '<div class="notice warn xs" style="margin-bottom:0;">Cancelled — ' + escHtml(reason || "inputs changed") + '. Click Simulate to run again.</div>';
+      }
+      const tEl = $("twoStrikeSimResult");
+      if (tEl && tEl.querySelector('[data-in-progress="1"]')) {
+        hadTwoStrike = true;
+        tEl.innerHTML = '<div class="notice warn xs" style="margin-bottom:0;">Cancelled — ' + escHtml(reason || "inputs changed") + '. Click Simulate to run again.</div>';
+      }
+      // Always restore V2 simulation buttons when an in-flight run is canceled so they NEVER stay stuck disabled (#13)
+      if (hadAtomic) {
+        const apAvail = Boolean(currentData?.decision?.atomicBlendPlan?.available);
+        if ($("btnSimAtomicPass")) $("btnSimAtomicPass").disabled = !apAvail;
+        if ($("btnSimAtomic24578")) $("btnSimAtomic24578").disabled = !apAvail;
+        if ($("btnSimAtomic6007")) $("btnSimAtomic6007").disabled = !apAvail;
+      }
+      if (hadTwoStrike) {
+        const tsAvail = Boolean(currentData?.decision?.twoStrikeLadder?.available && currentData?.decision?.twoStrikeLadder?.bestCandidate);
+        if ($("btnSimTwoStrike")) $("btnSimTwoStrike").disabled = !tsAvail;
+      }
+      if (hadAtomic || hadTwoStrike) {
+        updateV2SignButtons();
       }
     }
 
@@ -1489,7 +1511,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
       sp.set("slippageBps", String(slipVal));
 
-      if (!omitMarket) {
+      if (!omitMarket && (marketExplicitlyChosen || (currentAsset === "SOL" && normalizeMarketSelectValue($("inMarket").value, null, currentAsset) !== "auto"))) {
         const mktVal = normalizeMarketSelectValue($("inMarket").value, null, currentAsset);
         $("inMarket").value = mktVal;
         sp.set("market", mktVal);
@@ -1532,7 +1554,6 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       try {
         const sp = buildQueryParams({ allowAutoWallet, omitMarket });
         const qs = sp.toString();
-        history.replaceState(null, "", "/?" + qs);
         const res = await fetch("/api/decision?" + qs, { signal: controller.signal });
         if (reqId !== evalRequestSeq || requestedAsset !== currentAsset) return;
         const data = await res.json().catch(() => ({ error: "Invalid JSON response (HTTP " + res.status + ")" }));
@@ -1546,10 +1567,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           return;
         }
         currentData = data;
+        // Build reproducible shareable query (exact wallet + market) separately from clean browser URL
+        // so implicit auto-wallet or implicit market=earnings is NEVER pinned into location.search across reload/rollover (#3, #4)!
+        const shareSp = new URLSearchParams(sp.toString());
+        const browserSp = new URLSearchParams(sp.toString());
         if (data?.snapshots?.phoenixTrader?.wallet && !$("inWallet").value.trim()) {
           $("inWallet").value = data.snapshots.phoenixTrader.wallet;
           walletSource = "auto";
-          sp.set("wallet", data.snapshots.phoenixTrader.wallet);
+          shareSp.set("wallet", data.snapshots.phoenixTrader.wallet);
+          browserSp.delete("wallet");
+        } else if (walletSource === "auto") {
+          browserSp.delete("wallet");
         }
         if (data?.cluster === "mainnet-beta" && Array.isArray(data.mainnetSolLadder) && data.mainnetSolLadder.length) {
           MAINNET_POOLS = data.mainnetSolLadder;
@@ -1557,11 +1585,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
         if (data?.asset === "AVGO" && data?.selectedMarketKey) {
           $("inMarket").value = data.selectedMarketKey;
-          sp.set("market", data.selectedMarketKey);
+          shareSp.set("market", data.selectedMarketKey);
+          if (!marketExplicitlyChosen) browserSp.delete("market");
         }
         if (data?.decision?.constraints?.maxAcceptableLossUsd != null) {
           $("inMaxLoss").value = data.decision.constraints.maxAcceptableLossUsd;
-          sp.set("maxLoss", String(data.decision.constraints.maxAcceptableLossUsd));
+          shareSp.set("maxLoss", String(data.decision.constraints.maxAcceptableLossUsd));
+          browserSp.set("maxLoss", String(data.decision.constraints.maxAcceptableLossUsd));
         }
         if (data?.decision?.constraints?.minExposureRatio != null) {
           $("inMinExp").value = String(Number((data.decision.constraints.minExposureRatio * 100).toFixed(4)));
@@ -1572,15 +1602,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (data?.positionMode === "HYPOTHETICAL_SIZE_STRESS_TEST" && data?.decision?.trader) {
           if (data.decision.trader.side === "LONG" || data.decision.trader.side === "SHORT") {
             $("inStressSide").value = data.decision.trader.side;
-            sp.set("stressSide", data.decision.trader.side);
+            shareSp.set("stressSide", data.decision.trader.side);
+            browserSp.set("stressSide", data.decision.trader.side);
           }
           if (data.decision.trader.qtyBase > 0) {
             $("inStressQty").value = String(data.decision.trader.qtyBase);
-            sp.set("stressQty", String(data.decision.trader.qtyBase));
+            shareSp.set("stressQty", String(data.decision.trader.qtyBase));
+            browserSp.set("stressQty", String(data.decision.trader.qtyBase));
           }
         }
-        lastEvaluatedQueryString = sp.toString();
-        history.replaceState(null, "", "/?" + lastEvaluatedQueryString);
+        lastEvaluatedQueryString = shareSp.toString();
+        history.replaceState(null, "", "/?" + browserSp.toString());
         renderAll(data);
       } catch (err) {
         if (err?.name === "AbortError" || reqId !== evalRequestSeq) return;
@@ -1851,6 +1883,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }).join("");
         $("ladderTbody").querySelectorAll("[data-pick-strike]").forEach((btn) => {
           btn.onclick = () => {
+            marketExplicitlyChosen = true;
             $("inMarket").value = btn.getAttribute("data-pick-strike");
             $("inMaxLoss").value = "";
             runEvaluate();
@@ -2319,8 +2352,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>WebCrypto Unavailable:</strong> Browser Ed25519 key generation requires HTTPS or localhost.</div>';
         return null;
       }
+      const mySeq = forceNew ? ++burnerSeq : burnerSeq;
       if (forceNew) {
-        burnerSeq++;
         burnerConfirmedSolLamports = null;
         burnerConfirmedMusdcRaw = null;
         $("burnerSol").textContent = "—";
@@ -2338,6 +2371,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         try {
           const saved = JSON.parse(storedRaw);
           const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
+          if (mySeq !== burnerSeq) return burner;
           const pubBytes = b64ToBytes(saved.pubB64);
           burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
           $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
@@ -2347,8 +2381,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
       try {
         const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+        if (mySeq !== burnerSeq) return burner;
         const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+        if (mySeq !== burnerSeq) return burner;
         const pubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+        if (mySeq !== burnerSeq) return burner;
         try {
           localStorage.setItem(KEY, JSON.stringify({ privJwk, pubB64: bytesToB64(pubBytes) }));
           burnerStorageMode = "localStorage";
@@ -2361,6 +2398,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         logExec("Generated local WebCrypto Ed25519 Devnet burner (" + burnerStorageMode + "): " + burner.pubkey);
         return burner;
       } catch (err) {
+        if (mySeq !== burnerSeq) return burner;
         logExec("WebCrypto Ed25519 burner generation failed: " + (err?.message || err));
         $("burnerPub").textContent = "Ed25519 unsupported";
         $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Browser Ed25519 Unsupported:</strong> ' + escHtml(err?.message || err) + '</div>';
@@ -2633,15 +2671,24 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           }
         }
 
-        // For Devnet burner swaps, verify confirmed SOL gas before enabling Confirm & Sign (#6)
+        // For Devnet burner swaps, verify confirmed SOL gas BEFORE enabling Confirm & Sign (fail-closed if unknown! #6, #10)
         let devnetGasNotice = "";
         let devnetZeroSolBlocked = false;
         if (cluster === "devnet") {
           if (burnerConfirmedSolLamports === null) {
             await refreshBalances();
+            if (myPrepareSeq !== prepareSeq || myFormVersion !== execFormVersion || myCluster !== currentCluster() || burner?.pubkey !== activeSigner) {
+              logExec("Discarded stale prepare after Devnet balance check (form/wallet/mode changed).");
+              return;
+            }
           }
           const minNeededLamports = mode === "test_6007" ? 10000 : 4500000;
-          if (burnerConfirmedSolLamports !== null && burnerConfirmedSolLamports < minNeededLamports) {
+          if (burnerConfirmedSolLamports === null) {
+            devnetZeroSolBlocked = true;
+            devnetGasNotice =
+              '<div class="notice warn xs" style="margin-top:8px;margin-bottom:4px;">'
+              + '<strong>Devnet Gas Unverified (Fail-Closed):</strong> Unable to confirm burner SOL balance on Devnet RPC. Click <strong>Refresh Balances</strong> (or <strong>1. Fund Devnet Burner</strong>) then Preview again before signing.</div>';
+          } else if (burnerConfirmedSolLamports < minNeededLamports) {
             devnetZeroSolBlocked = true;
             devnetGasNotice =
               '<div class="notice warn xs" style="margin-top:8px;margin-bottom:4px;">'
@@ -2793,13 +2840,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const linkHtml = renderTxVerificationLinks(txSig, cluster);
       const expectedMint = cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
       const unitLbl = cluster === "mainnet-beta" ? "USDC" : "mUSDC";
+      const startCluster = cluster;
+      const paintReceipt = (html, { allowDismiss = false } = {}) => {
+        if (containerEl && currentCluster() === startCluster) {
+          containerEl.innerHTML = html;
+          wireCopySigButtons(containerEl);
+        }
+        const bar = $("liveTxStatusBar");
+        if (bar) {
+          bar.innerHTML = allowDismiss && html.endsWith("</div>")
+            ? html.slice(0, -6) + ' <button type="button" class="btn ghost tiny" id="btnDismissLiveTx" style="margin-left:6px;">Dismiss</button></div>'
+            : html;
+          wireCopySigButtons(bar);
+          if ($("btnDismissLiveTx")) $("btnDismissLiveTx").onclick = () => { bar.innerHTML = ""; };
+        }
+      };
       lastReceiptWasSimulation = false;
       logExec(label + " broadcast accepted by relay: " + txSig + " — polling confirmation...");
-      // Immediately render accepted receipt link so no subsequent RPC poll hiccup can EVER lose txSig (#11)
-      containerEl.innerHTML =
-        '<div class="notice ok xs" style="margin-bottom:0;"><strong>' + escHtml(label) + ' Accepted by Relay — Confirming on-chain…</strong> '
-        + linkHtml + '</div>';
-      wireCopySigButtons(containerEl);
+      // Immediately render accepted receipt link in BOTH local container AND persistent #liveTxStatusBar
+      // so neither transient RPC errors NOR mode switching during polling can EVER lose txSig (#11)
+      paintReceipt(
+        '<div class="notice ok xs" style="margin-bottom:10px;"><strong>' + escHtml(label) + ' Accepted by Relay — Confirming on-chain…</strong> '
+        + linkHtml + '</div>',
+      );
 
       let confirmedStatus = null;
       let txInfo = null;
@@ -2827,14 +2890,14 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
       if (!confirmedStatus) {
         logExec("PENDING CONFIRMATION: RPC did not report confirmed within 30s for " + txSig);
-        containerEl.innerHTML = '<div class="notice warn xs" style="margin-bottom:0;"><strong>Broadcast Accepted — Pending Confirmation:</strong> ' + linkHtml + '<br/><span class="mono xs">Verify status on RPC/Solscan before retrying.</span></div>';
+        paintReceipt('<div class="notice warn xs" style="margin-bottom:10px;"><strong>Broadcast Accepted — Pending Confirmation:</strong> ' + linkHtml + '<br/><span class="mono xs">Verify status on RPC/Solscan before retrying.</span></div>', { allowDismiss: true });
       } else if (!txInfo || !txInfo.meta) {
         if (confirmedStatus.err) {
           logExec(label + " confirmed with on-chain error (metadata indexing pending): " + JSON.stringify(confirmedStatus.err));
-          containerEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;"><strong>' + escHtml(label) + ' Failed On-Chain:</strong> ' + linkHtml + ' · ' + escHtml(JSON.stringify(confirmedStatus.err)) + '</div>';
+          paintReceipt('<div class="notice err xs" style="margin-bottom:10px;"><strong>' + escHtml(label) + ' Failed On-Chain:</strong> ' + linkHtml + ' · ' + escHtml(JSON.stringify(confirmedStatus.err)) + '</div>', { allowDismiss: true });
         } else {
           logExec(label + " CONFIRMED on-chain (slot " + (confirmedStatus.slot ?? "?") + "; full tx metadata indexing pending): " + txSig);
-          containerEl.innerHTML = '<div class="notice ok xs" style="margin-bottom:0;"><strong>CONFIRMED On-Chain (' + escHtml(label) + '):</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(confirmedStatus.slot ?? "—") + ' · Status: ' + escHtml(confirmedStatus.confirmationStatus) + ' (full balance metadata indexing pending on RPC).</span></div>';
+          paintReceipt('<div class="notice ok xs" style="margin-bottom:10px;"><strong>CONFIRMED On-Chain (' + escHtml(label) + '):</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(confirmedStatus.slot ?? "—") + ' · Status: ' + escHtml(confirmedStatus.confirmationStatus) + ' (full balance metadata indexing pending on RPC).</span></div>', { allowDismiss: true });
         }
       } else if (mode === "test_6007") {
         const errStr = JSON.stringify(txInfo.meta.err);
@@ -2847,10 +2910,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
         const zeroDelta = [...new Set([...Object.keys(pre), ...Object.keys(post)])].every((m) => (post[m] ?? 0n) === (pre[m] ?? 0n));
         logExec("On-chain 6007 test confirmed: err=" + errStr + " zeroDelta=" + zeroDelta);
-        containerEl.innerHTML = '<div class="notice ' + (ok6007 && zeroDelta ? "ok" : "warn") + ' xs" style="margin-bottom:0;"><strong>' + (ok6007 && zeroDelta ? "On-Chain 6007 Rejection Verified:" : "Unexpected 6007 Outcome:") + '</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · meta.err = ' + escHtml(errStr) + ' · zeroTokenDelta=' + escHtml(zeroDelta) + '</span></div>';
+        paintReceipt('<div class="notice ' + (ok6007 && zeroDelta ? "ok" : "warn") + ' xs" style="margin-bottom:10px;"><strong>' + (ok6007 && zeroDelta ? "On-Chain 6007 Rejection Verified:" : "Unexpected 6007 Outcome:") + '</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · meta.err = ' + escHtml(errStr) + ' · zeroTokenDelta=' + escHtml(zeroDelta) + '</span></div>', { allowDismiss: true });
       } else if (txInfo.meta.err) {
         logExec(label + " failed on-chain: " + JSON.stringify(txInfo.meta.err));
-        containerEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;"><strong>' + escHtml(label) + ' Failed On-Chain:</strong> ' + linkHtml + ' · ' + escHtml(JSON.stringify(txInfo.meta.err)) + '</div>';
+        paintReceipt('<div class="notice err xs" style="margin-bottom:10px;"><strong>' + escHtml(label) + ' Failed On-Chain:</strong> ' + linkHtml + ' · ' + escHtml(JSON.stringify(txInfo.meta.err)) + '</div>', { allowDismiss: true });
       } else {
         const pre = {}, post = {};
         if (signerPubkey) {
@@ -2864,9 +2927,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           return (d >= 0 ? "+" : "") + d.toFixed(6) + " " + lbl;
         }).join(" · ");
         logExec("CONFIRMED " + label + " (" + cluster + ")! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + (deltas || "none"));
-        containerEl.innerHTML = '<div class="notice ' + (nonZeroMints.length > 0 || !signerPubkey ? "ok" : "warn") + ' xs" style="margin-bottom:0;"><strong>CONFIRMED Live ' + escHtml(label) + '!</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "confirmed on-chain") + '</span></div>';
+        paintReceipt('<div class="notice ' + (nonZeroMints.length > 0 || !signerPubkey ? "ok" : "warn") + ' xs" style="margin-bottom:10px;"><strong>CONFIRMED Live ' + escHtml(label) + '!</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "confirmed on-chain") + '</span></div>', { allowDismiss: true });
       }
-      wireCopySigButtons(containerEl);
     }
 
     async function executePreparedSwap() {
@@ -3727,9 +3789,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (!r.ok || !j.ok) throw new Error(j.error || ("Accrue probe HTTP " + r.status));
         const dl = j.accrualDelta || {};
         outEl.innerHTML =
-          '<div class="notice ' + (j.simulationPassed ? "ok" : "warn") + ' xs" style="margin-bottom:0;">'
+          '<div class="notice ' + (j.simulationPassed && j.accrualObserved ? "ok" : "warn") + ' xs" style="margin-bottom:0;">'
           + '<strong>Live Mainnet <span class="mono">GV1FMGHR::accrue</span> (dC_t Time-Decay Proof · SIMULATION_ONLY):</strong><br/>'
-          + '<span class="mono">Pool SOL &gt; $' + escHtml(j.strikeUsd) + ' · PreSlot ' + escHtml(j.beforeSlot ?? "—") + ' → SimSlot ' + escHtml(j.simSlot ?? j.slot) + ' · CU ' + escHtml(j.unitsConsumed) + ' · err=' + escHtml(JSON.stringify(j.err))
+          + '<span class="mono">Pool SOL &gt; $' + escHtml(j.strikeUsd) + ' · Mode ' + escHtml(j.slotObservationMode || "—") + ' · PreSlot ' + escHtml(j.beforeSlot ?? "—") + ' → SimSlot ' + escHtml(j.simSlot ?? j.slot) + ' · CU ' + escHtml(j.unitsConsumed) + ' · err=' + escHtml(JSON.stringify(j.err))
           + ' · Elapsed ' + escHtml(dl.elapsedSeconds ?? "—") + 's · YES distributed ' + escHtml(j.before?.totalYesDistributed) + ' → ' + escHtml(j.after?.totalYesDistributed)
           + ' (+' + escHtml(dl.yesDistributedDeltaRaw ?? "0") + ') · NO distributed ' + escHtml(j.before?.totalNoDistributed) + ' → ' + escHtml(j.after?.totalNoDistributed)
           + ' (+' + escHtml(dl.noDistributedDeltaRaw ?? "0") + ')</span></div>';
@@ -3746,6 +3808,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if (currentAsset === asset) return;
       currentAsset = asset;
       currentFundingUsd = 0;
+      marketExplicitlyChosen = false;
       atomicSimSeq++;
       twoStrikeSimSeq++;
       accrueSeq++;
@@ -3755,7 +3818,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       bumpExecForm("switched mode to " + asset);
       $("execReceiptWrap").innerHTML = "";
       $("inSub").value = "";
-      if (walletSource === "auto" || walletSource === "preset") {
+      if (walletSource !== "user") {
         $("inWallet").value = "";
         walletSource = "auto";
       }
@@ -3767,7 +3830,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       populateMarketDropdowns({ resetDefaults: true });
       initPresetWallets();
       if (asset === "AVGO") loadOrCreateBurner().then(refreshBalances).catch((e) => logExec("Burner init error: " + (e?.message || e)));
-      runEvaluate({ allowAutoWallet: true, omitMarket: asset === "AVGO" });
+      runEvaluate({ allowAutoWallet: true, omitMarket: true });
     }
 
     // ---- INIT & BINDINGS ----
@@ -3786,7 +3849,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     $("btnModeAvgo").onclick = () => switchMode("AVGO");
     $("btnSwitchToDevnetSandbox").onclick = () => switchMode("AVGO");
     $("btnEvaluate").onclick = () => runEvaluate();
-    $("inMarket").onchange = () => { $("inMaxLoss").value = ""; runEvaluate(); };
+    $("inMarket").onchange = () => { marketExplicitlyChosen = true; $("inMaxLoss").value = ""; runEvaluate(); };
     $("chkStress").onchange = () => {
       $("stressInputs").style.display = $("chkStress").checked ? "inline-flex" : "none";
       $("inMaxLoss").value = "";

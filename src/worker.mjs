@@ -180,14 +180,67 @@ function strictOptCluster(v) {
   return v === "devnet" || v === "mainnet-beta" ? v : null;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
+function assertLegacyMessageStructure(msgBytes) {
+  if (!(msgBytes instanceof Uint8Array) || msgBytes.length < 36 || msgBytes.length > 1167) {
+    throw new Error("Malformed or oversized Legacy Solana transaction message");
+  }
+  if ((msgBytes[0] & 0x80) !== 0 || msgBytes[0] !== 1) {
+    throw new Error("Non-Legacy or unsupported signer-count transaction message");
+  }
+  const readCu16 = (buf, off) => {
+    let val = 0, shift = 0, p = off;
+    while (true) {
+      if (p >= buf.length || shift > 14) throw new Error("Truncated compact-u16 in transaction message");
+      const b = buf[p++];
+      val |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+    }
+    return [val, p];
+  };
+  let pos = 3;
+  const [keyCount, afterKeysLen] = readCu16(msgBytes, pos);
+  pos = afterKeysLen;
+  if (keyCount < 1 || keyCount > 64) throw new Error("Invalid account key count in transaction message");
+  if (msgBytes[1] > 1 || msgBytes[2] > keyCount - 1) throw new Error("Invalid message header readonly counts");
+  const keysEnd = pos + keyCount * 32;
+  if (keysEnd + 32 >= msgBytes.length) throw new Error("Truncated account keys or blockhash in transaction message");
+  pos = keysEnd + 32; // skip 32-byte recentBlockhash
+  const [ixCount, afterIxLen] = readCu16(msgBytes, pos);
+  pos = afterIxLen;
+  if (ixCount < 1 || ixCount > 16) throw new Error("Invalid instruction count in transaction message");
+  for (let i = 0; i < ixCount; i++) {
+    if (pos >= msgBytes.length) throw new Error("Truncated instruction header");
+    const progIdx = msgBytes[pos++];
+    if (progIdx >= keyCount) throw new Error("Instruction programIdIndex out of bounds");
+    const [accLen, afterAccLen] = readCu16(msgBytes, pos);
+    pos = afterAccLen;
+    if (pos + accLen > msgBytes.length) throw new Error("Truncated instruction account indices");
+    for (let j = 0; j < accLen; j++) {
+      if (msgBytes[pos++] >= keyCount) throw new Error("Instruction account index out of bounds");
+    }
+    const [dataLen, afterDataLen] = readCu16(msgBytes, pos);
+    pos = afterDataLen;
+    if (pos + dataLen > msgBytes.length) throw new Error("Truncated instruction data");
+    pos += dataLen;
+  }
+  if (pos !== msgBytes.length) throw new Error("Trailing unexpected bytes in transaction message");
+}
+
 async function readJsonObject(request, { maxBytes = 16_384, allowEmpty = false } = {}) {
+  const clHeader = request.headers.get("content-length");
+  if (clHeader !== null && /^\d+$/.test(clHeader.trim()) && Number(clHeader.trim()) > maxBytes) {
+    return { errorRes: jsonResponse({ ok: false, error: `Request payload exceeds ${maxBytes}-byte limit` }, 413) };
+  }
   let rawText;
   try {
     rawText = await request.text();
   } catch {
     return { errorRes: jsonResponse({ ok: false, error: "Unable to read request body" }, 400) };
   }
-  if (rawText.length > maxBytes) {
+  if (UTF8_ENCODER.encode(rawText).byteLength > maxBytes) {
     return { errorRes: jsonResponse({ ok: false, error: `Request payload exceeds ${maxBytes}-byte limit` }, 413) };
   }
   if (rawText.trim() === "") {
@@ -253,21 +306,31 @@ async function clusterRpcRaw(env, cluster, method, params) {
       const body = await res.json();
       // Validate strict JSON-RPC envelope (empty {} or malformed response MUST fail over!)
       const hasResult = body && typeof body === "object" && !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, "result");
-      const hasError = body && typeof body === "object" && !Array.isArray(body) && body.error && typeof body.error === "object";
+      const hasError = body && typeof body === "object" && !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, "error") && body.error !== null && body.error !== undefined;
       if (!hasResult && !hasError) {
         lastErr = new HttpError(502, `${cluster} RPC returned malformed JSON-RPC envelope`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
         continue;
       }
       if (hasError) {
-        const errCode = Number(body.error.code);
-        const errMsg = typeof body.error.message === "string" ? body.error.message : "";
+        if (typeof body.error !== "object" || Array.isArray(body.error)) {
+          lastErr = new HttpError(502, `${cluster} RPC returned malformed JSON-RPC error`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
+          continue;
+        }
+        const hasValidCode = typeof body.error.code === "number" && Number.isFinite(body.error.code);
+        const errMsg = typeof body.error.message === "string" ? body.error.message.trim() : "";
+        // Empty error: {} (neither numeric code nor non-empty message) is malformed/unhealthy -> fail over!
+        if (!hasValidCode && !errMsg) {
+          lastErr = new HttpError(502, `${cluster} RPC returned empty JSON-RPC error object`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
+          continue;
+        }
+        const errCode = hasValidCode ? body.error.code : NaN;
         if (errCode === 429 || /too many requests|rate limit/i.test(errMsg)) {
           saw429 = true;
           lastErr = new HttpError(429, `${cluster} RPC rate-limited`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 10 });
           continue;
         }
         if (TRANSIENT_RPC_ERROR_CODES.has(errCode) || TRANSIENT_RPC_MSG_RE.test(errMsg)) {
-          lastErr = new HttpError(503, `${cluster} RPC transient node error (${errCode || "unknown"}): ${errMsg || "unhealthy"}`, {
+          lastErr = new HttpError(503, `${cluster} RPC transient node error (${hasValidCode ? errCode : "unknown"}): ${errMsg || "unhealthy"}`, {
             upstream: `${cluster}_rpc`,
             retryAfterSeconds: 5,
           });
@@ -858,11 +921,10 @@ async function handleApiDecision(url, env, { defaultAsset = "AVGO" } = {}) {
       rawMarket && rawMarket !== "auto"
         ? allMainnetPools.find((p) => p.key === rawMarket || p.marketPda === rawMarket)
         : null;
-    const ladderPoolsForEval =
-      explicitPool && !activePools.some((p) => p.marketPda === explicitPool.marketPda)
-        ? [...activePools, explicitPool]
-        : activePools;
-
+    const strikeMatchedPool =
+      !explicitPool && strikeParam !== null
+        ? activePools.find((p) => p.strikeUsd === strikeParam) || allMainnetPools.find((p) => p.strikeUsd === strikeParam)
+        : null;
     if (strikeParam !== null) {
       if (explicitPool && strikeParam !== explicitPool.strikeUsd) {
         throw new HttpError(
@@ -870,13 +932,24 @@ async function handleApiDecision(url, env, { defaultAsset = "AVGO" } = {}) {
           `Strike override rejected: requested $${strikeParam} does not match selected pool settlement strike ($${explicitPool.strikeUsd})`,
         );
       }
-      if (!explicitPool && !allMainnetPools.some((p) => p.strikeUsd === strikeParam)) {
+      if (!explicitPool && !strikeMatchedPool) {
         throw new HttpError(
           400,
           `Strike override rejected: $${strikeParam} is not one of the official Mainnet SOL strikes ($50, $55, $60, $65, $70, $67)`,
         );
       }
+      // Never silently substitute another pool when caller requested an explicit strike outside the active set!
+      if (!explicitPool && !activePools.some((p) => p.strikeUsd === strikeParam)) {
+        throw new HttpError(
+          400,
+          `Strike $${strikeParam} (${strikeMatchedPool.key}) is not in the currently active SOL Mainnet pool set (${activePools.map((p) => `$${p.strikeUsd}`).join(", ")}). Pass ?market=${strikeMatchedPool.key} explicitly to inspect that specific pool.`,
+        );
+      }
     }
+    const ladderPoolsForEval =
+      explicitPool && !activePools.some((p) => p.marketPda === explicitPool.marketPda)
+        ? [...activePools, explicitPool]
+        : activePools;
     const preferredPda =
       explicitPool?.marketPda ||
       (strikeParam !== null ? ladderPoolsForEval.find((p) => p.strikeUsd === strikeParam)?.marketPda : null);
@@ -1875,15 +1948,7 @@ async function handleApiAccrueProbe(request, env) {
     return jsonResponse({ ok: false, error: `Invalid Mainnet SOL pool '${reqMkt}'` }, 400);
   }
   const payerStr = DRY_RUN_MAINNET_CANDIDATES[0].pubkey;
-  const [beforeAcc, bhRes] = await Promise.all([
-    mainnetRpc(env, "getAccountInfo", [spec.marketPda, { encoding: "base64", commitment: "confirmed" }]),
-    mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
-  ]);
-  if (!beforeAcc?.value?.data?.[0]) {
-    return jsonResponse({ ok: false, error: `Pool account ${spec.marketPda} unavailable on Mainnet RPC` }, 502);
-  }
-  const beforeSlot = beforeAcc?.context?.slot ?? null;
-  const beforeDec = decodeMarketAccount(beforeAcc.value.data[0]);
+  const bhRes = await mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]);
   const built = buildUnsignedAccrueTx({
     signerPubkeyStr: payerStr,
     marketPdaStr: spec.marketPda,
@@ -1894,23 +1959,61 @@ async function handleApiAccrueProbe(request, env) {
   wire.set(built.messageBytes, 65);
   let bin = "";
   for (let i = 0; i < wire.length; i++) bin += String.fromCharCode(wire[i]);
+  const wireB64 = btoa(bin);
 
-  const simRes = await mainnetRpc(env, "simulateTransaction", [
-    btoa(bin),
-    {
-      encoding: "base64",
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      commitment: "confirmed",
-      accounts: { encoding: "base64", addresses: [spec.marketPda] },
-    },
-  ]);
-  const parsed = parseSimulateRpcResult(simRes, { programId: PM_AMM_PROGRAM_ID, expectedPmAmmSuccessCount: 1 });
+  // Run getAccountInfo + simulateTransaction in parallel (retrying up to 2 times if slots diverge)
+  // so beforeSlot === simSlot proves accrual strictly isolated from any intervening on-chain swap!
+  let beforeAcc = null;
+  let simRes = null;
+  let beforeSlot = null;
+  let parsed = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    [beforeAcc, simRes] = await Promise.all([
+      mainnetRpc(env, "getAccountInfo", [spec.marketPda, { encoding: "base64", commitment: "confirmed" }]),
+      mainnetRpc(env, "simulateTransaction", [
+        wireB64,
+        {
+          encoding: "base64",
+          sigVerify: false,
+          replaceRecentBlockhash: true,
+          commitment: "confirmed",
+          accounts: { encoding: "base64", addresses: [spec.marketPda] },
+        },
+      ]),
+    ]);
+    if (!beforeAcc?.value?.data?.[0]) {
+      return jsonResponse({ ok: false, error: `Pool account ${spec.marketPda} unavailable on Mainnet RPC` }, 502);
+    }
+    beforeSlot = beforeAcc?.context?.slot ?? null;
+    parsed = parseSimulateRpcResult(simRes, { programId: PM_AMM_PROGRAM_ID, expectedPmAmmSuccessCount: 1 });
+    if (beforeSlot !== null && parsed.slot !== null && parsed.slot === beforeSlot) {
+      break;
+    }
+  }
+
+  const beforeDec = decodeMarketAccount(beforeAcc.value.data[0]);
   const afterData = parsed.accounts?.[0]?.data?.[0] || null;
   const afterDec = afterData ? decodeMarketAccount(afterData) : null;
+  const slotOrdered = Boolean(beforeSlot !== null && parsed.slot !== null && parsed.slot >= beforeSlot);
+  const sameSlotObservation = Boolean(beforeSlot !== null && parsed.slot !== null && parsed.slot === beforeSlot);
+  const slotObservationMode = sameSlotObservation
+    ? "EXACT_SAME_SLOT"
+    : slotOrdered
+      ? "ORDERED_CROSS_SLOT"
+      : "UNORDERED_SLOTS_REJECTED";
   const yesDeltaBig = afterDec ? BigInt(afterDec.totalYesDistributed ?? 0n) - BigInt(beforeDec.totalYesDistributed ?? 0n) : null;
   const noDeltaBig = afterDec ? BigInt(afterDec.totalNoDistributed ?? 0n) - BigInt(beforeDec.totalNoDistributed ?? 0n) : null;
   const elapsedSec = afterDec ? Number(afterDec.lastAccrualTs) - Number(beforeDec.lastAccrualTs) : null;
+  // Only mark accrualObserved=true when slots are strictly same-slot (zero intervening external trades possible)
+  // AND simulation passed AND positive accrual elapsed/distributed delta occurred!
+  const accrualObserved = Boolean(
+    sameSlotObservation &&
+      parsed.simulationPassed &&
+      afterDec &&
+      elapsedSec !== null &&
+      elapsedSec > 0 &&
+      ((yesDeltaBig !== null && yesDeltaBig > 0n) || (noDeltaBig !== null && noDeltaBig > 0n)),
+  );
 
   return jsonResponse({
     ok: true,
@@ -1921,10 +2024,13 @@ async function handleApiAccrueProbe(request, env) {
     beforeSlot,
     simSlot: parsed.slot,
     slot: parsed.slot,
+    slotOrdered,
+    sameSlotObservation,
+    slotObservationMode,
     err: parsed.err,
     unitsConsumed: parsed.unitsConsumed,
     simulationPassed: parsed.simulationPassed,
-    accrualObserved: Boolean(afterDec && ((yesDeltaBig !== null && yesDeltaBig > 0n) || (noDeltaBig !== null && noDeltaBig > 0n) || (elapsedSec !== null && elapsedSec > 0))),
+    accrualObserved,
     before: {
       slot: beforeSlot,
       lastAccrualTs: beforeDec.lastAccrualTs,
@@ -1978,9 +2084,11 @@ async function handleApiSwapSimulate(request, env) {
   } catch {
     return jsonResponse({ ok: false, error: "Invalid base64 messageBase64" }, 400);
   }
-  // Reject structurally truncated/versioned Legacy messages BEFORE hitting RPC/Phoenix metadata!
-  if (msgBytes.length < 36 || (msgBytes[0] & 0x80) !== 0 || msgBytes[0] !== 1) {
-    return jsonResponse({ ok: false, error: "Malformed or non-Legacy Solana transaction message" }, 400);
+  // Reject structurally truncated/malformed/versioned Legacy messages BEFORE hitting RPC/Phoenix metadata!
+  try {
+    assertLegacyMessageStructure(msgBytes);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: sanitizeError(err) }, 400);
   }
 
   const containsPhoenix = cluster === "mainnet-beta" && rawBytesContainPubkey(msgBytes, PHOENIX_PROG_PUBKEY_BYTES);
@@ -2213,10 +2321,14 @@ async function handleApiSwapSimulate(request, env) {
 }
 
 async function handleApiRpcProxy(request, env, cluster = "devnet") {
+  const clHeader = request.headers.get("content-length");
+  if (clHeader !== null && /^\d+$/.test(clHeader.trim()) && Number(clHeader.trim()) > 12_288) {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "RPC payload exceeds 12KB limit" } }, 413);
+  }
   let rawText;
   try {
     rawText = await request.text();
-    if (rawText.length > 12_288) {
+    if (UTF8_ENCODER.encode(rawText).byteLength > 12_288) {
       return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "RPC payload exceeds 12KB limit" } }, 413);
     }
   } catch {
@@ -2254,9 +2366,10 @@ async function handleApiRpcProxy(request, env, cluster = "devnet") {
     // FULL-INSTRUCTION + DUAL-PROTOCOL + WRITABLE/READONLY + PRICE-BOUND + ED25519 SIGNATURE VERIFICATION (fail-closed!)
     try {
       const wireBytes = decodeBase64(params[0]);
-      if (wireBytes.length < 1 + 64 + 36 || wireBytes.length > 1232 || wireBytes[0] !== 1 || (wireBytes[65] & 0x80) !== 0) {
+      if (wireBytes.length < 1 + 64 + 36 || wireBytes.length > 1232 || wireBytes[0] !== 1) {
         throw new Error("Malformed or non-Legacy Solana wire transaction");
       }
+      assertLegacyMessageStructure(wireBytes.subarray(65));
       const needsPhoenix = cluster === "mainnet-beta" && rawBytesContainPubkey(wireBytes, PHOENIX_PROG_PUBKEY_BYTES);
       const [marketMap, phxExRes, phxObRes] = await Promise.all([
         loadClusterMarketDecodedMap(env, cluster),
@@ -2455,7 +2568,7 @@ export default {
       if (pathname === "/api/proof.json" && request.method === "GET") {
         const [live, liveMainnet] = await Promise.all([
           loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err) })),
-          loadMainnetSolLadder(env).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+          loadMainnetSolLadder(env, { bypassCache: true }).catch((err) => ({ error: sanitizeError(err), pools: [] })),
         ]);
         const liveSummary = {};
         if (live.markets) {
@@ -2546,7 +2659,7 @@ export default {
       if (pathname === "/proof" && request.method === "GET") {
         const [live, liveMainnet] = await Promise.all([
           loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err), markets: {} })),
-          loadMainnetSolLadder(env).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+          loadMainnetSolLadder(env, { bypassCache: true }).catch((err) => ({ error: sanitizeError(err), pools: [] })),
         ]);
         const cleanMarkets = {};
         for (const [k, v] of Object.entries(live.markets || {})) cleanMarkets[k] = stripInternal(v);

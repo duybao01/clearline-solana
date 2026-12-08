@@ -60,8 +60,9 @@ async function fetchJsonCached(url, ttlSec = 15) {
     };
   }
 
-  // Coalesce concurrent identical cacheable Phoenix REST calls into 1 upstream fetch to prevent 429 storms
-  if (ttlMs > 0 && inFlightRequests.has(url)) {
+  // Coalesce concurrent identical Phoenix REST calls (including ttlSec=0 fresh reads) into 1 upstream fetch
+  // to prevent 429 bursts, while keeping ttlSec=0 strictly uncached after completion.
+  if (inFlightRequests.has(url)) {
     return await inFlightRequests.get(url);
   }
 
@@ -93,9 +94,11 @@ async function fetchJsonCached(url, ttlSec = 15) {
 
     const data = await res.json();
     const doneNow = Date.now();
-    pruneCache(doneNow);
-    memCache.delete(url);
-    memCache.set(url, { data, fetchedAtMs: doneNow, ttlMs: Math.max(ttlMs, 1000) });
+    if (ttlMs > 0) {
+      pruneCache(doneNow);
+      memCache.delete(url);
+      memCache.set(url, { data, fetchedAtMs: doneNow, ttlMs });
+    }
     return {
       data,
       fetchedAt: new Date(doneNow).toISOString(),
@@ -104,15 +107,14 @@ async function fetchJsonCached(url, ttlSec = 15) {
     };
   })();
 
-  if (ttlMs > 0) {
-    inFlightRequests.set(url, doFetch);
-    try {
-      return await doFetch;
-    } finally {
+  inFlightRequests.set(url, doFetch);
+  try {
+    return await doFetch;
+  } finally {
+    if (inFlightRequests.get(url) === doFetch) {
       inFlightRequests.delete(url);
     }
   }
-  return await doFetch;
 }
 
 function assertSupportedSymbol(symbol) {
