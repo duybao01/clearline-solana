@@ -46,7 +46,7 @@ function record(name, pass, evidence) {
 async function rpc(method, params) {
   const urls = [...new Set([DEVNET_RPC, "https://api.devnet.solana.com"])];
   let lastErr = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     const url = urls[attempt % urls.length];
     try {
       const res = await fetch(url, {
@@ -57,14 +57,14 @@ async function rpc(method, params) {
       });
       if (res.status === 429 || res.status >= 500) {
         lastErr = new Error(`RPC HTTP ${res.status}`);
-        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
         continue;
       }
       const body = await res.json();
       if (body.error) {
         if (body.error.code === 429 || String(body.error.message || "").toLowerCase().includes("too many requests")) {
           lastErr = new Error(JSON.stringify(body.error));
-          await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 1100 * (attempt + 1)));
           continue;
         }
         throw new Error(JSON.stringify(body.error));
@@ -72,10 +72,15 @@ async function rpc(method, params) {
       return body.result;
     } catch (err) {
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
     }
   }
   throw lastErr || new Error("Devnet RPC unavailable");
+}
+
+async function rpcGetTx(sig) {
+  await new Promise((r) => setTimeout(r, 160));
+  return rpc("getTransaction", [sig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
 }
 
 function txTokenDeltasForOwner(tx, ownerStr) {
@@ -301,12 +306,10 @@ async function main() {
   const deployerSigner = lc.receipts.resolveMarket.signer;
   const shortPda = lc.market.marketPda;
 
-  const [txSwap, tx6007, txResolve, txClaim] = await Promise.all([
-    rpc("getTransaction", [lc.receipts.allowedSwap.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-    rpc("getTransaction", [lc.receipts.rejected6007Swap.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-    rpc("getTransaction", [lc.receipts.resolveMarket.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-    rpc("getTransaction", [lc.receipts.claimWinnings.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-  ]);
+  const txSwap = await rpcGetTx(lc.receipts.allowedSwap.signature);
+  const tx6007 = await rpcGetTx(lc.receipts.rejected6007Swap.signature);
+  const txResolve = await rpcGetTx(lc.receipts.resolveMarket.signature);
+  const txClaim = await rpcGetTx(lc.receipts.claimWinnings.signature);
 
   const swapDeltas = txTokenDeltasForOwner(txSwap, qaSigner);
   const yesDelta = swapDeltas[lc.market.yesMint] ?? 0n;
@@ -355,10 +358,8 @@ async function main() {
   // 4b. Verify clean-browser E2E Practice Market live swap & 6007 receipts
   if (manifest.browserE2e?.receipts) {
     const b = manifest.browserE2e;
-    const [txBSwap, txB6007] = await Promise.all([
-      rpc("getTransaction", [b.receipts.livePracticeSwap.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-      rpc("getTransaction", [b.receipts.liveBrowser6007.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-    ]);
+    const txBSwap = await rpcGetTx(b.receipts.livePracticeSwap.signature);
+    const txB6007 = await rpcGetTx(b.receipts.liveBrowser6007.signature);
     const bDeltas = txTokenDeltasForOwner(txBSwap, b.burnerPubkey);
     const bNoDelta = bDeltas[manifest.markets.avgoPractice.noMint] ?? 0n;
     const b6007Deltas = txTokenDeltasForOwner(txB6007, b.burnerPubkey);
@@ -381,15 +382,13 @@ async function main() {
   } else {
     const lm = ctrl.lockedMarket;
     const byLabel = Object.fromEntries((ctrl.receipts || []).map((r) => [r.label, r]));
-    const [ctrlAcct, txCreate2, tx6102, tx6008, tx6103, txValid, txClaim2] = await Promise.all([
-      rpc("getAccountInfo", [lm.marketPda, { encoding: "base64", commitment: "confirmed" }]),
-      rpc("getTransaction", [byLabel.controller_create_locked_market.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-      rpc("getTransaction", [byLabel.controller_6102_resolution_too_early.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-      rpc("getTransaction", [byLabel.controller_6008_direct_eoa_unauthorized.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-      rpc("getTransaction", [byLabel.controller_6103_wrong_candle_window.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-      rpc("getTransaction", [byLabel.controller_valid_cpi_resolve.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-      rpc("getTransaction", [byLabel.controller_internal_qa_positive_claim.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
-    ]);
+    const ctrlAcct = await rpc("getAccountInfo", [lm.marketPda, { encoding: "base64", commitment: "confirmed" }]);
+    const txCreate2 = await rpcGetTx(byLabel.controller_create_locked_market.signature);
+    const tx6102 = await rpcGetTx(byLabel.controller_6102_resolution_too_early.signature);
+    const tx6008 = await rpcGetTx(byLabel.controller_6008_direct_eoa_unauthorized.signature);
+    const tx6103 = await rpcGetTx(byLabel.controller_6103_wrong_candle_window.signature);
+    const txValid = await rpcGetTx(byLabel.controller_valid_cpi_resolve.signature);
+    const txClaim2 = await rpcGetTx(byLabel.controller_internal_qa_positive_claim.signature);
     const ctrlMkt = ctrlAcct?.value?.data?.[0] ? decodeMarketAccount(ctrlAcct.value.data[0]) : null;
     record(
       "RPC Proof (Gate 2): create_locked_market + Authority PDA",
