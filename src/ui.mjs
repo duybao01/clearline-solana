@@ -2358,8 +2358,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if (!forceNew && burnerInFlight) {
         return await burnerInFlight;
       }
+      let preStoredRaw = null;
+      try {
+        preStoredRaw = localStorage.getItem(KEY);
+        burnerStorageMode = "localStorage";
+      } catch {
+        burnerStorageMode = "session";
+      }
       if (!forceNew && burner) {
-        return burner;
+        let storageChanged = false;
+        if (preStoredRaw) {
+          try {
+            const parsedStored = JSON.parse(preStoredRaw);
+            const storedPub = parsedStored?.pubB64 ? encodeBase58(b64ToBytes(parsedStored.pubB64)) : null;
+            if (storedPub && storedPub !== burner.pubkey) storageChanged = true;
+          } catch {}
+        }
+        if (!storageChanged) return burner;
+        // Another tab rotated the Devnet burner in localStorage -> clear stale cached balance/quote and re-import!
+        burnerConfirmedSolLamports = null;
+        burnerConfirmedMusdcRaw = null;
+        $("burnerSol").textContent = "—";
+        $("burnerMusdc").textContent = "—";
+        bumpExecForm("burner rotated in another tab");
       }
       const mySeq = ++burnerSeq;
       if (forceNew) {
@@ -2370,13 +2391,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         bumpExecForm("generated new burner keypair");
       }
       const task = (async () => {
-        let storedRaw = null;
-        try {
-          storedRaw = localStorage.getItem(KEY);
-          burnerStorageMode = "localStorage";
-        } catch {
-          burnerStorageMode = "session";
-        }
+        const storedRaw = preStoredRaw;
         if (!forceNew && storedRaw) {
           try {
             const saved = JSON.parse(storedRaw);
