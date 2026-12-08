@@ -34,22 +34,25 @@ function shortAddr(s) {
 
 const SHARED_CSS = `
 :root {
-  --bg: #070b14;
-  --panel: #0e1526;
-  --panel2: #121c33;
-  --border: #1e2d4a;
-  --text: #e6edf7;
-  --muted: #8ea1c2;
-  --accent: #10b981;
-  --accent-dim: rgba(16, 185, 129, 0.14);
-  --blue: #38bdf8;
-  --amber: #f59e0b;
-  --amber-dim: rgba(245, 158, 11, 0.14);
-  --red: #ef4444;
-  --red-dim: rgba(239, 68, 68, 0.14);
-  --purple: #a78bfa;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+  --bg: #090A0C;
+  --panel: #101216;
+  --panel2: #161920;
+  --inset: #0C0E12;
+  --border: #232730;
+  --border-strong: #323846;
+  --text: #EEF0F4;
+  --muted: #8A93A6;
+  --accent: #71D6AF;
+  --accent-dim: rgba(113, 214, 175, 0.11);
+  --blue: #93B8E8;
+  --blue-dim: rgba(147, 184, 232, 0.11);
+  --amber: #E5B76B;
+  --amber-dim: rgba(229, 183, 107, 0.11);
+  --red: #F17D70;
+  --red-dim: rgba(241, 125, 112, 0.11);
+  --purple: #C4B5E0;
+  --mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 * { box-sizing: border-box; }
 html, body {
@@ -58,147 +61,201 @@ html, body {
 }
 body {
   margin: 0;
-  background: radial-gradient(circle at top right, #0f1d38 0%, var(--bg) 52%);
+  background: var(--bg);
   color: var(--text);
   font-family: var(--sans);
-  line-height: 1.48;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.43;
   font-size: 14px;
+  -webkit-font-smoothing: antialiased;
 }
 a { color: var(--blue); text-decoration: none; }
 a:hover { text-decoration: underline; }
-.wrap { max-width: 1280px; width: 100%; margin: 0 auto; padding: 18px 20px 60px; overflow-x: hidden; }
+.wrap { max-width: 1240px; width: 100%; margin: 0 auto; padding: 16px 20px 56px; overflow-x: hidden; }
 header.top {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-  gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+  gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
 }
-.brand { display: flex; align-items: center; gap: 10px; }
+.brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .logo {
-  width: 34px; height: 34px; border-radius: 9px;
-  background: linear-gradient(135deg, #10b981, #0284c7);
-  display: grid; place-items: center; font-weight: 800; color: #04101c; font-size: 15px;
+  width: 32px; height: 32px; border-radius: 4px; flex: 0 0 32px;
+  background: var(--panel2); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent);
+  display: grid; place-items: center; font-weight: 800; color: var(--text);
+  font-family: var(--mono); font-size: 13px; letter-spacing: 0.04em;
 }
-.brand h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
+.brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.015em; }
 .brand .sub { font-size: 12px; color: var(--muted); }
 .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .pill {
-  font-size: 11px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
-  background: var(--panel); color: var(--muted); font-family: var(--mono);
+  font-size: 11px; padding: 3px 8px; border-radius: 2px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--muted); font-family: var(--mono); letter-spacing: 0.02em;
 }
-.pill.green { border-color: rgba(16,185,129,0.45); color: #34d399; background: var(--accent-dim); }
-.pill.amber { border-color: rgba(245,158,11,0.45); color: #fbbf24; background: var(--amber-dim); }
-.pill.red { border-color: rgba(239,68,68,0.45); color: #f87171; background: var(--red-dim); }
+.pill.green { border-color: rgba(113,214,175,0.42); color: var(--accent); background: var(--accent-dim); }
+.pill.amber { border-color: rgba(229,183,107,0.42); color: var(--amber); background: var(--amber-dim); }
+.pill.red { border-color: rgba(241,125,112,0.42); color: var(--red); background: var(--red-dim); }
 .mode-bar {
-  display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px;
-  padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel);
+  display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
+  padding: 8px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--panel);
   align-items: center; justify-content: space-between;
 }
-.mode-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.mode-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
 .mode-btn {
-  padding: 9px 14px; border-radius: 9px; border: 1px solid var(--border);
-  background: var(--panel2); color: var(--text); font-size: 12.5px; font-weight: 700;
-  cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 12px; border-radius: 4px; border: 1px solid var(--border);
+  background: var(--inset); color: var(--muted); font-size: 12.5px; font-weight: 600;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 8px; transition: border-color 120ms ease, color 120ms ease;
 }
-.mode-btn.active-main { background: rgba(16,185,129,0.18); border-color: #10b981; color: #6ee7b7; }
-.mode-btn.active-dev { background: rgba(245,158,11,0.18); border-color: #f59e0b; color: #fde68a; }
-nav.tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.mode-btn:hover { color: var(--text); border-color: var(--border-strong); }
+.mode-btn.active-main { background: var(--accent-dim); border-color: var(--accent); color: var(--text); }
+.mode-btn.active-dev { background: var(--amber-dim); border-color: var(--amber); color: var(--text); }
+nav.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
 nav.tabs a, .btn {
-  display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 12px; border-radius: 4px;
   border: 1px solid var(--border); background: var(--panel2); color: var(--text);
   font-size: 12.5px; font-weight: 600; cursor: pointer; text-decoration: none;
+  transition: border-color 120ms ease, background 120ms ease;
 }
+nav.tabs a:hover, .btn:hover:not(:disabled) { border-color: var(--border-strong); text-decoration: none; }
 nav.tabs a.active, .btn.primary {
-  background: var(--accent); color: #04130e; border-color: #34d399;
+  background: var(--accent); color: #06140F; border-color: var(--accent); font-weight: 700;
 }
-.btn.blue { background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.5); }
-.btn.warn { background: var(--amber-dim); color: #fbbf24; border-color: rgba(245,158,11,0.5); }
-.btn.danger { background: var(--red-dim); color: #fca5a5; border-color: rgba(239,68,68,0.5); }
+.btn.blue { background: var(--blue-dim); color: var(--blue); border-color: rgba(147,184,232,0.45); }
+.btn.warn { background: var(--amber-dim); color: var(--amber); border-color: rgba(229,183,107,0.45); }
+.btn.danger { background: var(--red-dim); color: var(--red); border-color: rgba(241,125,112,0.45); }
 .btn.ghost { background: transparent; color: var(--muted); }
-.btn.tiny { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
+.btn.ghost:hover:not(:disabled) { color: var(--text); background: var(--panel2); }
+.btn.tiny { padding: 3px 7px; font-size: 11px; border-radius: 2px; }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
-.card {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-  padding: 16px; margin-bottom: 16px; min-width: 0; overflow-x: hidden;
+.hero-split {
+  display: grid; grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+  gap: 16px; align-items: start; margin-bottom: 16px;
 }
-.card h2, .card h3 { margin: 0 0 10px; font-size: 15px; letter-spacing: -0.01em; }
-.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.hero-split.single { grid-template-columns: minmax(0, 1fr); }
+.hero-left { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.hero-right { min-width: 0; }
+@media (max-width: 1079px) { .hero-split { grid-template-columns: minmax(0, 1fr); } }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 4px;
+  padding: 14px 16px; margin-bottom: 16px; min-width: 0; overflow-x: hidden;
+}
+.hero-split .card { margin-bottom: 0; }
+.card h2, .card h3 {
+  margin: 0 0 10px; font-size: 13.5px; font-weight: 700; letter-spacing: 0.01em; color: var(--text);
+}
+.section-kicker {
+  font-size: 11px; font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
+}
+.sub-pane { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); min-width: 0; }
+.sub-pane.first { padding-top: 0; margin-top: 0; border-top: none; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .grid-2 > *, .grid-3 > *, .grid-4 > * { min-width: 0; }
 .nowrap { white-space: nowrap; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 960px) { .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; } }
-.mono { font-family: var(--mono); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
-.small { font-size: 12px; }
-.xs { font-size: 11px; }
-.pos { color: #34d399; }
-.neg { color: #f87171; }
-.warn-txt { color: #fbbf24; }
-.kpi-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; }
+.small { font-size: 12.5px; }
+.xs { font-size: 11.5px; }
+.pos { color: var(--accent); }
+.neg { color: var(--red); }
+.warn-txt { color: var(--amber); }
+.accent-readout { color: var(--blue); }
+.kpi-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
 .kpi {
-  background: var(--panel2); border: 1px solid var(--border); border-radius: 9px;
-  padding: 8px 11px; min-width: 0; flex: 1 1 130px; max-width: 100%;
+  background: var(--inset); border: 1px solid var(--border); border-radius: 4px;
+  padding: 7px 10px; min-width: 0; flex: 1 1 130px; max-width: 100%;
 }
-.kpi .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.kpi .v { font-size: 13px; font-weight: 700; font-family: var(--mono); margin-top: 2px; overflow-wrap: anywhere; }
+.kpi .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-family: var(--mono); }
+.kpi .v { font-size: 13px; font-weight: 700; font-family: var(--mono); margin-top: 3px; overflow-wrap: anywhere; }
+.telemetry-strip {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+  border: 1px solid var(--border); border-radius: 4px; background: var(--panel);
+  margin-bottom: 16px; overflow: hidden;
+}
+.telemetry-cell {
+  padding: 8px 12px; min-height: 52px; border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; justify-content: center; min-width: 0;
+}
+.telemetry-cell:last-child { border-right: none; }
+.telemetry-cell .k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-family: var(--mono); }
+.telemetry-cell .v { font-size: 12.5px; font-weight: 700; font-family: var(--mono); margin-top: 2px; overflow-wrap: anywhere; }
+@media (max-width: 960px) {
+  .telemetry-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .telemetry-cell { border-bottom: 1px solid var(--border); }
+  .telemetry-cell:nth-child(2n) { border-right: none; }
+}
 input, select {
-  background: #080f1d; color: var(--text); border: 1px solid var(--border);
-  border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: var(--mono);
+  background: var(--inset); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 7px 9px; font-size: 13px; font-family: var(--mono);
   max-width: 100%;
 }
-input:focus, select:focus { outline: 1px solid var(--blue); border-color: var(--blue); }
+input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
 .form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; max-width: 100%; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
-.field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.field label { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; font-family: var(--mono); }
 @media (max-width: 640px) {
   .wrap { padding: 12px 12px 48px; }
   .presign-grid { grid-template-columns: 1fr; }
   .form-row .field { width: 100% !important; min-width: 0 !important; flex: 1 1 100% !important; }
+  .mode-btn, nav.tabs a, .btn:not(.tiny) { min-height: 44px; }
 }
 .verdict-box {
-  border-radius: 12px; padding: 16px 18px; border: 1px solid var(--border);
-  background: linear-gradient(135deg, rgba(16,185,129,0.12), rgba(14,21,38,0.95));
-  margin-bottom: 16px;
+  border-radius: 4px; padding: 14px 16px; border: 1px solid var(--border);
+  border-left: 3px solid var(--accent); background: var(--panel);
+  margin-bottom: 0;
 }
-.verdict-box.none { background: linear-gradient(135deg, rgba(239,68,68,0.14), rgba(14,21,38,0.95)); border-color: rgba(239,68,68,0.45); }
-.verdict-box.stop { background: linear-gradient(135deg, rgba(245,158,11,0.15), rgba(14,21,38,0.95)); border-color: rgba(245,158,11,0.45); }
+.verdict-box.none { border-left-color: var(--red); border-color: rgba(241,125,112,0.38); }
+.verdict-box.stop { border-left-color: var(--amber); border-color: rgba(229,183,107,0.38); }
+.verdict-headline {
+  margin: 8px 0 6px; font-size: 28px; line-height: 1.15; font-weight: 800;
+  letter-spacing: -0.02em; font-family: var(--mono); color: var(--text);
+}
+@media (max-width: 640px) { .verdict-headline { font-size: 22px; } }
 .strat-card {
-  background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 12px 14px;
   display: flex; flex-direction: column; gap: 8px;
 }
-.strat-card.winner { border-color: #10b981; box-shadow: 0 0 0 1px rgba(16,185,129,0.4); }
-.strat-card.ineligible { opacity: 0.86; border-color: rgba(239,68,68,0.35); }
+.strat-card.winner { border-color: var(--accent); border-top: 2px solid var(--accent); background: #12171A; }
+.strat-card.ineligible { opacity: 0.84; border-color: rgba(241,125,112,0.3); }
 .badge {
-  display: inline-block; font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 5px;
-  font-family: var(--mono); text-transform: uppercase;
+  display: inline-block; font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 2px;
+  font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.04em;
 }
-.badge.pass { background: var(--accent-dim); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }
-.badge.fail { background: var(--red-dim); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-.badge.info { background: rgba(56,189,248,0.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); }
-.badge.warn { background: var(--amber-dim); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.badge.pass { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(113,214,175,0.38); }
+.badge.fail { background: var(--red-dim); color: var(--red); border: 1px solid rgba(241,125,112,0.38); }
+.badge.info { background: var(--blue-dim); color: var(--blue); border: 1px solid rgba(147,184,232,0.35); }
+.badge.warn { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(229,183,107,0.38); }
+.chart-legend {
+  display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 8px; padding-top: 8px;
+  border-top: 1px solid var(--border); font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.chart-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.chart-swatch { display: inline-block; width: 16px; height: 2px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); }
-th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; background: rgba(255,255,255,0.02); }
+tbody tr { min-height: 40px; }
+th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em; font-family: var(--mono); background: var(--inset); }
 table.compact { font-size: 11.5px; }
 table.compact th, table.compact td { padding: 6px 5px; white-space: nowrap; }
-tr.highlight-pin { background: rgba(239,68,68,0.08); }
-tr.highlight-touch { background: rgba(245,158,11,0.08); }
-tr.highlight-best { background: rgba(16,185,129,0.10); }
+tr.highlight-pin { background: rgba(241,125,112,0.08); }
+tr.highlight-touch { background: rgba(229,183,107,0.08); }
+tr.highlight-best { background: rgba(113,214,175,0.08); }
 .notice {
-  border-radius: 9px; padding: 10px 12px; font-size: 12.5px; border: 1px solid var(--border);
-  background: rgba(56,189,248,0.08); margin-bottom: 12px;
+  border-radius: 4px; padding: 9px 11px; font-size: 12.5px; border: 1px solid var(--border);
+  border-left: 2px solid var(--blue); background: var(--inset); margin-bottom: 10px;
 }
-.notice.warn { background: var(--amber-dim); border-color: rgba(245,158,11,0.4); color: #fde68a; }
-.notice.err { background: var(--red-dim); border-color: rgba(239,68,68,0.45); color: #fecaca; }
-.notice.ok { background: var(--accent-dim); border-color: rgba(16,185,129,0.45); color: #a7f3d0; }
+.notice.warn { border-left-color: var(--amber); border-color: rgba(229,183,107,0.35); color: #F2D7A4; }
+.notice.err { border-left-color: var(--red); border-color: rgba(241,125,112,0.38); color: #F9B8B0; }
+.notice.ok { border-left-color: var(--accent); border-color: rgba(113,214,175,0.38); color: #BCEAD8; }
 .presign-box {
-  background: #060c18; border: 1px solid rgba(56,189,248,0.45); border-radius: 10px;
-  padding: 12px; margin-top: 10px; font-family: var(--mono); font-size: 12px;
+  background: var(--inset); border: 1px solid var(--border-strong); border-left: 3px solid var(--blue); border-radius: 4px;
+  padding: 11px 12px; margin-top: 10px; font-family: var(--mono); font-size: 12px;
 }
 .presign-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px 12px; margin: 8px 0; }
 .log-box {
-  background: #050911; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--inset); border: 1px solid var(--border); border-radius: 4px;
   padding: 10px; font-family: var(--mono); font-size: 11.5px; max-height: 220px;
-  overflow-y: auto; white-space: pre-wrap; margin-top: 10px; color: #cbd5e1;
+  overflow-y: auto; white-space: pre-wrap; margin-top: 10px; color: #C5CDD9;
 }
 `;
 
@@ -286,7 +343,83 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     </div>
     <div id="liveTxStatusBar"></div>
 
-    <!-- ROW 1: LIVE PHOENIX POSITION & RISK CONSTRAINTS -->
+    <!-- ABOVE-THE-FOLD HERO: 60:40 VERDICT + PIN-RISK CLIFF (LEFT) | ATOMIC EXECUTION HUB (RIGHT) -->
+    <div class="hero-split" id="heroSplit">
+      <div class="hero-left">
+        <div id="verdictContainer"></div>
+        <section class="card" id="pinRiskChartCard">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <h2 style="margin:0;">Pin-Risk Cliff &amp; Unified Baseline Mark (<span class="mono">S0</span>)</h2>
+            <span class="xs mono muted" id="cliffUnitTag"></span>
+          </div>
+          <div id="pinRiskChartWrap" style="overflow-x:auto;"></div>
+        </section>
+      </div>
+
+      <!-- RIGHT: V2 SOLANA-ONLY ATOMIC COMPOSABILITY HUB (SOL MAINNET MODE ONLY) -->
+      <div class="hero-right">
+        <section class="card" id="v2AtomicSection" style="display:none;border-color:rgba(113,214,175,0.35);">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <h2 style="margin:0;">Solana Atomic Execution Hub <span class="xs mono muted">(&lt;=1,232B · &lt;=1.4M CU)</span></h2>
+            <span class="badge pass">BOTH LEGS COMMIT TOGETHER</span>
+          </div>
+
+          <!-- TOP PANE: ATOMIC CROSS-PROTOCOL BLEND (PHOENIX PERP + PREDICT PM-AMM) -->
+          <div class="sub-pane first">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
+              <strong style="font-size:13px;">Atomic Cross-Protocol Blend (Phoenix Trim + PREDICT Cover)</strong>
+              <span class="badge info">1 LEGACY TX · ZERO ALT</span>
+            </div>
+            <div class="xs muted" style="margin-bottom:7px;">
+              Composes <span class="mono">EtrnLzgb…::PlaceMarketOrder</span> (<strong>ReduceOnly=128</strong>, IOC, <span class="mono">minFill=orderLots</span>) before <span class="mono">GV1FMGHR::swap</span>. Either both legs commit or SVM reverts both.
+            </div>
+            <div class="xs mono muted" id="atomicPlanMeta" style="margin-bottom:8px;color:var(--text);"></div>
+            <div class="form-row" style="margin-bottom:8px;">
+              <div class="field" style="width:82px;">
+                <label>Trim Lots</label>
+                <input id="inAtomicLots" type="number" min="1" max="100000" step="1" value="10" />
+              </div>
+              <div class="field" style="flex:1;min-width:130px;">
+                <label>PREDICT Pool</label>
+                <select id="inAtomicPool"></select>
+              </div>
+              <div class="field" style="width:88px;">
+                <label>Cover USDC</label>
+                <input id="inAtomicSpend" type="number" min="0.01" max="200" step="0.25" value="2" />
+              </div>
+              <div class="field" style="width:80px;">
+                <label>Slip bps</label>
+                <input id="inAtomicSlip" type="number" min="10" max="2000" step="50" value="200" />
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+              <button class="btn primary xs" id="btnSimAtomicPass" type="button">Simulate Atomic Blend (1 TX, $0)</button>
+              <button class="btn warn xs" id="btnSimAtomic24578" type="button">Abort #1: 24578</button>
+              <button class="btn danger xs" id="btnSimAtomic6007" type="button">Rollback #2: 6007</button>
+              <button class="btn blue xs" id="btnSignAtomicBlend" type="button" style="display:none;">Sign Live Atomic Blend</button>
+            </div>
+            <div id="atomicSimResult"></div>
+          </div>
+
+          <!-- BOTTOM PANE: ATOMIC 2-STRIKE CONVEX LADDER (2x PREDICT IN 1 TX) -->
+          <div class="sub-pane">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
+              <strong style="font-size:13px;">Atomic 2-Strike Convex Ladder (2× PREDICT Swaps)</strong>
+              <span class="badge info" id="twoStrikeBadge">SEARCHING 10 PAIRS</span>
+            </div>
+            <div class="xs" id="twoStrikeSummary" style="margin-bottom:6px;"></div>
+            <div class="xs mono muted" id="twoStrikeLegsMeta" style="margin-bottom:8px;"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+              <button class="btn primary xs" id="btnSimTwoStrike" type="button">Simulate 2-Strike Bundle (1 TX, $0)</button>
+              <button class="btn blue xs" id="btnSignTwoStrike" type="button" style="display:none;">Sign Live 2-Strike Bundle</button>
+            </div>
+            <div id="twoStrikeSimResult"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ROW 2: LIVE PHOENIX POSITION & RISK CONSTRAINTS -->
     <section class="card">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
         <h2 style="margin:0;" id="sec1Title">1. Live Phoenix Mainnet Position &amp; Risk Limits</h2>
@@ -347,12 +480,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       <div class="xs muted mono" id="snapshotMeta" style="margin-top:8px;"></div>
     </section>
 
-    <!-- ROW 2: VERDICT & 4-WAY STRATEGY COMPARISON -->
-    <div id="verdictContainer"></div>
+    <!-- ROW 3: 4-WAY STRATEGY COMPARISON -->
     <div class="grid-4" id="strategyCards" style="margin-bottom:16px;"></div>
 
-    <!-- ROW 2B: MAINNET 5-STRIKE SOL LADDER COMPARISON (SOL MODE ONLY) -->
-    <section class="card" id="ladderSection" style="display:none;border-color:rgba(16,185,129,0.4);">
+    <!-- ROW 3B: MAINNET 5-STRIKE SOL LADDER COMPARISON (SOL MODE ONLY) -->
+    <section class="card" id="ladderSection" style="display:none;border-color:rgba(113,214,175,0.32);">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
         <h2 style="margin:0;" id="ladderSectionTitle">1B. Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span> · Dec 15 20:00 UTC)</h2>
         <span class="badge pass" id="ladderHeaderBadge">OPTIMAL STRIKE AUTO-SELECTED</span>
@@ -380,74 +512,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       <div class="notice warn xs" style="margin-top:10px;margin-bottom:0;" id="ladderSettlementDisclosure"></div>
     </section>
 
-    <!-- ROW 2C: V2 SOLANA-ONLY ATOMIC COMPOSABILITY HUB (SOL MAINNET MODE ONLY) -->
-    <section class="card" id="v2AtomicSection" style="display:none;border-color:rgba(59,130,246,0.5);">
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
-        <h2 style="margin:0;">1C. Solana-Only Atomic Execution Hub (Single Legacy TX · &lt;= 1,232B · &lt;= 1.4M CU)</h2>
-        <span class="badge info">ZERO-ALT · BIDIRECTIONAL ATOMIC ROLLBACK</span>
-      </div>
-      <div class="grid-2" style="margin-bottom:0;">
-        <!-- LEFT: ATOMIC CROSS-PROTOCOL BLEND (PHOENIX PERP + PREDICT PM-AMM) -->
-        <div class="card" style="margin-bottom:0;background:#0a1324;border-color:rgba(16,185,129,0.4);">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-            <strong style="font-size:14px;">Atomic Cross-Protocol Blend (Phoenix Trim + PREDICT Cover)</strong>
-            <span class="badge pass">1 TX · ZERO LEG RISK</span>
-          </div>
-          <div class="xs muted" style="margin-bottom:8px;">
-            Composes <span class="mono">EtrnLzgb…::PlaceMarketOrder</span> (<strong>ReduceOnly=128</strong>, IOC, <span class="mono">minFill=orderLots</span>) strictly before <span class="mono">GV1FMGHR::swap</span> inside ONE Legacy Mainnet transaction. If either leg fails, Solana SVM rolls back BOTH legs atomically.
-          </div>
-          <div class="xs mono" id="atomicPlanMeta" style="margin-bottom:8px;color:#cbd5e1;"></div>
-          <div class="form-row" style="margin-bottom:8px;">
-            <div class="field" style="width:92px;">
-              <label>Trim Lots</label>
-              <input id="inAtomicLots" type="number" min="1" max="100000" step="1" value="10" />
-            </div>
-            <div class="field" style="flex:1;min-width:140px;">
-              <label>PREDICT Cover Pool</label>
-              <select id="inAtomicPool"></select>
-            </div>
-            <div class="field" style="width:96px;">
-              <label>Cover (USDC)</label>
-              <input id="inAtomicSpend" type="number" min="0.01" max="200" step="0.25" value="2" />
-            </div>
-            <div class="field" style="width:88px;">
-              <label>Slip (bps)</label>
-              <input id="inAtomicSlip" type="number" min="10" max="2000" step="50" value="200" />
-            </div>
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
-            <button class="btn primary xs" id="btnSimAtomicPass" type="button">Simulate Atomic 2-Leg Blend (1 TX, $0)</button>
-            <button class="btn warn xs" id="btnSimAtomic24578" type="button">Test Abort #1: Phoenix 24578</button>
-            <button class="btn danger xs" id="btnSimAtomic6007" type="button">Test Rollback #2: PREDICT 6007</button>
-            <button class="btn blue xs" id="btnSignAtomicBlend" type="button" style="display:none;">Sign Live Atomic Blend</button>
-          </div>
-          <div id="atomicSimResult"></div>
-        </div>
-
-        <!-- RIGHT: ATOMIC 2-STRIKE CONVEX LADDER (2x PREDICT IN 1 TX) -->
-        <div class="card" style="margin-bottom:0;background:#0a1324;border-color:rgba(99,102,241,0.4);">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-            <strong style="font-size:14px;">Atomic 2-Strike Convex Ladder (2× PREDICT Swaps)</strong>
-            <span class="badge info" id="twoStrikeBadge">SEARCHING 10 PAIRS</span>
-          </div>
-          <div class="xs" id="twoStrikeSummary" style="margin-bottom:8px;"></div>
-          <div class="xs mono muted" id="twoStrikeLegsMeta" style="margin-bottom:8px;"></div>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
-            <button class="btn primary xs" id="btnSimTwoStrike" type="button">Simulate Atomic 2-Strike Bundle (1 TX, $0)</button>
-            <button class="btn blue xs" id="btnSignTwoStrike" type="button" style="display:none;">Sign Live 2-Strike Bundle</button>
-          </div>
-          <div id="twoStrikeSimResult"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ROW 3: PIN-RISK CLIFF SVG CHART + 6-SCENARIO TABLE -->
+    <!-- ROW 4: 6-SCENARIO P&L TABLE -->
     <section class="card" id="scenariosSection">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-        <h2 style="margin:0;">2. Pin-Risk Cliff &amp; Unified Baseline-Mark (<span class="mono">S0</span>) Scenario P&amp;L</h2>
-        <span class="xs muted" id="scenarioUnitLabel"></span>
+        <h2 style="margin:0;">2. Unified Baseline-Mark (<span class="mono">S0</span>) 6-Scenario P&amp;L Matrix</h2>
+        <span class="xs mono muted" id="scenarioUnitLabel"></span>
       </div>
-      <div id="pinRiskChartWrap" style="margin-bottom:14px;overflow-x:auto;"></div>
       <div style="overflow-x:auto;">
         <table id="scenarioTable">
           <thead>
@@ -522,7 +592,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         </div>
       </section>
 
-      <section class="card" id="execCard" style="border-color:rgba(16,185,129,0.45);">
+      <section class="card" id="execCard" style="border-color:rgba(113,214,175,0.35);">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
           <h2 style="margin:0;" id="execCardTitle">4. Live Execution</h2>
           <span class="badge pass" id="execClusterBadge">MAINNET USDC</span>
@@ -1261,11 +1331,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("strategyCards").innerHTML = "";
       $("ladderSection").style.display = "none";
       $("v2AtomicSection").style.display = "none";
+      if ($("heroSplit")) $("heroSplit").classList.add("single");
       $("quantEdgeSection").style.display = "none";
       $("atomicSimResult").innerHTML = "";
       $("twoStrikeSimResult").innerHTML = "";
       $("accrueProbeResult").innerHTML = "";
       $("scenariosSection").style.display = "none";
+      if ($("pinRiskChartCard")) $("pinRiskChartCard").style.display = "none";
       $("pinRiskChartWrap").innerHTML = "";
       $("scenarioTbody").innerHTML = "";
       $("curveTbody").innerHTML = '<tr><td colspan="7" class="muted">Cleared — fix evaluation error above to load live curve.</td></tr>';
@@ -1629,17 +1701,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     function renderSvgChart(dec) {
       if (!dec || dec.status !== "OK") return "";
       const pts = dec.scenarios.filter((s) => s.id !== "touch_and_revert").sort((a, b) => a.price - b.price);
-      const W = 980, H = 260, PL = 68, PR = 26, PT = 28, PB = 40;
+      const isCompact = typeof window !== "undefined" && window.innerWidth <= 640;
+      const W = isCompact ? 340 : 720;
+      const H = isCompact ? 208 : 244;
+      const PL = isCompact ? 48 : 60;
+      const PR = isCompact ? 14 : 20;
+      const PT = 20;
+      const PB = isCompact ? 34 : 36;
       const minX = pts[0].price, maxX = pts[pts.length - 1].price;
       const allVals = [];
       const unitLbl = dec.coverUnit || "USDC";
       const strats = [
-        { key: "hold", label: "Hold", color: "#94a3b8", dash: "4 3", obj: dec.strategies.hold },
-        { key: "trim", label: "Trim L2", color: "#38bdf8", dash: "", obj: dec.strategies.trim },
-        { key: "cover", label: "Cover (" + unitLbl + ")", color: "#a78bfa", dash: "", obj: dec.strategies.cover },
+        { key: "hold", label: "Hold", color: "#8A93A6", dash: "4 3", obj: dec.strategies.hold },
+        { key: "trim", label: "Trim L2", color: "#93B8E8", dash: "", obj: dec.strategies.trim },
+        { key: "cover", label: "Cover (" + unitLbl + ")", color: "#C4B5E0", dash: "", obj: dec.strategies.cover },
       ];
       if (dec.strategies.blend) {
-        strats.push({ key: "blend", label: "Trim + Cover Blend", color: "#10b981", dash: "", obj: dec.strategies.blend });
+        strats.push({ key: "blend", label: "Trim + Cover Blend", color: "#71D6AF", dash: "", obj: dec.strategies.blend });
       }
       for (const s of strats) {
         for (const r of (s.obj?.scenarios || [])) if (r.id !== "touch_and_revert") allVals.push(r.combinedPnl);
@@ -1655,50 +1733,122 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
       const zeroY = sy(0);
       const limitY = sy(maxLossNeg);
-      const strikeX = sx(dec.baseline.strike);
-      const labelOnLeft = strikeX > W * 0.65;
+      const strikePrice = dec.baseline.strike;
+      const strikeX = sx(strikePrice);
+      const pinPt = pts.find((p) => p.id === "pin_risk");
+      const trigPt = pts.find((p) => p.id === "cover_triggers") || pts.find((p) => p.coverTriggers);
+      const compRule = (dec.baseline.comparison || "gte") === "gt" ? ">" : ">=";
 
+      // Four horizontal gridlines + Y labels
+      let gridSvg = "";
+      for (let gi = 0; gi < 4; gi++) {
+        const frac = gi / 3;
+        const val = maxY - frac * (maxY - minY);
+        const y = sy(val);
+        gridSvg += '<line x1="' + PL + '" y1="' + y.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + y.toFixed(1) + '" stroke="#1C2028" stroke-width="1"/>';
+        gridSvg += '<text x="' + (PL - 6) + '" y="' + (y + 3.5).toFixed(1) + '" text-anchor="end" fill="#8A93A6" font-size="11" font-family="ui-monospace,Consolas,monospace">'
+          + (val >= 0 ? "+" : "") + val.toFixed(2) + '</text>';
+      }
+
+      // Shaded brass danger band across the pin-to-payout interval (12% opacity; min 8px visual band if subpixel)
+      let pinBandSvg = "";
+      if (pinPt) {
+        const pinX = sx(pinPt.price);
+        const endX = trigPt ? sx(trigPt.price) : strikeX;
+        const x0 = Math.min(pinX, endX);
+        const rawW = Math.abs(endX - pinX);
+        const bandX = rawW < 8 ? (strikeX - 4) : x0;
+        const bandW = Math.max(8, rawW);
+        pinBandSvg = '<rect x="' + bandX.toFixed(1) + '" y="' + PT + '" width="' + bandW.toFixed(1) + '" height="' + (H - PT - PB) + '" fill="rgba(229,183,107,0.12)"/>';
+      }
+
+      // Plot curves + open/closed boundary marks at the cliff
       let lines = "";
       for (const st of strats) {
         const rows = (st.obj?.scenarios || []).filter((r) => r.id !== "touch_and_revert").sort((a, b) => a.price - b.price);
         const d = rows.map((r, i) => (i === 0 ? "M" : "L") + sx(r.price).toFixed(1) + "," + sy(r.combinedPnl).toFixed(1)).join(" ");
-        lines += '<path d="' + d + '" fill="none" stroke="' + st.color + '" stroke-width="' + (st.key === "blend" ? 2.8 : 2) + '" stroke-dasharray="' + st.dash + '" />';
+        lines += '<path d="' + d + '" fill="none" stroke="' + st.color + '" stroke-width="' + (st.key === "blend" ? 2.5 : 1.75) + '" stroke-dasharray="' + st.dash + '"/>';
         for (const r of rows) {
-          lines += '<circle cx="' + sx(r.price).toFixed(1) + '" cy="' + sy(r.combinedPnl).toFixed(1) + '" r="' + (r.id === "pin_risk" ? 4.5 : 3) + '" fill="' + (r.id === "pin_risk" ? "#ef4444" : st.color) + '" />';
+          const cx = sx(r.price).toFixed(1);
+          const cy = sy(r.combinedPnl).toFixed(1);
+          if (r.id === "pin_risk") {
+            // Open circle at the $0-payout cliff boundary
+            lines += '<circle cx="' + cx + '" cy="' + cy + '" r="4.2" fill="#090A0C" stroke="#E5B76B" stroke-width="1.8"/>';
+          } else if (r.id === "cover_triggers") {
+            // Closed circle where binary payout switches ON ($1/sh)
+            lines += '<circle cx="' + cx + '" cy="' + cy + '" r="3.6" fill="' + st.color + '" stroke="#090A0C" stroke-width="1"/>';
+          } else {
+            lines += '<circle cx="' + cx + '" cy="' + cy + '" r="2.6" fill="' + st.color + '"/>';
+          }
         }
       }
 
-      const legend = strats.map((st, i) => '<g transform="translate(' + (PL + i * 165) + ',14)"><line x1="0" y1="0" x2="18" y2="0" stroke="' + st.color + '" stroke-width="2.5" stroke-dasharray="' + st.dash + '"/><text x="24" y="4" fill="#cbd5e1" font-size="11" font-family="monospace">' + escHtml(st.label) + '</text></g>').join("");
+      // 2-Point Cliff Inset Callout (explains the exact 1-tick $0 -> $1/sh jump even when subpixel)
+      let cliffInsetSvg = "";
+      if (pinPt && !isCompact) {
+        const coverStrat = dec.strategies.cover?.scenarios || [];
+        const pinCov = coverStrat.find((r) => r.id === "pin_risk");
+        const payCov = coverStrat.find((r) => r.coverTriggers);
+        const boxW = 216, boxH = 44;
+        const placeLeft = strikeX > W * 0.56;
+        const bx = placeLeft ? (PL + 8) : (W - PR - boxW - 8);
+        const by = PT + 6;
+        const pinLabel = "PIN $" + pinPt.price.toFixed(2) + " → $0 cover";
+        const payPrice = payCov ? ("$" + payCov.price.toFixed(2)) : (compRule + " $" + strikePrice.toFixed(2));
+        const payLabel = "PAY " + payPrice + " → " + (payCov ? ((payCov.coverNetMusdc >= 0 ? "+" : "") + "$" + payCov.coverNetMusdc.toFixed(2)) : "$1/sh");
+        cliffInsetSvg =
+          '<g transform="translate(' + bx.toFixed(1) + ',' + by + ')">'
+          + '<rect x="0" y="0" width="' + boxW + '" height="' + boxH + '" rx="2" fill="#0C0E12" stroke="#323846" stroke-width="1"/>'
+          + '<circle cx="11" cy="14" r="3.2" fill="#090A0C" stroke="#E5B76B" stroke-width="1.6"/>'
+          + '<text x="20" y="17.5" fill="#E5B76B" font-size="10.5" font-family="ui-monospace,Consolas,monospace">' + escHtml(pinLabel) + '</text>'
+          + '<circle cx="11" cy="31" r="3.2" fill="#71D6AF"/>'
+          + '<text x="20" y="34.5" fill="#71D6AF" font-size="10.5" font-family="ui-monospace,Consolas,monospace">' + escHtml(payLabel) + '</text>'
+          + '</g>';
+      }
 
       let lastTickX = -999;
+      const minGap = isCompact ? 54 : 66;
       const xTicks = pts.map((p) => {
         const x = sx(p.price);
-        const stagger = (x - lastTickX) < 62;
+        const stagger = (x - lastTickX) < minGap;
         if (!stagger) lastTickX = x;
-        const y = stagger ? (H - 4) : (H - 17);
-        return '<text x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="middle" fill="' + (p.id === "pin_risk" ? "#f87171" : "#8ea1c2") + '" font-size="10.5" font-family="monospace">$' + p.price.toFixed(2) + '</text>';
+        const y = stagger ? (H - 5) : (H - 18);
+        return '<text x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="middle" fill="' + (p.id === "pin_risk" ? "#E5B76B" : "#8A93A6") + '" font-size="11" font-family="ui-monospace,Consolas,monospace">$' + p.price.toFixed(2) + '</text>';
       }).join("");
 
-      const maxLossTag = "MAX LOSS -$" + dec.constraints.maxAcceptableLossUsd.toFixed(4);
-      const maxLossLegend =
-        '<g transform="translate(' + (W - PR - 172) + ',14)">'
-        + '<line x1="0" y1="0" x2="18" y2="0" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3"/>'
-        + '<text x="24" y="4" fill="#fbbf24" font-size="10.5" font-family="monospace">' + escHtml(maxLossTag) + '</text>'
-        + '</g>';
+      const strikeAlignLeft = strikeX > W * 0.65;
+      const maxLossTag = "Max Loss -$" + dec.constraints.maxAcceptableLossUsd.toFixed(2);
+      const legendHtml =
+        '<div class="chart-legend">'
+        + strats.map((st) => '<span class="chart-legend-item"><span class="chart-swatch" style="background:' + st.color + ';' + (st.dash ? 'border-top:2px dashed ' + st.color + ';background:transparent;height:0;' : '') + '"></span>' + escHtml(st.label) + '</span>').join("")
+        + '<span class="chart-legend-item" style="color:var(--amber);"><span class="chart-swatch" style="border-top:2px dashed #E5B76B;background:transparent;height:0;"></span>' + escHtml(maxLossTag) + '</span>'
+        + '<span class="chart-legend-item" style="color:var(--muted);">○ Pin ($0 cover) · ● Payout (' + escHtml(compRule) + ' $' + strikePrice.toFixed(2) + ')</span>'
+        + '</div>';
 
-      return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;display:block;background:#080f1d;border:1px solid #1e2d4a;border-radius:10px;">'
-        + legend
-        + maxLossLegend
-        + '<line x1="' + PL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#334155" stroke-width="1"/>'
-        + '<line x1="' + PL + '" y1="' + limitY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + limitY.toFixed(1) + '" stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="5 4"/>'
-        + '<line x1="' + strikeX.toFixed(1) + '" y1="' + PT + '" x2="' + strikeX.toFixed(1) + '" y2="' + (H - PB) + '" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="4 3"/>'
-        + '<text x="' + (labelOnLeft ? (strikeX - 6) : (strikeX + 6)).toFixed(1) + '" y="' + (PT + 14) + '" text-anchor="' + (labelOnLeft ? "end" : "start") + '" fill="#f87171" font-size="10.5" font-family="monospace">STRIKE $' + dec.baseline.strike.toFixed(2) + ' (PIN CLIFF)</text>'
+      return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;display:block;background:#0C0E12;border:1px solid #232730;border-radius:4px;">'
+        + gridSvg
+        + pinBandSvg
+        + '<line x1="' + PL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#3A4150" stroke-width="1.2"/>'
+        + '<line x1="' + PL + '" y1="' + limitY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + limitY.toFixed(1) + '" stroke="#E5B76B" stroke-width="1.3" stroke-dasharray="5 4"/>'
+        + '<line x1="' + strikeX.toFixed(1) + '" y1="' + PT + '" x2="' + strikeX.toFixed(1) + '" y2="' + (H - PB) + '" stroke="#F17D70" stroke-width="1.3" stroke-dasharray="4 3"/>'
+        + '<text x="' + (strikeAlignLeft ? (strikeX - 6) : (strikeX + 6)).toFixed(1) + '" y="' + (PT + 11) + '" text-anchor="' + (strikeAlignLeft ? "end" : "start") + '" fill="#F17D70" font-size="11" font-family="ui-monospace,Consolas,monospace">STRIKE ' + escHtml(compRule) + ' $' + strikePrice.toFixed(2) + '</text>'
         + lines
-        + '<text x="8" y="' + (zeroY + 3).toFixed(1) + '" fill="#64748b" font-size="10" font-family="monospace">$0</text>'
-        + '<text x="8" y="' + (PT + 10) + '" fill="#34d399" font-size="10" font-family="monospace">+' + maxY.toFixed(2) + '</text>'
-        + '<text x="8" y="' + (H - PB) + '" fill="#f87171" font-size="10" font-family="monospace">' + minY.toFixed(2) + '</text>'
+        + cliffInsetSvg
         + xTicks
-        + '</svg>';
+        + '</svg>'
+        + legendHtml;
+    }
+
+    let resizeChartTimer = null;
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", () => {
+        clearTimeout(resizeChartTimer);
+        resizeChartTimer = setTimeout(() => {
+          if (currentData?.decision?.status === "OK" && $("pinRiskChartWrap")) {
+            $("pinRiskChartWrap").innerHTML = renderSvgChart(currentData.decision);
+          }
+        }, 160);
+      });
     }
 
     function renderAll(data) {
@@ -1899,6 +2049,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const ts = dec.twoStrikeLadder;
         if (ap?.available || ts?.available) {
           $("v2AtomicSection").style.display = "block";
+          if ($("heroSplit")) $("heroSplit").classList.remove("single");
           if (ap?.available) {
             $("atomicPlanMeta").textContent =
               "Live Position: " + ap.positionSide + " " + ap.currentQtyBase + " SOL (" + ap.currentBaseLots + " lots, sub #" + ap.subaccountIndex + ")"
@@ -1925,7 +2076,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             $("twoStrikeBadge").textContent = ts.recommended ? "2-STRIKE BEATS SINGLE" : "SINGLE-STRIKE BENCHMARK";
             let eqLine = "";
             if (eq) {
-              eqLine = '<div class="mono xs" style="margin-top:4px;color:#93c5fd;">Equal-$' + escHtml(eq.budgetUsdc.toFixed(2))
+              eqLine = '<div class="mono xs accent-readout" style="margin-top:4px;">Equal-$' + escHtml(eq.budgetUsdc.toFixed(2))
                 + ' comparison: Single $' + escHtml(eq.singleStrikeUsd) + ' worst loss ' + escHtml(fmtUsd(eq.singleWorstCaseLossUsd))
                 + ' vs 2-Strike (' + escHtml(eq.twoStrikePair) + ') ' + escHtml(fmtUsd(eq.twoStrikeWorstCaseLossUsd))
                 + ' (' + (eq.worstLossImprovementUsd >= 0 ? 'saves $' + escHtml(eq.worstLossImprovementUsd.toFixed(4)) : 'single ahead by $' + escHtml(Math.abs(eq.worstLossImprovementUsd).toFixed(4))) + ').</div>';
@@ -1946,6 +2097,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           updateV2SignButtons();
         } else {
           $("v2AtomicSection").style.display = "none";
+          if ($("heroSplit")) $("heroSplit").classList.add("single");
         }
 
         // Render Section 3B (Module C: Live Quantitative "Why pm-AMM?" & 5-Strike Implied Distribution)
@@ -1987,6 +2139,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       } else {
         $("ladderSection").style.display = "none";
         $("v2AtomicSection").style.display = "none";
+        if ($("heroSplit")) $("heroSplit").classList.add("single");
         $("quantEdgeSection").style.display = "none";
       }
 
@@ -1995,7 +2148,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("verdictContainer").innerHTML =
           '<div class="verdict-box stop">'
           + '<span class="badge warn">' + escHtml(dec?.status || "STOPPED") + '</span>'
-          + '<h2 style="margin:6px 0 4px;">' + escHtml(dec?.verdict || "NO_RECOMMENDATION") + '</h2>'
+          + '<div class="verdict-headline">' + escHtml(dec?.verdict || "NO_RECOMMENDATION") + '</div>'
           + '<div class="small">' + escHtml(dec?.reason || "No active position found.") + '</div>'
           + '<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;">'
           + '<button type="button" class="btn primary" id="btnAutoPickFromStop">Auto-Pick Live ' + escHtml(sym) + ' Trader</button>'
@@ -2020,14 +2173,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         };
         $("strategyCards").innerHTML = "";
         $("scenariosSection").style.display = "none";
+        if ($("pinRiskChartCard")) $("pinRiskChartCard").style.display = "none";
+        $("pinRiskChartWrap").innerHTML = "";
         renderCurve(data.executionMarket || data.selectedMarket, "usdcToYes", unitLbl);
         return;
       }
 
       $("scenariosSection").style.display = "block";
-      $("scenarioUnitLabel").textContent = data.cluster === "mainnet-beta"
-        ? "100% Live Solana Mainnet USD + Mainnet USDC (EPjFWdd5…)"
-        : "Perp Mainnet USD + Devnet mUSDC (1:1 practice model, NOT Mainnet cash hedge)";
+      if ($("pinRiskChartCard")) $("pinRiskChartCard").style.display = "block";
+      const unitMetaText = data.cluster === "mainnet-beta"
+        ? "MAINNET USD + MAINNET USDC (EPjFWdd5…)"
+        : "PERP MAINNET USD + DEVNET mUSDC (1:1 PRACTICE)";
+      $("scenarioUnitLabel").textContent = unitMetaText;
+      if ($("cliffUnitTag")) $("cliffUnitTag").textContent = unitMetaText;
 
       const vClass = dec.verdict === "NO_ELIGIBLE_STRATEGY" ? "none" : "";
       const activeFunding = Number(dec?.constraints?.fundingAssumptionUsd || 0);
@@ -2040,13 +2198,14 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("verdictContainer").innerHTML =
         '<div class="verdict-box ' + vClass + '">'
         + '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">'
-        + '<div><span class="badge ' + (dec.verdict === "NO_ELIGIBLE_STRATEGY" ? "fail" : "pass") + '">VERDICT: ' + escHtml(dec.verdict) + '</span>'
-        + (dec.blendHasMeasurableAdvantage ? ' <span class="badge info">DISCRETE BLEND BEATS PURE CHOICES (' + escHtml(dec.blendTestedCount) + ' tested)</span>' : '')
+        + '<div><span class="badge ' + (dec.verdict === "NO_ELIGIBLE_STRATEGY" ? "fail" : "pass") + '">' + escHtml(data.cluster === "mainnet-beta" ? "MAINNET DECISION" : "DEVNET SANDBOX DECISION") + '</span>'
+        + (dec.blendHasMeasurableAdvantage ? ' <span class="badge info">DISCRETE BLEND BEATS PURE (' + escHtml(dec.blendTestedCount) + ' TESTED)</span>' : '')
         + (activeFunding !== 0 ? ' <span class="badge warn">FUNDING ' + escHtml(fmtUsd(activeFunding, 2)) + '</span>' : '')
         + '</div>'
-        + '<div class="xs mono muted">Max Loss &lt;= ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' (grid-bounded) · Min Exposure &gt;= ' + escHtml((dec.constraints.minExposureRatio * 100).toFixed(0)) + '%</div>'
+        + '<div class="xs mono muted">Max Loss &lt;= ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' · Min Exposure &gt;= ' + escHtml((dec.constraints.minExposureRatio * 100).toFixed(0)) + '%</div>'
         + '</div>'
-        + '<div style="margin-top:8px;font-size:14px;font-weight:600;">' + escHtml(dec.verdictSummary) + '</div>'
+        + '<div class="verdict-headline">' + escHtml(dec.verdict) + '</div>'
+        + '<div class="small" style="color:var(--text);">' + escHtml(dec.verdictSummary) + '</div>'
         + fundingBannerHtml
         + '</div>';
       if ($("btnResetFunding")) {
@@ -2869,7 +3028,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const lastLog = Array.isArray(j.logs) && j.logs.length ? j.logs[j.logs.length - 1] : "no program logs";
         const diff = j.postStateDiff;
         const diffLine = diff
-          ? '<div class="mono xs" style="margin-top:4px;color:#93c5fd;">Before/After State Diff: USDC ' + escHtml(Number(diff.usdcBeforeUi).toFixed(4)) + ' → ' + escHtml(Number(diff.usdcAfterUi).toFixed(4)) + ' (' + (diff.usdcDeltaUi >= 0 ? '+' : '') + escHtml(Number(diff.usdcDeltaUi).toFixed(6)) + ' USDC)'
+          ? '<div class="mono xs accent-readout" style="margin-top:4px;">Before/After State Diff: USDC ' + escHtml(Number(diff.usdcBeforeUi).toFixed(4)) + ' → ' + escHtml(Number(diff.usdcAfterUi).toFixed(4)) + ' (' + (diff.usdcDeltaUi >= 0 ? '+' : '') + escHtml(Number(diff.usdcDeltaUi).toFixed(6)) + ' USDC)'
             + (Array.isArray(diff.legs) && diff.legs.length ? ' · ' + diff.legs.map((l) => l.side + ' ' + (l.sharesDeltaUi >= 0 ? '+' : '') + Number(l.sharesDeltaUi).toFixed(6) + ' sh').join(' · ') : '')
             + '</div>'
           : "";
@@ -3558,7 +3717,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + '<span class="badge pass">✓ LOCAL 10-ACCT PHOENIX + 12-ACCT PREDICT VERIFIED</span>'
           + '</div>'
           + '<div class="mono" style="margin-top:4px;">Slot ' + escHtml(sim.slot) + ' · Wire ' + escHtml(localVerified.wireBytesLength) + '/1232 B · CU ' + escHtml(sim.unitsConsumed ?? "null") + '/1,400,000 · err=' + escHtml(JSON.stringify(sim.err)) + escHtml(signerNote) + '</div>'
-          + '<div class="mono" style="margin-top:4px;color:#93c5fd;">'
+          + '<div class="mono accent-readout" style="margin-top:4px;">'
           + 'State Mode: ' + escHtml(diffSourceTag) + '<br/>'
           + 'Leg 1 (Phoenix ' + escHtml(phx.side || "") + '): Lots <strong>' + escHtml(phx.beforeBaseLots ?? "—") + ' → ' + escHtml(phx.afterBaseLots ?? "—") + '</strong>'
           + (sim.simulationPassed ? (' · Filled ' + escHtml(phx.effectiveFilledBaseLots) + ' lots ($' + escHtml(Number(phx.filledQuoteUsd || 0).toFixed(4)) + ' @ $' + escHtml(Number(phx.avgFillPriceUsd || 0).toFixed(2)) + ')') : (' · Reverted by SVM (' + escHtml(phx.filledBaseLotsInLog || 0) + ' pre-revert lots undone)'))
@@ -3824,7 +3983,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + '<span class="badge pass">✓ 24 SWAP ACCOUNTS VERIFIED</span>'
           + '</div>'
           + '<div class="mono" style="margin-top:4px;">Slot ' + escHtml(sim.slot) + ' · Wire ' + escHtml(localVerified.wireBytesLength) + '/1232 B · CU ' + escHtml(sim.unitsConsumed ?? "null") + '/1,400,000 · pmAmmSuccessCount=' + escHtml(sim.pmAmmSuccessCount) + ' · err=' + escHtml(JSON.stringify(sim.err)) + escHtml(dryNote) + '</div>'
-          + '<div class="mono" style="margin-top:4px;color:#93c5fd;">USDC Delta: <strong>' + escHtml(fmtMaybeDelta(d.usdcDeltaUi)) + '</strong> · ' + escHtml(legLines) + '</div>'
+          + '<div class="mono accent-readout" style="margin-top:4px;">USDC Delta: <strong>' + escHtml(fmtMaybeDelta(d.usdcDeltaUi)) + '</strong> · ' + escHtml(legLines) + '</div>'
           + '</div>';
       } catch (err) {
         if (mySeq === twoStrikeSimSeq) {
@@ -4241,21 +4400,20 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       </nav>
     </header>
 
-    <section class="card">
-      <h2>Deployment &amp; Program Identity</h2>
-      <div class="kpi-row">
-        <div class="kpi"><div class="k">Mode 1 (Mainnet)</div><div class="v xs">SOL 5-Strike · USDC</div></div>
-        <div class="kpi"><div class="k">Mode 2 (Devnet)</div><div class="v xs">AVGO + 2-PDA Controller</div></div>
-        <div class="kpi"><div class="k">PREDICT Program</div><div class="v xs"><a href="${solscanAddr(manifest.programId, "mainnet-beta")}" target="_blank">${esc(shortAddr(manifest.programId))}</a></div></div>
-        <div class="kpi"><div class="k">Mainnet RPC Slot</div><div class="v">${esc(liveMainnetCheck?.mainnetSlot ?? "—")}</div></div>
-        <div class="kpi"><div class="k">Devnet RPC Slot</div><div class="v">${esc(liveCheck?.devnetSlot ?? "—")}</div></div>
-        <div class="kpi"><div class="k">Live Build SHA</div><div class="v xs">${esc((manifest.buildCommitSha || manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
-        <div class="kpi"><div class="k">Proof Captured SHA</div><div class="v xs">${esc((manifest.proofCapturedCommit || manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
-      </div>
-    </section>
+    <div class="telemetry-strip">
+      <div class="telemetry-cell"><div class="k">Mainnet RPC Slot</div><div class="v">${esc(liveMainnetCheck?.mainnetSlot ?? "—")}</div></div>
+      <div class="telemetry-cell"><div class="k">Devnet RPC Slot</div><div class="v">${esc(liveCheck?.devnetSlot ?? "—")}</div></div>
+      <div class="telemetry-cell"><div class="k">Live Build SHA</div><div class="v">${esc((manifest.buildCommitSha || manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
+      <div class="telemetry-cell"><div class="k">Proof Captured SHA</div><div class="v">${esc((manifest.proofCapturedCommit || manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
+      <div class="telemetry-cell"><div class="k">PREDICT pm-AMM</div><div class="v"><a href="${solscanAddr(manifest.programId, "mainnet-beta")}" target="_blank">${esc(shortAddr(manifest.programId))}</a></div></div>
+      <div class="telemetry-cell"><div class="k">2-PDA Controller</div><div class="v">${ctrl?.programId ? `<a href="${solscanAddr(ctrl.programId)}" target="_blank">${esc(shortAddr(ctrl.programId))}</a>` : "—"}</div></div>
+    </div>
 
-    <section class="card" style="border-color:rgba(16,185,129,0.45);">
-      <h2>Mode 1 — Live Solana Mainnet ${liveMainnetCheck?.continuityFallbackActive ? "SOL Dec 31 Continuity Pool" : "5-Strike SOL Ladder"} (<span class="mono">EPjFWdd5… USDC</span>)</h2>
+    <section class="card" style="border-color:rgba(113,214,175,0.35);">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <h2 style="margin:0;">Mode 1 — Solana Mainnet ${liveMainnetCheck?.continuityFallbackActive ? "SOL Dec 31 Continuity Pool" : "5-Strike SOL Ladder"} (<span class="mono">EPjFWdd5… USDC</span>)</h2>
+        <span class="badge pass">LIVE MAINNET RPC · SIMULATION ONLY FOR DRY-RUNS</span>
+      </div>
       <div class="xs muted" style="margin-bottom:10px;">
         Pool state on <span class="mono">/proof</span> is read directly from Solana Mainnet RPC via <span class="mono">getMultipleAccounts</span> on every request (live dry-run <span class="mono">simulateTransaction</span> proofs execute on the <a href="/">Decision Desk</a> and in <span class="mono">npm run verify:submission</span>). Zero new founder Mainnet pool seeding spent: ClearLine routes into PREDICT&apos;s official pre-seeded Mainnet SOL pools (Dec 15 ladder + official Dec 31 continuity fallback) and discloses exact resolver authority &amp; basis risk.
       </div>
@@ -4271,7 +4429,10 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     </section>
 
     <section class="card">
-      <h2>Mode 2 — Live Devnet RPC-Checked Market Roles &amp; Authorities</h2>
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <h2 style="margin:0;">Mode 2 — Solana Devnet Market Roles &amp; Authorities</h2>
+        <span class="badge warn">DEVNET mUSDC SANDBOX</span>
+      </div>
       <div class="xs muted" style="margin-bottom:10px;">
         Explicitly distinguishes Pre-Gate-2 EOA markets (<span class="mono">34juMm…</span>) from the Gate 2 2-PDA Timelock Controller locked market (<span class="mono">3iK1G5…</span>).
       </div>
@@ -4286,27 +4447,38 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     </section>
 
     <section class="card">
-      <h2>Verified Solana Devnet Transaction Receipts</h2>
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <h2 style="margin:0;">Verified Solana Devnet Ledger (${receiptRows.length} Receipts)</h2>
+        <span class="badge info">CONFIRMED · INTERNAL QA &amp; CONTROLLER PROOFS</span>
+      </div>
       <div class="xs muted" style="margin-bottom:10px;">
         Internal QA / deployer seed transactions are explicitly separated from external user runs. Because Solscan may rate-limit automated requests, every signature also has a copy button for direct RPC verification via <span class="mono">getTransaction</span>.
       </div>
       <div style="overflow-x:auto;">
         <table>
           <thead>
-            <tr><th>Step</th><th>Label</th><th>Signer</th><th>Solscan Devnet TX &amp; Copy</th><th>Verified On-Chain Proof</th></tr>
+            <tr><th>Check</th><th>Status &amp; Label</th><th>Signer</th><th>Receipt (Solscan + Copy)</th><th>Verified Evidence</th></tr>
           </thead>
           <tbody>
             ${receiptRows
-              .map(
-                (r) => `
+              .map((r) => {
+                const isReject = r.label.includes("6007") || r.step.includes("6102") || r.step.includes("6008") || r.step.includes("6103");
+                const statusTag = isReject
+                  ? '<span class="badge warn">EXPECTED REJECTION</span>'
+                  : r.label.includes("controller")
+                    ? '<span class="badge pass">CONFIRMED · CONTROLLER</span>'
+                    : r.label.includes("seed")
+                      ? '<span class="badge info">CONFIRMED · DEPLOYER SEED</span>'
+                      : '<span class="badge pass">CONFIRMED · INTERNAL QA</span>';
+                return `
               <tr>
                 <td><strong>${esc(r.step)}</strong></td>
-                <td><span class="badge ${r.label.includes("6007") ? "warn" : "info"}">${esc(r.label)}</span></td>
+                <td>${statusTag}<div class="mono xs muted" style="margin-top:2px;">${esc(r.label)}</div></td>
                 <td class="mono xs nowrap"><a href="${solscanAddr(r.signer)}" target="_blank">${esc(shortAddr(r.signer))}</a></td>
                 <td class="mono xs nowrap"><a href="${solscanTx(r.sig)}" target="_blank">${esc(shortAddr(r.sig))}</a> <button type="button" class="btn ghost tiny" data-copy-sig="${esc(r.sig)}">Copy</button></td>
                 <td class="mono xs">${esc(r.proof)}</td>
-              </tr>`,
-              )
+              </tr>`;
+              })
               .join("")}
           </tbody>
         </table>
@@ -4321,7 +4493,7 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     ${
       ctrl?.programId
         ? `
-    <section class="card" style="border-color:rgba(16,185,129,0.45);">
+    <section class="card" style="border-color:rgba(113,214,175,0.35);">
       <h2>Gate 2 — On-Chain 2-PDA Timelock &amp; Exact-Candle Controller (<span class="mono">clearline_timelock</span>)</h2>
       <div class="kpi-row" style="margin-bottom:10px;">
         <div class="kpi"><div class="k">Controller Program ID</div><div class="v xs"><a href="${solscanAddr(ctrl.programId)}" target="_blank">${esc(shortAddr(ctrl.programId))}</a></div></div>
@@ -4344,10 +4516,10 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       <div class="notice">
         <div class="small"><strong>Cost &amp; Data Integrity:</strong> ${esc(manifest.disclosures?.costBudget)}</div>
         <div class="small" style="margin-top:4px;"><strong>Units:</strong> Mode 1 (SOL Mainnet Ladder) uses live Mainnet USD &amp; live Mainnet USDC (<span class="mono">EPjFWdd5…</span>); Mode 2 (AVGO Devnet) uses Mainnet read-only perp USD &amp; Devnet test <span class="mono">mUSDC</span>.</div>
-        <div class="small" style="margin-top:4px;"><strong>QA Labeling:</strong> ${esc(manifest.disclosures?.internalQaVsExternal)}</div>
+        <div class="small" style="margin-top:4px;"><strong>QA Labeling &amp; Traction:</strong> ${esc(manifest.disclosures?.internalQaVsExternal)} External user traction is currently unverified / not claimed.</div>
         <div class="small" style="margin-top:4px;"><strong>Liquidation &amp; Settlement Boundary:</strong> ${esc(manifest.disclosures?.liquidationBoundary)} PREDICT Mainnet SOL pools are settled off-chain by authority <span class="mono">5tiDSgjj…</span> without an integrated on-chain oracle.</div>
       </div>
-      <div class="mono xs" style="background:#050911;padding:10px;border-radius:8px;border:1px solid var(--border);overflow-x:auto;">
+      <div class="mono xs" style="background:var(--inset);padding:10px;border-radius:4px;border:1px solid var(--border);overflow-x:auto;">
         npm run verify:submission -- --url "${esc(manifest.deploymentUrl)}" --manifest proof/submission.json
       </div>
     </section>

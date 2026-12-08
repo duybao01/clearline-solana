@@ -94,7 +94,7 @@ const dripIpHistory = new Map();
 const MAINNET_LADDER_CACHE_TTL_MS = 10_000;
 let mainnetLadderCache = null;
 
-const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#0284c7"/></linearGradient></defs><rect width="36" height="36" rx="9" fill="url(#g)"/><text x="18" y="23.5" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="16" fill="#04101c">CL</text></svg>`;
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" rx="4" fill="#101216" stroke="#323846" stroke-width="2"/><rect x="1" y="1" width="4" height="34" fill="#71D6AF"/><text x="20" y="23.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace" font-weight="800" font-size="14" fill="#EEF0F4">CL</text></svg>`;
 
 function resolveCommitSha(env) {
   return (env?.BUILD_COMMIT_SHA && /^[0-9a-f]{7,40}$/i.test(env.BUILD_COMMIT_SHA.trim()))
