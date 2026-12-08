@@ -596,3 +596,67 @@ export async function verifySignedWireTransactionForRelay(base64WireTx, opts = {
   }
   return verified;
 }
+
+/**
+ * Strictly validate Solana JSON-RPC `simulateTransaction` response schema against
+ * the official Solana RPC spec:
+ * - `context.slot`: positive integer
+ * - `value`: plain object with explicit `err`, `logs`, and `unitsConsumed` keys
+ * - `err`: `null`, non-empty string, or non-empty plain object
+ * - `logs`: `string[]`, or `null` ONLY when `err !== null` (valid on early RPC failure)
+ * - `unitsConsumed`: non-negative integer, or `null` ONLY when `err !== null`
+ */
+export function parseSimulateRpcResult(simRes, programId = PM_AMM_PROGRAM_ID) {
+  if (!simRes || typeof simRes !== "object" || Array.isArray(simRes)) {
+    throw new Error("Malformed RPC simulateTransaction response (not an object)");
+  }
+  const slot = simRes?.context?.slot;
+  const val = simRes?.value;
+  if (!Number.isInteger(slot) || slot <= 0) {
+    throw new Error("Malformed RPC simulateTransaction response (invalid context.slot)");
+  }
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    throw new Error("Malformed RPC simulateTransaction response (missing value object)");
+  }
+  if (!("err" in val) || !("logs" in val) || !("unitsConsumed" in val)) {
+    throw new Error("Malformed RPC simulateTransaction response (missing required err/logs/unitsConsumed fields)");
+  }
+  const errVal = val.err;
+  const validErr =
+    errVal === null ||
+    (typeof errVal === "string" && errVal.length > 0) ||
+    (typeof errVal === "object" && !Array.isArray(errVal) && Object.keys(errVal).length > 0);
+  if (!validErr) {
+    throw new Error("Malformed RPC simulateTransaction response (invalid err type)");
+  }
+  const logsVal = val.logs;
+  const validLogs =
+    (logsVal === null && errVal !== null) ||
+    (Array.isArray(logsVal) && logsVal.every((l) => typeof l === "string"));
+  if (!validLogs) {
+    throw new Error("Malformed RPC simulateTransaction response (invalid logs field)");
+  }
+  const cuVal = val.unitsConsumed;
+  const validCu =
+    (cuVal === null && errVal !== null) ||
+    (Number.isInteger(cuVal) && cuVal >= 0);
+  if (!validCu) {
+    throw new Error("Malformed RPC simulateTransaction response (invalid unitsConsumed field)");
+  }
+
+  const logs = Array.isArray(logsVal) ? logsVal : [];
+  const pmAmmInvoked = logs.some((l) => l.includes(`Program ${programId} invoke`));
+  const pmAmmSucceeded = logs.some((l) => l.includes(`Program ${programId} success`));
+  const simulationPassed = errVal === null && typeof cuVal === "number" && cuVal > 0 && pmAmmSucceeded;
+
+  return {
+    slot,
+    err: errVal,
+    logs: logs.slice(-40),
+    logsWasNull: logsVal === null,
+    unitsConsumed: cuVal,
+    pmAmmInvoked,
+    pmAmmSucceeded,
+    simulationPassed,
+  };
+}

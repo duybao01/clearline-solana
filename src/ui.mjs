@@ -857,6 +857,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let evalAbortController = null;
     let execFormVersion = 0;
     let prepareSeq = 0;
+    let simulateSeq = 0;
     let inFlightPrepareCount = 0;
     let quoteIdCounter = 0;
     let isExecutingSwap = false;
@@ -884,6 +885,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     }
 
     function clearPendingQuote(reason = null) {
+      simulateSeq++;
       if (pendingPrepared) {
         pendingPrepared = null;
         $("preSignCardWrap").style.display = "none";
@@ -895,6 +897,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     function bumpExecForm(reason = null) {
       execFormVersion++;
       prepareSeq++;
+      simulateSeq++;
       clearPendingQuote(reason);
       if ($("btnPrepareNormal")) $("btnPrepareNormal").disabled = false;
       if ($("btnPrepare6007")) $("btnPrepare6007").disabled = false;
@@ -1900,19 +1903,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           if (connectedMainnetWallet?.pubkey) {
             activeSigner = connectedMainnetWallet.pubkey;
           } else {
-            // Pick a live-verified funded canonical-ATA public Mainnet payer for sigVerify=false dry-run simulation
+            // Strict funded public Mainnet ATA lookup — fail closed (zero silent fallback to underfunded signer!)
+            let drRes;
+            let drJson = {};
             try {
-              const drRes = await fetch("/api/swap/dry-run-payer?minUsdc=" + encodeURIComponent(String(amountInUsdc)));
-              const drJson = await drRes.json();
-              if (drRes.ok && drJson.ok && isValidSolanaPubkey(drJson.payer)) {
-                activeSigner = drJson.payer;
-                dryRunPayerNote = " (public dry-run ATA: " + Number(drJson.ataUsdcUi).toFixed(2) + " USDC, sigVerify=false)";
-              }
-            } catch {}
-            if (!activeSigner) {
-              activeSigner = "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N";
-              dryRunPayerNote = " (public dry-run ATA, sigVerify=false)";
+              drRes = await fetch("/api/swap/dry-run-payer?minUsdc=" + encodeURIComponent(String(amountInUsdc)));
+              drJson = await drRes.json().catch(() => ({}));
+            } catch (err) {
+              throw new Error("Unable to fetch public dry-run payer (" + (err?.message || err) + "). Connect Phantom/Solflare or retry.");
             }
+            if (myPrepareSeq !== prepareSeq || myFormVersion !== execFormVersion || myCluster !== currentCluster()) {
+              logExec("Discarded stale prepare after dry-run payer lookup (form/wallet/mode changed).");
+              return;
+            }
+            if (!drRes.ok || !drJson.ok || !isValidSolanaPubkey(drJson.payer)) {
+              const errMsg = drJson.error || ("No public dry-run ATA holds >= " + amountInUsdc + " USDC (HTTP " + drRes.status + "). Connect a funded Mainnet wallet or lower dry-run spend.");
+              logExec("Dry-run prepare halted: " + errMsg);
+              $("execReceiptWrap").innerHTML = '<div class="notice warn">' + escHtml(errMsg) + '</div>';
+              return;
+            }
+            activeSigner = drJson.payer;
+            dryRunPayerNote = " (public dry-run ATA: " + Number(drJson.ataUsdcUi).toFixed(2) + " USDC, sigVerify=false)";
           }
         } else {
           activeSigner = burner.pubkey;
@@ -1998,17 +2009,24 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const c = j.preSignCard;
         const unitLbl = c.unitLabel || (cluster === "mainnet-beta" ? "USDC" : "mUSDC");
 
-        // Lock recommended signing if fresh live minOut drifted below decision's coverMinOutputShares
+        // Lock recommended signing ONLY when pool, direction, spend, AND slippageBps match the evaluated recommendation
         let driftNotice = "";
         let quoteDriftedBelowRec = false;
         const rec = currentData?.decision?.recommendedStrategy;
-        if (
+        const recExecVal = cluster === "mainnet-beta"
+          ? (currentData?.executionMarket?.marketPda || currentData?.selectedMarket?.marketPda)
+          : (currentData?.earningsClosedRedirect ? "practice" : (currentData?.executionMarket?.key || currentData?.selectedMarket?.key));
+        const matchesRecOrder = Boolean(
           mode === "normal" &&
           rec?.coverSpendMusdc > 0 &&
           (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND") &&
-          Math.abs(amountInUsdc - Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc)))) < 0.0005 &&
-          direction === currentData?.decision?.baseline?.coverDirection
-        ) {
+          recExecVal &&
+          selectedExecVal === recExecVal &&
+          direction === currentData?.decision?.baseline?.coverDirection &&
+          slippageBps === Number(currentData?.decision?.constraints?.slippageBps ?? slippageBps) &&
+          Math.abs(amountInUsdc - Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc)))) < 0.0005,
+        );
+        if (matchesRecOrder) {
           const freshMinOutUi = localExpectedMinOut / 1e6;
           if (freshMinOutUi + 1e-6 < rec.coverMinOutputShares) {
             quoteDriftedBelowRec = true;
@@ -2084,9 +2102,14 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     async function simulatePreparedSwap() {
       if (!pendingPrepared) return;
       const snap = { ...pendingPrepared };
+      const mySimSeq = ++simulateSeq;
+      const snapId = snap.id;
+      const snapFormVer = snap.formVersion;
       const btn = $("btnSimulateSwap");
-      btn.disabled = true;
-      btn.textContent = "Simulating on Mainnet RPC...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Simulating on Mainnet RPC...";
+      }
       try {
         const r = await fetch("/api/swap/simulate", {
           method: "POST",
@@ -2094,6 +2117,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           body: JSON.stringify({ cluster: snap.cluster, messageBase64: snap.data.messageBase64 }),
         });
         const j = await r.json();
+        // Discard stale simulation result if user changed form or prepared a newer quote while in-flight!
+        if (mySimSeq !== simulateSeq || snapFormVer !== execFormVersion || !pendingPrepared || pendingPrepared.id !== snapId) {
+          logExec("Discarded stale simulation response (quote changed while simulating).");
+          return;
+        }
         if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
         const passed = j.simulationPassed === true;
         const lastLog = Array.isArray(j.logs) && j.logs.length ? j.logs[j.logs.length - 1] : "no program logs";
@@ -2101,16 +2129,21 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("execReceiptWrap").innerHTML =
           '<div class="notice ' + (passed ? "ok" : "warn") + '">'
           + '<strong>Mainnet RPC Dry-Run Simulation — ' + (passed ? 'GV1FMGHR::swap PASSED' : 'DID NOT COMPLETE SWAP') + ' (SIMULATION_ONLY, NOT signed):</strong><br/>'
-          + '<span class="mono xs">Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed ?? 0) + ' · pmAmmInvoked=' + escHtml(j.pmAmmInvoked) + ' · pmAmmSucceeded=' + escHtml(j.pmAmmSucceeded) + ' · err=' + escHtml(JSON.stringify(j.err)) + '</span>'
+          + '<span class="mono xs">Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed ?? "null") + ' · pmAmmInvoked=' + escHtml(j.pmAmmInvoked) + ' · pmAmmSucceeded=' + escHtml(j.pmAmmSucceeded) + ' · err=' + escHtml(JSON.stringify(j.err)) + '</span>'
           + '<div class="mono xs muted" style="margin-top:4px;">Last log: ' + escHtml(lastLog) + '</div>'
           + (!passed ? '<div class="xs" style="margin-top:4px;">Note: Swap simulation requires SOL for fee/ATA rent and USDC inside the signer&apos;s canonical ATA (not a non-ATA collateral account). Connect Phantom/Solflare with SOL + ATA USDC to sign live.</div>' : '')
           + '</div>';
       } catch (err) {
-        logExec("Simulation error: " + (err?.message || err));
-        $("execReceiptWrap").innerHTML = '<div class="notice err">Simulation error: ' + escHtml(err?.message || err) + '</div>';
+        if (mySimSeq === simulateSeq && pendingPrepared?.id === snapId) {
+          logExec("Simulation error: " + (err?.message || err));
+          $("execReceiptWrap").innerHTML = '<div class="notice err">Simulation error: ' + escHtml(err?.message || err) + '</div>';
+        }
       } finally {
-        btn.disabled = false;
-        btn.textContent = "Run Mainnet RPC Simulation (sigVerify=false, $0)";
+        const curBtn = $("btnSimulateSwap");
+        if (curBtn && pendingPrepared?.id === snapId) {
+          curBtn.disabled = false;
+          curBtn.textContent = "Run Mainnet RPC Simulation (sigVerify=false, $0)";
+        }
       }
     }
 
@@ -2359,7 +2392,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (rec?.coverSpendMusdc > 0 && (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND")) {
           const recSpend = Number(Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc))).toFixed(4));
           const curSpend = Number($("execSpend").value);
-          if (Math.abs(curSpend - recSpend) > 1e-6 || $("execDir").value !== currentData?.decision?.baseline?.coverDirection) {
+          const recExecVal = currentCluster() === "mainnet-beta"
+            ? (currentData?.executionMarket?.marketPda || currentData?.selectedMarket?.marketPda)
+            : (currentData?.earningsClosedRedirect ? "practice" : (currentData?.executionMarket?.key || currentData?.selectedMarket?.key));
+          const recSlip = Number(currentData?.decision?.constraints?.slippageBps ?? 100);
+          if (
+            Math.abs(curSpend - recSpend) > 1e-6 ||
+            $("execDir").value !== currentData?.decision?.baseline?.coverDirection ||
+            (recExecVal && $("execMarket").value !== recExecVal) ||
+            Number($("execSlip").value) !== recSlip
+          ) {
             $("execSyncBanner").innerHTML =
               '<div class="notice warn xs"><strong>Manual Override:</strong> Form inputs differ from recommended '
               + escHtml(currentData.decision.verdict) + ' (' + escHtml(recSpend.toFixed(4)) + ' ' + escHtml(currentData.decision.coverUnit || "USDC") + '). '

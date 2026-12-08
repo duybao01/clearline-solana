@@ -44,6 +44,7 @@ import {
   buildSignedPracticeFaucetTx,
   buildUnsignedSwapTx,
   getCanonicalAtaAddress,
+  parseSimulateRpcResult,
   verifySignedWireTransactionForRelay,
   verifySwapMessageBytes,
 } from "./solana-tx.mjs";
@@ -1379,46 +1380,35 @@ async function handleApiSwapSimulate(request, env) {
     },
   ]);
 
-  const slot = simRes?.context?.slot;
-  const val = simRes?.value;
-  const validSlot = Number.isInteger(slot) && slot > 0;
-  const validVal = Boolean(val && typeof val === "object" && !Array.isArray(val) && "err" in val);
-  const validErr = validVal && (val.err === null || typeof val.err === "string" || (typeof val.err === "object" && !Array.isArray(val.err)));
-  const validLogs = validVal && Array.isArray(val.logs) && val.logs.every((l) => typeof l === "string");
-  const validCu = validVal && (val.unitsConsumed === null || val.unitsConsumed === undefined || (Number.isInteger(val.unitsConsumed) && val.unitsConsumed >= 0));
-
-  if (!validSlot || !validVal || !validErr || !validLogs || !validCu) {
+  let parsedSim;
+  try {
+    parsedSim = parseSimulateRpcResult(simRes, PM_AMM_PROGRAM_ID);
+  } catch (err) {
     return jsonResponse(
       {
         ok: false,
         rpcResponded: false,
         simulationPassed: false,
-        error: "Malformed RPC simulateTransaction response schema (expected valid slot, err, logs[], and integer unitsConsumed)",
+        error: sanitizeError(err),
       },
       502,
     );
   }
 
-  const logs = val.logs;
-  const unitsConsumed = typeof val.unitsConsumed === "number" ? val.unitsConsumed : 0;
-  const pmAmmInvoked = logs.some((l) => l.includes(`Program ${PM_AMM_PROGRAM_ID} invoke`));
-  const pmAmmSucceeded = logs.some((l) => l.includes(`Program ${PM_AMM_PROGRAM_ID} success`));
-  const simulationPassed = val.err === null && unitsConsumed > 0 && pmAmmSucceeded;
-
   return jsonResponse({
     ok: true,
     rpcResponded: true,
-    simulationPassed,
-    pmAmmInvoked,
-    pmAmmSucceeded,
+    simulationPassed: parsedSim.simulationPassed,
+    pmAmmInvoked: parsedSim.pmAmmInvoked,
+    pmAmmSucceeded: parsedSim.pmAmmSucceeded,
     cluster,
     simulationOnly: true,
     disclosure: "Dry-run RPC simulateTransaction (sigVerify=false). Proves instruction/account validity on live RPC state; NOT an on-chain signed receipt.",
     verifiedSwap: verified,
-    err: val.err,
-    unitsConsumed,
-    logs: logs.slice(-40),
-    slot,
+    err: parsedSim.err,
+    unitsConsumed: parsedSim.unitsConsumed,
+    logs: parsedSim.logs,
+    slot: parsedSim.slot,
   });
 }
 

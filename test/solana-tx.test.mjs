@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   buildUnsignedSwapTx,
+  parseSimulateRpcResult,
   verifySignedWireTransactionForRelay,
   verifySwapMessageBytes,
   verifyWireTransactionForRelay,
@@ -307,4 +308,58 @@ test("Round-2/3 P0 regression: rendered browser Legacy tx shim (no .version), in
   const tampered = new Uint8Array(signedWire);
   tampered[tampered.length - 1] ^= 0xff;
   await assert.rejects(() => verifySignedWireLocal(tampered, built.messageBytes, signer), /altered transaction message/i);
+});
+
+test("Round-4 P1 regression: parseSimulateRpcResult strictly validates slot, err, logs, and unitsConsumed", () => {
+  // 1. Valid passing swap simulation
+  const ok = parseSimulateRpcResult({
+    context: { slot: 478965257 },
+    value: {
+      err: null,
+      logs: [
+        `Program ${PM_AMM_PROGRAM_ID} invoke [1]`,
+        `Program ${PM_AMM_PROGRAM_ID} success`,
+      ],
+      unitsConsumed: 629736,
+    },
+  });
+  assert.equal(ok.simulationPassed, true);
+  assert.equal(ok.pmAmmSucceeded, true);
+  assert.equal(ok.unitsConsumed, 629736);
+
+  // 2. Valid early RPC failure (logs: null and unitsConsumed: null are valid when err !== null)
+  const earlyErr = parseSimulateRpcResult({
+    context: { slot: 478965257 },
+    value: {
+      err: "InvalidAccountForFee",
+      logs: null,
+      unitsConsumed: null,
+    },
+  });
+  assert.equal(earlyErr.simulationPassed, false);
+  assert.equal(earlyErr.err, "InvalidAccountForFee");
+  assert.deepEqual(earlyErr.logs, []);
+  assert.equal(earlyErr.unitsConsumed, null);
+
+  // 3. Missing unitsConsumed key MUST throw (no silent coercion to 0!)
+  assert.throws(
+    () => parseSimulateRpcResult({ context: { slot: 100 }, value: { err: null, logs: [] } }),
+    /missing required err\/logs\/unitsConsumed/i,
+  );
+
+  // 4. logs: null when err === null MUST throw
+  assert.throws(
+    () => parseSimulateRpcResult({ context: { slot: 100 }, value: { err: null, logs: null, unitsConsumed: 1000 } }),
+    /invalid logs/i,
+  );
+
+  // 5. Invalid err types (empty object, array, boolean) MUST throw
+  assert.throws(
+    () => parseSimulateRpcResult({ context: { slot: 100 }, value: { err: {}, logs: [], unitsConsumed: 0 } }),
+    /invalid err/i,
+  );
+  assert.throws(
+    () => parseSimulateRpcResult({ context: { slot: 100 }, value: { err: [], logs: [], unitsConsumed: 0 } }),
+    /invalid err/i,
+  );
 });
