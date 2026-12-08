@@ -17,6 +17,7 @@ try {
 
 const markets = readJsonOrNull(path.join(ROOT, "proof", "markets.json"));
 const lifecycle = readJsonOrNull(path.join(ROOT, "proof", "lifecycle.json"));
+const browserE2e = readJsonOrNull(path.join(ROOT, "proof", "browser_e2e.json"));
 const controller = readJsonOrNull(path.join(ROOT, "proof", "controller.json"));
 const step0 = readJsonOrNull(path.join(ROOT, "proof", "step0_snapshot.json"));
 
@@ -39,6 +40,7 @@ const submission = {
   ],
   markets: markets || null,
   shortLifecycle: lifecycle || null,
+  browserE2e: browserE2e || null,
   timelockController: controller || null,
   step0CapturedAt: step0?.capturedAt || null,
   disclosures: {

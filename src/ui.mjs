@@ -93,10 +93,12 @@ nav.tabs a.active, .btn.primary {
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .card {
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-  padding: 16px; margin-bottom: 16px;
+  padding: 16px; margin-bottom: 16px; min-width: 0; overflow-x: hidden;
 }
 .card h2, .card h3 { margin: 0 0 10px; font-size: 15px; letter-spacing: -0.01em; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.grid-2 > *, .grid-3 > *, .grid-4 > * { min-width: 0; }
+.nowrap { white-space: nowrap; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 960px) { .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; } }
@@ -1094,9 +1096,9 @@ export function renderProofPage(manifest, liveCheck) {
         <td><strong>${esc(m.role)}</strong><div class="xs muted">${esc(m.name)}</div></td>
         <td class="mono xs"><a href="${solscanAddr(m.marketPda)}" target="_blank">${esc(shortAddr(m.marketPda))}</a></td>
         <td><span class="badge ${m.tradable ? "pass" : m.resolved ? "info" : "warn"}">${esc(m.liveStatus)}</span></td>
-        <td class="mono xs">${esc(m.endIso)}<div class="muted">${m.secondsLeft > 0 ? Math.round(m.secondsLeft / 3600) + "h left" : "closed"}</div></td>
-        <td class="mono xs">YES $${(m.spotPriceYes ?? 0).toFixed(4)}<div class="muted">L_eff ${m.lEffUi ?? 0}</div></td>
-        <td class="mono xs">${m.createSignature ? `<a href="${solscanTx(m.createSignature)}" target="_blank">${esc(shortAddr(m.createSignature))}</a>` : "—"}</td>
+        <td class="mono xs nowrap">${esc(m.endIso)}<div class="muted">${m.secondsLeft > 0 ? Math.round(m.secondsLeft / 3600) + "h left" : "closed"}</div></td>
+        <td class="mono xs nowrap">YES $${(m.spotPriceYes ?? 0).toFixed(4)}<div class="muted">L_eff ${m.lEffUi ?? 0}</div></td>
+        <td class="mono xs nowrap">${m.createSignature ? `<a href="${solscanTx(m.createSignature)}" target="_blank">${esc(shortAddr(m.createSignature))}</a>` : "—"}</td>
       </tr>
     `)
     .join("");
@@ -1156,6 +1158,23 @@ export function renderProofPage(manifest, liveCheck) {
       signer: r.claimWinnings.signer,
       sig: r.claimWinnings.signature,
       proof: `Slot ${r.claimWinnings.slot} · Verified mUSDC Delta = +${Number(r.claimWinnings.musdcGainUi).toFixed(6)} mUSDC`,
+    });
+  }
+  if (manifest.browserE2e?.receipts) {
+    const b = manifest.browserE2e.receipts;
+    receiptRows.push({
+      step: "Clean Browser Burner — Practice Market Live Swap (2 mUSDC → NO)",
+      label: b.livePracticeSwap.label,
+      signer: b.livePracticeSwap.signer,
+      sig: b.livePracticeSwap.signature,
+      proof: `Slot ${b.livePracticeSwap.slot} · Local WebCrypto Ed25519 sign · Actual +${b.livePracticeSwap.actualNoOutUi} NO shares`,
+    });
+    receiptRows.push({
+      step: "Clean Browser Burner — UI 6007 Rejection Test",
+      label: b.liveBrowser6007.label,
+      signer: b.liveBrowser6007.signer,
+      sig: b.liveBrowser6007.signature,
+      proof: `meta.err=${JSON.stringify(b.liveBrowser6007.metaErr)} · Token delta = 0`,
     });
   }
   if (ctrl?.receipts) {
@@ -1239,8 +1258,8 @@ export function renderProofPage(manifest, liveCheck) {
               <tr>
                 <td><strong>${esc(r.step)}</strong></td>
                 <td><span class="badge ${r.label.includes("6007") ? "warn" : "info"}">${esc(r.label)}</span></td>
-                <td class="mono xs"><a href="${solscanAddr(r.signer)}" target="_blank">${esc(shortAddr(r.signer))}</a></td>
-                <td class="mono xs"><a href="${solscanTx(r.sig)}" target="_blank">${esc(shortAddr(r.sig))}</a></td>
+                <td class="mono xs nowrap"><a href="${solscanAddr(r.signer)}" target="_blank">${esc(shortAddr(r.signer))}</a></td>
+                <td class="mono xs nowrap"><a href="${solscanTx(r.sig)}" target="_blank">${esc(shortAddr(r.sig))}</a></td>
                 <td class="mono xs">${esc(r.proof)}</td>
               </tr>
             `).join("")}

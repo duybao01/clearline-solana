@@ -230,6 +230,28 @@ async function main() {
     `sig=${lc.receipts.claimWinnings.signature.slice(0, 12)}…, mUSDC=+${Number(claimGain) / 1e6} (${claimGain} raw)`,
   );
 
+  // 4b. Verify clean-browser E2E Practice Market live swap & 6007 receipts
+  if (manifest.browserE2e?.receipts) {
+    const b = manifest.browserE2e;
+    const [txBSwap, txB6007] = await Promise.all([
+      rpc("getTransaction", [b.receipts.livePracticeSwap.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+      rpc("getTransaction", [b.receipts.liveBrowser6007.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+    ]);
+    const bDeltas = txTokenDeltasForOwner(txBSwap, b.burnerPubkey);
+    const bNoDelta = bDeltas[manifest.markets.avgoPractice.noMint] ?? 0n;
+    const b6007Deltas = txTokenDeltasForOwner(txB6007, b.burnerPubkey);
+    const b6007Zero = Object.values(b6007Deltas).every((v) => v === 0n);
+    record(
+      "RPC Proof: Browser Burner Live Practice Swap & UI 6007",
+      txBSwap?.meta?.err === null &&
+        txTouchesAccounts(txBSwap, [PM_AMM_PROGRAM_ID, b.practiceMarketPda]) &&
+        bNoDelta >= BigInt(b.receipts.livePracticeSwap.minOutputRaw) &&
+        JSON.stringify(txB6007?.meta?.err || "").includes("6007") &&
+        b6007Zero,
+      `swap=${b.receipts.livePracticeSwap.signature.slice(0, 10)}… (NO=+${bNoDelta}), 6007=${b.receipts.liveBrowser6007.signature.slice(0, 10)}… (zeroDelta=${b6007Zero})`,
+    );
+  }
+
   // 5. Optional Gate 2 Timelock Controller verification if present
   if (manifest.timelockController?.programId) {
     const ctrl = manifest.timelockController;
