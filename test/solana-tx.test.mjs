@@ -2,8 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
 import {
+  PHOENIX_GLOBAL_CONFIG,
+  PHOENIX_LOG_AUTHORITY,
+  PHOENIX_ORDER_FLAG_REDUCE_ONLY,
+  PHOENIX_PERPS_PROGRAM_ID,
+  buildUnsignedAtomicBlendTx,
   buildUnsignedSwapTx,
+  buildUnsignedTwoStrikeBundleTx,
+  decodePhoenixPlaceMarketOrderIoc,
+  decodePhoenixProgramReturn,
+  derivePhoenixTraderPda,
+  encodePhoenixPlaceMarketOrderIoc,
   parseSimulateRpcResult,
+  phoenixTicksToUsd,
+  priceUsdToPhoenixTicks,
+  verifyClearLineMessageBytes,
   verifySignedWireTransactionForRelay,
   verifySwapMessageBytes,
   verifyWireTransactionForRelay,
@@ -361,5 +374,270 @@ test("Round-4 P1 regression: parseSimulateRpcResult strictly validates slot, err
   assert.throws(
     () => parseSimulateRpcResult({ context: { slot: 100 }, value: { err: [], logs: [], unitsConsumed: 0 } }),
     /invalid err/i,
+  );
+});
+
+const MOCK_PHOENIX_EXCHANGE = {
+  globalConfig: PHOENIX_GLOBAL_CONFIG,
+  perpAssetMap: "2nHGAaEw3D5dd4hVueaUNoygkQFmoeKqRQWnSPqSMFUC",
+  globalTraderIndex: ["HCrPXLByGqRh2szQi3gj7oRdRVBNi1gccAyn4CQCT3HK"],
+  activeTraderBuffer: ["2U32rSzzrQS3eVmGHsnbw5kcqKF3wQXpHGd3hMq5YJok"],
+  marketsBySymbol: {
+    SOL: {
+      symbol: "SOL",
+      marketPubkey: "71Si24E4uc3oCaPbPZTozC1ptSNNqygjjebxSmErSsC2",
+      splinePubkey: "EVhkquLbfm5rDRXtZu9FoyDSXX5mYq2EYU6yD8zfKEqM",
+      tickSize: 100,
+      baseLotsDecimals: 2,
+    },
+  },
+};
+
+test("V2 Module A/D: exact Phoenix integer tick rounding, ReduceOnly IOC codec, and Atomic Blend relay security", async () => {
+  // 1. Exact integer tick rounding (Bid=floor, Ask=ceil matching Ellipsis-Labs/rise-public units.ts)
+  assert.equal(priceUsdToPhoenixTicks("60.349", { tickSize: 100, baseLotsDecimals: 2, side: 0 }), 6034n);
+  assert.equal(priceUsdToPhoenixTicks("60.341", { tickSize: 100, baseLotsDecimals: 2, side: 1 }), 6035n);
+  assert.equal(phoenixTicksToUsd(6035n, { tickSize: 100, baseLotsDecimals: 2 }), 60.35);
+  assert.throws(() => priceUsdToPhoenixTicks("0.0001", { tickSize: 100, baseLotsDecimals: 2, side: 0 }), /0 Phoenix ticks/);
+
+  // 2. Codec rejects non-ReduceOnly or partial-fill IOC
+  assert.throws(
+    () => encodePhoenixPlaceMarketOrderIoc({ side: 1, priceInTicks: 5900n, numBaseLots: 10, minBaseLotsToFill: 10, orderFlags: 0 }),
+    /ReduceOnly/i,
+  );
+  assert.throws(
+    () => encodePhoenixPlaceMarketOrderIoc({ side: 1, priceInTicks: 5900n, numBaseLots: 10, minBaseLotsToFill: 5, orderFlags: 128 }),
+    /minBaseLotsToFill === numBaseLots/i,
+  );
+  const validIoc = encodePhoenixPlaceMarketOrderIoc({ side: 1, priceInTicks: 5917n, numBaseLots: 10, minBaseLotsToFill: 10, orderFlags: PHOENIX_ORDER_FLAG_REDUCE_ONLY });
+  assert.equal(validIoc.length, 65);
+  const decIoc = decodePhoenixPlaceMarketOrderIoc(validIoc);
+  assert.equal(decIoc.reduceOnly, true);
+  assert.equal(decIoc.numBaseLots, 10);
+  assert.equal(decIoc.priceInTicks, "5917");
+
+  // 3. Build + cryptographically sign Atomic Blend TX and verify full relay acceptance & tampering blocks
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const signer = encodeBase58(pubRaw);
+  const marketPda = MAINNET_SOL_LADDER_POOLS[3].marketPda;
+  const mktDec = {
+    authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: "So11111111111111111111111111111111111111112",
+    noMint: MUSDC_MINT,
+    vault: PROTOCOL_DAO,
+  };
+  const marketMap = new Map([[marketPda, mktDec]]);
+  const built = buildUnsignedAtomicBlendTx({
+    signerPubkeyStr: signer,
+    subaccountIndex: 0,
+    phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+    phoenixSymbol: "SOL",
+    phoenixSide: 1,
+    numBaseLots: 10,
+    priceInTicks: 5917n,
+    marketPdaStr: marketPda,
+    marketDecoded: mktDec,
+    direction: "usdcToNo",
+    amountInRaw: 2_000_000,
+    minOutputRaw: 2_400_000,
+    recentBlockhash: "11111111111111111111111111111111",
+  });
+  assert.equal(built.txKind, "ATOMIC_PHOENIX_BLEND");
+  assert.ok(built.wireBytesLength <= 1232, `wire bytes ${built.wireBytesLength} must be <= 1232`);
+  assert.equal(built.phoenix.traderPda, derivePhoenixTraderPda(signer, 0, 0));
+
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, built.messageBytes));
+  const wire = new Uint8Array(1 + 64 + built.messageBytes.length);
+  wire[0] = 1;
+  wire.set(sig, 1);
+  wire.set(built.messageBytes, 65);
+  const wireB64 = Buffer.from(wire).toString("base64");
+
+  const relayOk = await verifySignedWireTransactionForRelay(wireB64, {
+    cluster: "mainnet-beta",
+    allowedMarkets: [marketPda],
+    marketMap,
+    phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+    phoenixPriceBounds: { minTicks: "4500", maxTicks: "7500" },
+    requireMarketMetadata: true,
+    allowMainnetBundles: true,
+  });
+  assert.equal(relayOk.txKind, "ATOMIC_PHOENIX_BLEND");
+  assert.equal(relayOk.phoenix.reduceOnly, true);
+  assert.equal(relayOk.phoenix.numBaseLots, 10);
+
+  // 4. Relay MUST reject out-of-bounds price ticks (e.g. fault-injection 999999999)
+  await assert.rejects(
+    () =>
+      verifySignedWireTransactionForRelay(wireB64, {
+        cluster: "mainnet-beta",
+        allowedMarkets: [marketPda],
+        marketMap,
+        phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+        phoenixPriceBounds: { minTicks: "7000", maxTicks: "8000" },
+        requireMarketMetadata: true,
+        allowMainnetBundles: true,
+      }),
+    /below allowed floor/i,
+  );
+
+  // 5. Relay MUST reject tampered non-ReduceOnly flag (orderFlags: 128 -> 0) even with valid Ed25519 signature!
+  const msgTampered = new Uint8Array(built.messageBytes);
+  // Find PHOENIX_PLACE_MARKET_ORDER_DISC inside messageBytes and zero out orderFlags at +63
+  let discOffset = -1;
+  for (let i = 0; i <= msgTampered.length - 65; i++) {
+    if (msgTampered[i] === 90 && msgTampered[i + 1] === 118 && msgTampered[i + 2] === 192 && msgTampered[i + 3] === 252) {
+      discOffset = i;
+      break;
+    }
+  }
+  assert.ok(discOffset > 0);
+  assert.equal(msgTampered[discOffset + 63], 128);
+  msgTampered[discOffset + 63] = 0; // Strip ReduceOnly!
+  const sigTamp = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, msgTampered));
+  const wireTamp = new Uint8Array(1 + 64 + msgTampered.length);
+  wireTamp[0] = 1;
+  wireTamp.set(sigTamp, 1);
+  wireTamp.set(msgTampered, 65);
+  await assert.rejects(
+    () =>
+      verifySignedWireTransactionForRelay(Buffer.from(wireTamp).toString("base64"), {
+        cluster: "mainnet-beta",
+        allowedMarkets: [marketPda],
+        marketMap,
+        phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+        requireMarketMetadata: true,
+        allowMainnetBundles: true,
+      }),
+    /ReduceOnly \(128\)/i,
+  );
+
+  // 6. Devnet relay MUST reject Phoenix instructions completely
+  await assert.rejects(
+    () =>
+      verifySignedWireTransactionForRelay(wireB64, {
+        cluster: "devnet",
+        allowedMarkets: [marketPda],
+        marketMap,
+        requireMarketMetadata: true,
+      }),
+    /Unexpected instruction count|Disallowed program/i,
+  );
+
+  // 7. Decode real Phoenix Program return struct
+  const ret = decodePhoenixProgramReturn([
+    `Program return: ${PHOENIX_PERPS_PROGRAM_ID} AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAABlJVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==`,
+  ]);
+  assert.equal(ret.filledBaseLots, 10);
+  assert.equal(ret.filledQuoteUsd, 6.038885);
+});
+
+test("V2 Module B + Browser V2 Verifier: Atomic 2-Strike Bundle fits 1232B, deduplicates ATAs, and rejects tampering", async () => {
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const signer = encodeBase58(pubRaw);
+  const pdaA = MAINNET_SOL_LADDER_POOLS[3].marketPda;
+  const pdaB = MAINNET_SOL_LADDER_POOLS[2].marketPda;
+  const decA = {
+    authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: "So11111111111111111111111111111111111111112",
+    noMint: MUSDC_MINT,
+    vault: PROTOCOL_DAO,
+  };
+  const decB = {
+    authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: PHOENIX_GLOBAL_CONFIG,
+    noMint: PHOENIX_LOG_AUTHORITY,
+    vault: MOCK_PHOENIX_EXCHANGE.perpAssetMap,
+  };
+  const marketMap = new Map([
+    [pdaA, decA],
+    [pdaB, decB],
+  ]);
+
+  const bundle = buildUnsignedTwoStrikeBundleTx({
+    signerPubkeyStr: signer,
+    legs: [
+      { marketPdaStr: pdaA, marketDecoded: decA, direction: "usdcToNo", amountInRaw: 2_000_000, minOutputRaw: 2_400_000 },
+      { marketPdaStr: pdaB, marketDecoded: decB, direction: "usdcToNo", amountInRaw: 2_000_000, minOutputRaw: 3_100_000 },
+    ],
+    recentBlockhash: "11111111111111111111111111111111",
+  });
+  assert.equal(bundle.txKind, "TWO_STRIKE_BUNDLE");
+  assert.ok(bundle.wireBytesLength <= 1232, `2-strike wire ${bundle.wireBytesLength} > 1232`);
+
+  const verified = verifyClearLineMessageBytes(bundle.messageBytes, {
+    signer,
+    collateralMint: MAINNET_USDC_MINT,
+    allowedMarkets: [pdaA, pdaB],
+    marketMap,
+    requireMarketMetadata: true,
+    allowTwoStrikeBundle: true,
+  });
+  assert.equal(verified.txKind, "TWO_STRIKE_BUNDLE");
+  assert.equal(verified.swaps.length, 2);
+  assert.equal(verified.totalAmountInRaw, "4000000");
+
+  // Duplicate pool leg MUST throw
+  assert.throws(
+    () =>
+      buildUnsignedTwoStrikeBundleTx({
+        signerPubkeyStr: signer,
+        legs: [
+          { marketPdaStr: pdaA, marketDecoded: decA, direction: "usdcToNo", amountInRaw: 2_000_000, minOutputRaw: 2_400_000 },
+          { marketPdaStr: pdaA, marketDecoded: decA, direction: "usdcToNo", amountInRaw: 2_000_000, minOutputRaw: 2_400_000 },
+        ],
+        recentBlockhash: "11111111111111111111111111111111",
+      }),
+    /2 distinct PREDICT pools/i,
+  );
+
+  // Extract rendered browser verifyV2BundleMessageLocal and verify BOTH 2-strike & Atomic Blend directly!
+  const html = renderDeskPage(
+    {
+      programId: PM_AMM_PROGRAM_ID,
+      collateralMint: MUSDC_MINT,
+      mainnetCollateralMint: MAINNET_USDC_MINT,
+      commitSha: "test",
+      sampleWallets: [],
+    },
+    { error: "init" },
+    {},
+    [
+      { marketPda: pdaA, ...decA },
+      { marketPda: pdaB, ...decB },
+    ],
+  );
+  const m = html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
+  const src = m[1];
+  const fnSrc = src.slice(0, src.indexOf("const $ = (id) =>"));
+  const { verifyV2BundleMessageLocal } = new Function(`${fnSrc}; return { verifyV2BundleMessageLocal };`)();
+
+  const browserTwoStrike = verifyV2BundleMessageLocal(bundle.messageBytes, {
+    kind: "TWO_STRIKE_BUNDLE",
+    signer,
+    legs: [
+      { marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 2_400_000 },
+      { marketPda: pdaB, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 3_100_000 },
+    ],
+  });
+  assert.equal(browserTwoStrike.swaps.length, 2);
+
+  // Tampered minOutputRaw MUST throw in browser verifier
+  assert.throws(
+    () =>
+      verifyV2BundleMessageLocal(bundle.messageBytes, {
+        kind: "TWO_STRIKE_BUNDLE",
+        signer,
+        legs: [
+          { marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 9_999_999 },
+          { marketPda: pdaB, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 3_100_000 },
+        ],
+      }),
+    /minOutputRaw mismatch/i,
   );
 });

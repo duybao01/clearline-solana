@@ -368,6 +368,67 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       <div class="notice warn xs" style="margin-top:10px;margin-bottom:0;" id="ladderSettlementDisclosure"></div>
     </section>
 
+    <!-- ROW 2C: V2 SOLANA-ONLY ATOMIC COMPOSABILITY HUB (SOL MAINNET MODE ONLY) -->
+    <section class="card" id="v2AtomicSection" style="display:none;border-color:rgba(59,130,246,0.5);">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <h2 style="margin:0;">1C. Solana-Only Atomic Execution Hub (Single Legacy TX · &lt;= 1,232B · &lt;= 1.4M CU)</h2>
+        <span class="badge info">ZERO-ALT · BIDIRECTIONAL ATOMIC ROLLBACK</span>
+      </div>
+      <div class="grid-2" style="margin-bottom:0;">
+        <!-- LEFT: ATOMIC CROSS-PROTOCOL BLEND (PHOENIX PERP + PREDICT PM-AMM) -->
+        <div class="card" style="margin-bottom:0;background:#0a1324;border-color:rgba(16,185,129,0.4);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+            <strong style="font-size:14px;">Atomic Cross-Protocol Blend (Phoenix Trim + PREDICT Cover)</strong>
+            <span class="badge pass">1 TX · ZERO LEG RISK</span>
+          </div>
+          <div class="xs muted" style="margin-bottom:8px;">
+            Composes <span class="mono">EtrnLzgb…::PlaceMarketOrder</span> (<strong>ReduceOnly=128</strong>, IOC, <span class="mono">minFill=orderLots</span>) strictly before <span class="mono">GV1FMGHR::swap</span> inside ONE Legacy Mainnet transaction. If either leg fails, Solana SVM rolls back BOTH legs atomically.
+          </div>
+          <div class="xs mono" id="atomicPlanMeta" style="margin-bottom:8px;color:#cbd5e1;"></div>
+          <div class="form-row" style="margin-bottom:8px;">
+            <div class="field" style="width:92px;">
+              <label>Trim Lots</label>
+              <input id="inAtomicLots" type="number" min="1" max="100000" step="1" value="10" />
+            </div>
+            <div class="field" style="flex:1;min-width:140px;">
+              <label>PREDICT Cover Pool</label>
+              <select id="inAtomicPool"></select>
+            </div>
+            <div class="field" style="width:96px;">
+              <label>Cover (USDC)</label>
+              <input id="inAtomicSpend" type="number" min="0.01" max="200" step="0.25" value="2" />
+            </div>
+            <div class="field" style="width:88px;">
+              <label>Slip (bps)</label>
+              <input id="inAtomicSlip" type="number" min="10" max="2000" step="50" value="200" />
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+            <button class="btn primary xs" id="btnSimAtomicPass" type="button">Simulate Atomic 2-Leg Blend (1 TX, $0)</button>
+            <button class="btn warn xs" id="btnSimAtomic24578" type="button">Test Abort #1: Phoenix 24578</button>
+            <button class="btn danger xs" id="btnSimAtomic6007" type="button">Test Rollback #2: PREDICT 6007</button>
+            <button class="btn blue xs" id="btnSignAtomicBlend" type="button" style="display:none;">Sign Live Atomic Blend</button>
+          </div>
+          <div id="atomicSimResult"></div>
+        </div>
+
+        <!-- RIGHT: ATOMIC 2-STRIKE CONVEX LADDER (2x PREDICT IN 1 TX) -->
+        <div class="card" style="margin-bottom:0;background:#0a1324;border-color:rgba(99,102,241,0.4);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+            <strong style="font-size:14px;">Atomic 2-Strike Convex Ladder (2× PREDICT Swaps)</strong>
+            <span class="badge info" id="twoStrikeBadge">SEARCHING 10 PAIRS</span>
+          </div>
+          <div class="xs" id="twoStrikeSummary" style="margin-bottom:8px;"></div>
+          <div class="xs mono muted" id="twoStrikeLegsMeta" style="margin-bottom:8px;"></div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+            <button class="btn primary xs" id="btnSimTwoStrike" type="button">Simulate Atomic 2-Strike Bundle (1 TX, $0)</button>
+            <button class="btn blue xs" id="btnSignTwoStrike" type="button" style="display:none;">Sign Live 2-Strike Bundle</button>
+          </div>
+          <div id="twoStrikeSimResult"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- ROW 3: PIN-RISK CLIFF SVG CHART + 6-SCENARIO TABLE -->
     <section class="card" id="scenariosSection">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
@@ -419,6 +480,34 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           </table>
         </div>
         <div class="xs mono muted" id="poolStatsLine" style="margin-top:10px;"></div>
+        <div id="quantEdgeSection" style="display:none;margin-top:14px;border-top:1px solid var(--border);padding-top:12px;">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+            <strong style="font-size:13px;">3B. Live Quantitative &ldquo;Why <span class="mono">pm-AMM</span>?&rdquo; &amp; 5-Strike Implied Distribution</strong>
+            <span class="badge pass" id="coherenceBadge">COHERENT</span>
+          </div>
+          <div class="xs muted" style="margin-bottom:6px;" id="quantEdgeMethod"></div>
+          <div id="impliedBinsWrap" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;"></div>
+          <div style="overflow-x:auto;">
+            <table class="compact">
+              <thead>
+                <tr>
+                  <th>Strike</th>
+                  <th>p_YES</th>
+                  <th>L_eff / TVL</th>
+                  <th>$5 pm-AMM</th>
+                  <th>$5 CPMM</th>
+                  <th>pm-AMM Edge</th>
+                </tr>
+              </thead>
+              <tbody id="quantEdgeTbody"></tbody>
+            </table>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;">
+            <button class="btn ghost xs" id="btnRunAccrueProbe" type="button">Run Live Mainnet pm-AMM Accrue Probe (dC_t)</button>
+            <span class="xs muted">Proves Paradigm time-decay liquidity accrual directly on Mainnet RPC</span>
+          </div>
+          <div id="accrueProbeResult" style="margin-top:8px;"></div>
+        </div>
       </section>
 
       <section class="card" id="execCard" style="border-color:rgba(16,185,129,0.45);">
@@ -765,6 +854,144 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       return found;
     }
 
+    const PHOENIX_PROG_ID = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih";
+    const PHOENIX_LOG_ID = "GdxfTLSsdSY37G6fZoYtdGDSfgFnbT2EmRpuePZxWShS";
+    const PHOENIX_DISC = [90, 118, 192, 252, 192, 99, 39, 145];
+    const ALLOW_PROGS_ATOMIC = new Set([COMPUTE_PROG_ID, ATA_PROG_ID, PM_AMM_ID, PHOENIX_PROG_ID]);
+
+    // Independent local raw-byte verifier for V2 Atomic Cross-Protocol Blend & Atomic 2-Strike Bundle
+    function verifyV2BundleMessageLocal(messageBytes, expected) {
+      if (!(messageBytes instanceof Uint8Array) || messageBytes.length < 36) throw new Error("Transaction message too short");
+      if (1 + 64 + messageBytes.length > 1232) throw new Error("Wire tx exceeds 1232-byte Solana limit");
+      let pos = 0;
+      const reqSigs = messageBytes[pos++];
+      if ((reqSigs & 0x80) !== 0) throw new Error("Versioned v0 not supported");
+      const roSigned = messageBytes[pos++];
+      const roUnsigned = messageBytes[pos++];
+      if (reqSigs !== 1 || roSigned !== 0) throw new Error("Invalid signer header");
+      let nKeys;
+      [nKeys, pos] = readCompactU16(messageBytes, pos);
+      if (roUnsigned > nKeys - reqSigs) throw new Error("Invalid readonly-unsigned count");
+      const writableUnsignedEnd = nKeys - roUnsigned;
+      const isWritableIndex = (idx) => idx === 0 || (idx >= reqSigs && idx < writableUnsignedEnd);
+      if (pos + nKeys * 32 + 32 > messageBytes.length) throw new Error("Truncated keys/blockhash");
+      const keys = [];
+      for (let i = 0; i < nKeys; i++) {
+        keys.push(encodeBase58(messageBytes.subarray(pos, pos + 32)));
+        pos += 32;
+      }
+      if (keys[0] !== expected.signer) throw new Error("Fee payer mismatch");
+      pos += 32;
+      let nIxs;
+      [nIxs, pos] = readCompactU16(messageBytes, pos);
+      if (nIxs < 2 || nIxs > 10) throw new Error("Unexpected bundle ix count: " + nIxs);
+      const allowProgs = expected.kind === "ATOMIC_PHOENIX_BLEND" ? ALLOW_PROGS_ATOMIC : ALLOW_PROGS;
+      const swaps = [];
+      let phoenix = null;
+      const verifiedAtaByOwnerMint = new Map();
+      for (let i = 0; i < nIxs; i++) {
+        const progIdx = messageBytes[pos++];
+        const prog = keys[progIdx];
+        if (!allowProgs.has(prog)) throw new Error("Blocked program in bundle: " + prog);
+        let aLen, dLen;
+        [aLen, pos] = readCompactU16(messageBytes, pos);
+        const aIdx = Array.from(messageBytes.subarray(pos, pos + aLen));
+        pos += aLen;
+        [dLen, pos] = readCompactU16(messageBytes, pos);
+        const data = messageBytes.subarray(pos, pos + dLen);
+        pos += dLen;
+        if (prog === COMPUTE_PROG_ID) {
+          if (aIdx.length !== 0 || data.length !== 5 || data[0] !== 2) throw new Error("Invalid ComputeBudget ix");
+        } else if (prog === ATA_PROG_ID) {
+          if (swaps.length > 0) throw new Error("ATA creates must precede pm-AMM swaps");
+          if (data.length !== 1 || data[0] !== 1 || aIdx.length !== 6 || aIdx[0] !== 0 || !isWritableIndex(aIdx[1])) {
+            throw new Error("Invalid ATA CreateIdempotent ix");
+          }
+          if (keys[aIdx[4]] !== SYSTEM_PROG_ID || keys[aIdx[5]] !== TOKEN_PROG_ID) throw new Error("Invalid ATA programs");
+          verifiedAtaByOwnerMint.set(keys[aIdx[2]] + "|" + keys[aIdx[3]], keys[aIdx[1]]);
+        } else if (prog === PHOENIX_PROG_ID) {
+          if (phoenix) throw new Error("Multiple Phoenix instructions blocked");
+          if (data.length !== 65) throw new Error("Invalid Phoenix IOC data length: " + data.length);
+          for (let k = 0; k < 8; k++) if (data[k] !== PHOENIX_DISC[k]) throw new Error("Phoenix ix is not place_market_order");
+          if (data[8] !== 2) throw new Error("Phoenix ix must be ImmediateOrCancel (2)");
+          const side = data[9];
+          if (data[10] !== 1) throw new Error("Phoenix IOC must include bounded Option::Some(priceInTicks)");
+          const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+          const r64 = (off) => BigInt(dv.getUint32(off, true)) | (BigInt(dv.getUint32(off + 4, true)) << 32n);
+          const priceInTicks = r64(11);
+          const numBaseLots = r64(19);
+          const minBaseLots = r64(28);
+          const orderFlags = data[63];
+          if (orderFlags !== 128) throw new Error("BLOCKED: Phoenix orderFlags must be ReduceOnly (128), got " + orderFlags);
+          if (minBaseLots !== numBaseLots || numBaseLots <= 0n) throw new Error("BLOCKED: Phoenix minBaseLotsToFill must equal numBaseLots");
+          if (priceInTicks <= 0n) throw new Error("BLOCKED: Phoenix priceInTicks must be > 0");
+          if (keys[aIdx[0]] !== PHOENIX_PROG_ID || keys[aIdx[1]] !== PHOENIX_LOG_ID || aIdx[3] !== 0) {
+            throw new Error("Phoenix account header mismatch");
+          }
+          if (expected.phoenixSide != null && side !== Number(expected.phoenixSide)) throw new Error("Phoenix side mismatch");
+          if (expected.trimBaseLots != null && Number(numBaseLots) !== Number(expected.trimBaseLots)) throw new Error("Phoenix trimBaseLots mismatch");
+          if (expected.phoenixPriceInTicks != null && priceInTicks.toString() !== String(expected.phoenixPriceInTicks)) throw new Error("Phoenix priceInTicks mismatch");
+          phoenix = { ixOrder: i, side, priceInTicks: priceInTicks.toString(), numBaseLots: Number(numBaseLots), reduceOnly: true };
+        } else if (prog === PM_AMM_ID) {
+          if (data.length !== 25 || aIdx.length !== 12 || aIdx[0] !== 0) throw new Error("Invalid pm-AMM swap ix");
+          for (let k = 0; k < 8; k++) if (data[k] !== SWAP_DISC[k]) throw new Error("Not pm-AMM swap");
+          const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+          const dirByte = data[8];
+          const amt = BigInt(dv.getUint32(9, true)) | (BigInt(dv.getUint32(13, true)) << 32n);
+          const minO = BigInt(dv.getUint32(17, true)) | (BigInt(dv.getUint32(21, true)) << 32n);
+          if (dirByte !== 0 && dirByte !== 1) throw new Error("Disallowed swap direction");
+          if (amt < 10000n || amt > 200000000n || minO <= 0n) throw new Error("Swap bounds invalid");
+          for (const slot of [0, 1, 3, 4, 5, 6, 7, 8, 9]) if (!isWritableIndex(aIdx[slot])) throw new Error("Swap slot must be writable");
+          if (isWritableIndex(aIdx[2]) || isWritableIndex(aIdx[11])) throw new Error("Mint/tokenProgram must be readonly");
+          swaps.push({
+            ixOrder: i,
+            market: keys[aIdx[1]],
+            collateralMint: keys[aIdx[2]],
+            yesMint: keys[aIdx[3]],
+            noMint: keys[aIdx[4]],
+            vault: keys[aIdx[5]],
+            userCollateral: keys[aIdx[6]],
+            userYes: keys[aIdx[7]],
+            userNo: keys[aIdx[8]],
+            daoUsdc: keys[aIdx[9]],
+            creatorUsdc: keys[aIdx[10]],
+            dirByte,
+            amountInRaw: amt.toString(),
+            minOutputRaw: minO.toString(),
+          });
+        }
+      }
+      if (pos !== messageBytes.length) throw new Error("Trailing unexpected bytes");
+      if (expected.kind === "ATOMIC_PHOENIX_BLEND") {
+        if (!phoenix || swaps.length !== 1) throw new Error("Expected 1 Phoenix ix + 1 PREDICT swap");
+        if (phoenix.ixOrder >= swaps[0].ixOrder) throw new Error("Phoenix trim must precede PREDICT swap");
+      } else if (expected.kind === "TWO_STRIKE_BUNDLE") {
+        if (phoenix || swaps.length !== 2) throw new Error("Expected exactly 2 PREDICT swaps");
+        if (swaps[0].market === swaps[1].market) throw new Error("2-strike bundle must target 2 distinct pools");
+        if (BigInt(swaps[0].amountInRaw) + BigInt(swaps[1].amountInRaw) > 200000000n) throw new Error("Total 2-strike spend > 200 USDC");
+      }
+      // Bind every swap leg to trusted local Mainnet pool metadata + CreateIdempotent ATAs
+      for (let i = 0; i < swaps.length; i++) {
+        const s = swaps[i];
+        const expLeg = expected.legs[i];
+        const mkt = (MAINNET_POOLS || []).find((p) => p.marketPda === expLeg.marketPda);
+        if (!mkt) throw new Error("Unknown trusted Mainnet pool: " + expLeg.marketPda);
+        if (s.market !== mkt.marketPda || s.collateralMint !== MANIFEST.mainnetCollateralMint || s.yesMint !== mkt.yesMint || s.noMint !== mkt.noMint || s.vault !== mkt.vault) {
+          throw new Error("Swap leg " + (i + 1) + " pool accounts mismatch trusted Mainnet metadata");
+        }
+        if (s.userCollateral !== verifiedAtaByOwnerMint.get(expected.signer + "|" + MANIFEST.mainnetCollateralMint)) throw new Error("userCollateral ATA mismatch");
+        if (s.userYes !== verifiedAtaByOwnerMint.get(expected.signer + "|" + mkt.yesMint)) throw new Error("userYes ATA mismatch");
+        if (s.userNo !== verifiedAtaByOwnerMint.get(expected.signer + "|" + mkt.noMint)) throw new Error("userNo ATA mismatch");
+        if (s.daoUsdc !== verifiedAtaByOwnerMint.get(PROTOCOL_DAO_ID + "|" + MANIFEST.mainnetCollateralMint)) throw new Error("daoUsdc ATA mismatch");
+        if (expected.signer !== mkt.authority && s.creatorUsdc !== verifiedAtaByOwnerMint.get(mkt.authority + "|" + MANIFEST.mainnetCollateralMint)) {
+          throw new Error("creatorUsdc ATA mismatch");
+        }
+        if (s.dirByte !== expLeg.dirByte || s.amountInRaw !== String(expLeg.amountInRaw)) throw new Error("Swap leg " + (i + 1) + " order params mismatch");
+        if (expLeg.minOutputRaw != null && s.minOutputRaw !== String(expLeg.minOutputRaw)) throw new Error("Swap leg " + (i + 1) + " minOutputRaw mismatch");
+      }
+      return { phoenix, swaps, wireBytesLength: 1 + 64 + messageBytes.length };
+    }
+
     // Post-sign verification: ensures wallet returned an exact valid signature over the EXACT approved messageBytes
     async function verifySignedWireLocal(wireBytes, expectedMsgBytes, expectedSignerPubkey) {
       if (!(wireBytes instanceof Uint8Array) || wireBytes.length < 1 + 64 + 36) {
@@ -858,6 +1085,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let execFormVersion = 0;
     let prepareSeq = 0;
     let simulateSeq = 0;
+    let atomicSimSeq = 0;
+    let twoStrikeSimSeq = 0;
+    let accrueSeq = 0;
     let inFlightPrepareCount = 0;
     let lastReceiptWasSimulation = false;
     let quoteIdCounter = 0;
@@ -940,6 +1170,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("snapshotMeta").textContent = "";
       $("strategyCards").innerHTML = "";
       $("ladderSection").style.display = "none";
+      $("v2AtomicSection").style.display = "none";
+      $("quantEdgeSection").style.display = "none";
+      $("atomicSimResult").innerHTML = "";
+      $("twoStrikeSimResult").innerHTML = "";
+      $("accrueProbeResult").innerHTML = "";
       $("scenariosSection").style.display = "none";
       $("pinRiskChartWrap").innerHTML = "";
       $("scenarioTbody").innerHTML = "";
@@ -991,6 +1226,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           const vTxt = p.vaultUsdcUi != null ? (p.vaultUsdcUi + " USDC vault") : "vault n/a";
           return '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (Dec 15 · ' + escHtml(vTxt) + ')</option>';
         }).join("");
+        if ($("inAtomicPool")) {
+          $("inAtomicPool").innerHTML = (MAINNET_POOLS || []).map((p) => '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + '</option>').join("");
+        }
       } else {
         $("btnModeSol").className = "mode-btn";
         $("btnModeAvgo").className = "mode-btn active-dev";
@@ -1041,7 +1279,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     function initPresetWallets() {
       const wrap = $("presetWallets");
       wrap.innerHTML = "";
-      for (const w of MANIFEST.sampleWallets || []) {
+      const presets = [
+        { label: "SOL + USDC Atomic Trader (96GLv8FH…)", address: "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ" },
+        ...(MANIFEST.sampleWallets || []),
+      ];
+      for (const w of presets) {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "btn ghost xs";
@@ -1395,11 +1637,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             : "";
           if (dec.verdict === "TRIM_AND_COVER_BLEND") {
             $("execSyncBanner").innerHTML =
-              '<div class="notice warn">'
-              + '<strong>2-LEG BLEND — PHOENIX TRIM STILL REQUIRED:</strong> Section 4 executes ONLY the PREDICT Cover leg ('
-              + '<strong>' + escHtml(clampedSpend.toFixed(4)) + ' ' + escHtml(unitLbl) + ' → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide) + '</strong>).'
-              + ' You MUST also trim <strong>' + escHtml(rec.trimQty) + ' ' + escHtml(sym) + ' (' + escHtml(rec.trimLots || "—") + ' lots)</strong> on Phoenix Perpetuals L2 (est. VWAP ' + escHtml(fmtUsd(rec.trimVwap, 2)) + ', fee ' + escHtml(fmtUsd(rec.trimFeeUsd)) + ') to stay within your ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' max-loss bound.'
-              + clampNote + '</div>';
+              data.cluster === "mainnet-beta"
+                ? '<div class="notice ok">'
+                  + '<strong>2-LEG ATOMIC BLEND AVAILABLE IN SECTION 1C:</strong> Execute BOTH Phoenix Reduce-Only IOC Trim ('
+                  + '<strong>' + escHtml(rec.trimQty) + ' ' + escHtml(sym) + ' / ' + escHtml(rec.trimLots || "—") + ' lots</strong>) AND PREDICT Cover ('
+                  + '<strong>' + escHtml(clampedSpend.toFixed(4)) + ' USDC → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide) + '</strong>) atomically in 1 Legacy TX above, or preview the PREDICT leg alone below.'
+                  + clampNote + '</div>'
+                : '<div class="notice warn">'
+                  + '<strong>2-LEG BLEND — PHOENIX TRIM STILL REQUIRED (Devnet Sandbox):</strong> Section 4 executes ONLY the PREDICT Devnet Cover leg ('
+                  + '<strong>' + escHtml(clampedSpend.toFixed(4)) + ' ' + escHtml(unitLbl) + ' → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide) + '</strong>).'
+                  + ' You MUST also trim <strong>' + escHtml(rec.trimQty) + ' ' + escHtml(sym) + ' (' + escHtml(rec.trimLots || "—") + ' lots)</strong> on Phoenix Perpetuals L2 (est. VWAP ' + escHtml(fmtUsd(rec.trimVwap, 2)) + ', fee ' + escHtml(fmtUsd(rec.trimFeeUsd)) + ') to stay within your ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' max-loss bound.'
+                  + clampNote + '</div>';
           } else {
             $("execSyncBanner").innerHTML =
               '<div class="notice ok">'
@@ -1460,8 +1708,89 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("ladderSettlementDisclosure").innerHTML =
           '<strong>Mainnet Settlement &amp; Basis Disclosure:</strong> '
           + escHtml(data.selectedMarket?.settlementNote || "PREDICT Mainnet pools are settled off-chain by PREDICT authority 5tiDSgjj… without an integrated on-chain oracle.");
+
+        // Render Section 1C (V2 Atomic Cross-Protocol Blend + Atomic 2-Strike Convex Ladder)
+        const ap = dec.atomicBlendPlan;
+        const ts = dec.twoStrikeLadder;
+        if (ap?.available || ts?.available) {
+          $("v2AtomicSection").style.display = "block";
+          if (ap?.available) {
+            $("atomicPlanMeta").textContent =
+              "Live Position: " + ap.positionSide + " " + ap.currentQtyBase + " SOL (" + ap.currentBaseLots + " lots, sub #" + ap.subaccountIndex + ")"
+              + " → Leg 1: " + ap.phoenixSideLabel + " " + ap.trimBaseLots + " lots (post: " + ap.postTrimBaseLots + " lots, ref $" + (ap.refBookPriceUsd ?? 0).toFixed(2) + ")"
+              + " + Leg 2: $" + ap.coverStrikeUsd + " " + (ap.coverDirection === "usdcToYes" ? "YES" : "NO");
+            $("inAtomicLots").value = String(ap.trimBaseLots);
+            $("inAtomicLots").max = String(ap.currentBaseLots);
+            if ($("inAtomicPool") && ap.coverMarketPda) $("inAtomicPool").value = ap.coverMarketPda;
+            $("inAtomicSpend").value = String(ap.coverSpendUsdc);
+            $("inAtomicSlip").value = String(Math.max(100, Number(ap.slippageBps || 200)));
+            $("btnSimAtomicPass").disabled = false;
+            $("btnSimAtomic24578").disabled = false;
+            $("btnSimAtomic6007").disabled = false;
+          } else {
+            $("atomicPlanMeta").textContent = ap?.reason || "Select an active Phoenix SOL trader (e.g., 96GLv8FH…) to build an Atomic Blend TX.";
+            $("btnSimAtomicPass").disabled = true;
+            $("btnSimAtomic24578").disabled = true;
+            $("btnSimAtomic6007").disabled = true;
+          }
+          if (ts?.available && ts.bestCandidate) {
+            const bc = ts.bestCandidate;
+            const eq = ts.equalBudgetComparison;
+            $("twoStrikeBadge").className = ts.recommended ? "badge pass" : "badge info";
+            $("twoStrikeBadge").textContent = ts.recommended ? "2-STRIKE BEATS SINGLE" : "SINGLE-STRIKE BENCHMARK";
+            let eqLine = "";
+            if (eq) {
+              eqLine = '<div class="mono xs" style="margin-top:4px;color:#93c5fd;">Equal-$' + escHtml(eq.budgetUsdc.toFixed(2))
+                + ' comparison: Single $' + escHtml(eq.singleStrikeUsd) + ' worst loss ' + escHtml(fmtUsd(eq.singleWorstCaseLossUsd))
+                + ' vs 2-Strike (' + escHtml(eq.twoStrikePair) + ') ' + escHtml(fmtUsd(eq.twoStrikeWorstCaseLossUsd))
+                + ' (' + (eq.worstLossImprovementUsd >= 0 ? 'saves $' + escHtml(eq.worstLossImprovementUsd.toFixed(4)) : 'single ahead by $' + escHtml(Math.abs(eq.worstLossImprovementUsd).toFixed(4))) + ').</div>';
+            }
+            $("twoStrikeSummary").innerHTML = escHtml(ts.reason || "") + eqLine;
+            $("twoStrikeLegsMeta").textContent =
+              "Searched " + ts.pairsTested + " pairs (" + ts.candidatesTested + " splits) · Best pair: "
+              + bc.legs.map((l) => "$" + l.strikeUsd + " " + bc.coverSide + " ($" + l.spendUsdc.toFixed(2) + " → min " + l.minOutputShares.toFixed(3) + " sh)").join(" + ")
+              + " · Total $" + bc.totalSpendUsdc.toFixed(2) + " → min " + bc.totalMinOutputShares.toFixed(3) + " sh · " + ts.svmConstraintNote;
+            $("btnSimTwoStrike").disabled = false;
+          } else {
+            $("twoStrikeBadge").className = "badge warn";
+            $("twoStrikeBadge").textContent = "UNAVAILABLE";
+            $("twoStrikeSummary").textContent = ts?.reason || "No active SOL position for 2-strike search.";
+            $("twoStrikeLegsMeta").textContent = "";
+            $("btnSimTwoStrike").disabled = true;
+          }
+          updateV2SignButtons();
+        } else {
+          $("v2AtomicSection").style.display = "none";
+        }
+
+        // Render Section 3B (Module C: Live Quantitative "Why pm-AMM?" & 5-Strike Implied Distribution)
+        const qe = dec.pmAmmQuantEdge;
+        if (qe && Array.isArray(qe.poolComparisons) && qe.poolComparisons.length) {
+          $("quantEdgeSection").style.display = "block";
+          $("coherenceBadge").className = qe.monotonicityViolation ? "badge fail" : "badge pass";
+          $("coherenceBadge").textContent = qe.monotonicityViolation ? "MONOTONICITY ARB FLAG" : "COHERENT (MONOTONIC)";
+          $("quantEdgeMethod").textContent = qe.methodology || "";
+          $("impliedBinsWrap").innerHTML = (qe.impliedDistributionBins || []).map((b) =>
+            '<span class="pill ' + (b.negativeArbFlag ? 'amber' : '') + '" style="font-size:11px;padding:4px 8px;">'
+            + '<span class="mono">' + escHtml(b.label) + ':</span> <strong>' + escHtml(Number(b.probPct).toFixed(1)) + '%</strong></span>'
+          ).join("");
+          $("quantEdgeTbody").innerHTML = qe.poolComparisons.map((p) =>
+            '<tr class="mono">'
+            + '<td><strong>&gt; $' + escHtml(p.strikeUsd) + '</strong></td>'
+            + '<td>$' + escHtml(p.spotPriceYes.toFixed(3)) + '</td>'
+            + '<td>$' + escHtml(p.lEffUsdc.toFixed(2)) + ' / $' + escHtml(p.gaussianTvlUsdc.toFixed(2)) + '</td>'
+            + '<td>' + escHtml(p.pmAmmOutShares.toFixed(3)) + ' sh</td>'
+            + '<td>' + escHtml(p.cpmmOutShares.toFixed(3)) + ' sh</td>'
+            + '<td class="' + (p.pmVsCpmmEdgePct >= 0 ? 'pos' : 'warn-txt') + '">' + (p.pmVsCpmmEdgePct >= 0 ? '+' : '') + escHtml(p.pmVsCpmmEdgePct.toFixed(2)) + '%</td>'
+            + '</tr>'
+          ).join("");
+        } else {
+          $("quantEdgeSection").style.display = "none";
+        }
       } else {
         $("ladderSection").style.display = "none";
+        $("v2AtomicSection").style.display = "none";
+        $("quantEdgeSection").style.display = "none";
       }
 
       // Handle NO_ACTIVE_POSITION cleanly with 1-click Stress Test CTA
@@ -1680,6 +2009,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("mnWalletUsdc").textContent = "—";
       $("mnBalanceNote").innerHTML = "";
       $("btnRefreshMnBal").style.display = "none";
+      updateV2SignButtons();
     }
 
     async function connectMainnetWallet() {
@@ -1750,6 +2080,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("mnWalletPub").textContent = pk.slice(0, 8) + "…" + pk.slice(-6) + " (" + found.name + ")";
         $("mnWalletPub").title = pk;
         $("btnRefreshMnBal").style.display = "inline-flex";
+        updateV2SignButtons();
         logExec("Connected " + found.name + " Mainnet wallet (" + found.kind + "): " + pk);
         await refreshMainnetBalances();
       } catch (err) {
@@ -2137,12 +2468,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
         const passed = j.simulationPassed === true;
         const lastLog = Array.isArray(j.logs) && j.logs.length ? j.logs[j.logs.length - 1] : "no program logs";
+        const diff = j.postStateDiff;
+        const diffLine = diff
+          ? '<div class="mono xs" style="margin-top:4px;color:#93c5fd;">Before/After State Diff: USDC ' + escHtml(Number(diff.usdcBeforeUi).toFixed(4)) + ' → ' + escHtml(Number(diff.usdcAfterUi).toFixed(4)) + ' (' + (diff.usdcDeltaUi >= 0 ? '+' : '') + escHtml(Number(diff.usdcDeltaUi).toFixed(6)) + ' USDC)'
+            + (Array.isArray(diff.legs) && diff.legs.length ? ' · ' + diff.legs.map((l) => l.side + ' ' + (l.sharesDeltaUi >= 0 ? '+' : '') + Number(l.sharesDeltaUi).toFixed(6) + ' sh').join(' · ') : '')
+            + '</div>'
+          : "";
         logExec("Mainnet simulateTransaction (SIMULATION_ONLY): passed=" + passed + " slot=" + j.slot + " CU=" + j.unitsConsumed + " pmAmmSuccess=" + j.pmAmmSucceeded + " err=" + JSON.stringify(j.err));
         lastReceiptWasSimulation = true;
         $("execReceiptWrap").innerHTML =
           '<div class="notice ' + (passed ? "ok" : "warn") + '">'
           + '<strong>Mainnet RPC Dry-Run Simulation — ' + (passed ? 'GV1FMGHR::swap PASSED' : 'DID NOT COMPLETE SWAP') + ' (SIMULATION_ONLY, NOT signed):</strong><br/>'
-          + '<span class="mono xs">Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed ?? "null") + ' · pmAmmInvoked=' + escHtml(j.pmAmmInvoked) + ' · pmAmmSucceeded=' + escHtml(j.pmAmmSucceeded) + ' · err=' + escHtml(JSON.stringify(j.err)) + '</span>'
+          + '<span class="mono xs">Slot ' + escHtml(j.slot) + ' · Wire ' + escHtml(j.wireBytesLength ?? "—") + '/1232 B · CU ' + escHtml(j.unitsConsumed ?? "null") + ' · pmAmmInvoked=' + escHtml(j.pmAmmInvoked) + ' · pmAmmSucceeded=' + escHtml(j.pmAmmSucceeded) + ' · err=' + escHtml(JSON.stringify(j.err)) + '</span>'
+          + diffLine
           + '<div class="mono xs muted" style="margin-top:4px;">Last log: ' + escHtml(lastLog) + '</div>'
           + (!passed ? '<div class="xs" style="margin-top:4px;">Note: Swap simulation requires SOL for fee/ATA rent and USDC inside the signer&apos;s canonical ATA (not a non-ATA collateral account). Connect Phantom/Solflare with SOL + ATA USDC to sign live.</div>' : '')
           + '</div>';
@@ -2317,10 +2655,336 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
     }
 
+    function updateV2SignButtons() {
+      const hasWallet = Boolean(connectedMainnetWallet?.pubkey);
+      if ($("btnSignAtomicBlend")) $("btnSignAtomicBlend").style.display = hasWallet ? "inline-flex" : "none";
+      if ($("btnSignTwoStrike")) $("btnSignTwoStrike").style.display = hasWallet ? "inline-flex" : "none";
+    }
+
+    async function signAndBroadcastMainnetBundle(msgBytes, blockhash, label) {
+      if (!connectedMainnetWallet?.pubkey) throw new Error("Connect Phantom / Solflare (Mainnet) first to sign live.");
+      const w = connectedMainnetWallet;
+      const unsignedWire = new Uint8Array(1 + 64 + msgBytes.length);
+      unsignedWire[0] = 1;
+      unsignedWire.set(msgBytes, 65);
+      let wireBytes;
+      if (w.kind === "standard") {
+        const res = await w.wallet.features["solana:signTransaction"].signTransaction({
+          transaction: unsignedWire,
+          account: w.account,
+          chain: "solana:mainnet",
+        });
+        const first = Array.isArray(res) ? res[0] : res;
+        wireBytes = first?.signedTransaction ? new Uint8Array(first.signedTransaction) : null;
+        if (!wireBytes) throw new Error("Wallet Standard did not return signedTransaction bytes");
+      } else {
+        const txShim = buildLegacyTxShim(msgBytes, w.pubkey, blockhash);
+        const signed = await w.provider.signTransaction(txShim);
+        wireBytes = typeof signed?.serialize === "function" ? new Uint8Array(signed.serialize()) : null;
+        if (!wireBytes) throw new Error("Injected wallet did not return serializable signed Legacy transaction");
+      }
+      await verifySignedWireLocal(wireBytes, msgBytes, w.pubkey);
+      logExec(label + ": post-sign Ed25519 verified locally. Broadcasting via /api/rpc/mainnet...");
+      return await rpcCluster("mainnet-beta", "sendTransaction", [bytesToB64(wireBytes), { encoding: "base64", skipPreflight: false, preflightCommitment: "confirmed" }]);
+    }
+
+    async function runAtomicBlendAction({ fault = "none", signLive = false } = {}) {
+      const mySeq = ++atomicSimSeq;
+      const outEl = $("atomicSimResult");
+      const ap = currentData?.decision?.atomicBlendPlan;
+      if (!ap?.available) {
+        outEl.innerHTML = '<div class="notice warn xs">No active Phoenix SOL position to build an Atomic Blend TX.</div>';
+        return;
+      }
+      const trimBaseLots = Number($("inAtomicLots").value);
+      const marketPda = $("inAtomicPool").value;
+      const amountInUsdc = Number($("inAtomicSpend").value);
+      const slippageBps = Number($("inAtomicSlip").value);
+      if (!Number.isInteger(trimBaseLots) || trimBaseLots < 1 || trimBaseLots > 100000) {
+        outEl.innerHTML = '<div class="notice err xs">Trim Lots must be a positive integer.</div>';
+        return;
+      }
+      if (!Number.isFinite(amountInUsdc) || amountInUsdc < 0.01 || amountInUsdc > 200) {
+        outEl.innerHTML = '<div class="notice err xs">Cover USDC must be between 0.01 and 200.</div>';
+        return;
+      }
+      if (!Number.isInteger(slippageBps) || slippageBps < 10 || slippageBps > 2000) {
+        outEl.innerHTML = '<div class="notice err xs">Slippage must be an integer in [10, 2000] bps.</div>';
+        return;
+      }
+
+      const btns = [$("btnSimAtomicPass"), $("btnSimAtomic24578"), $("btnSimAtomic6007"), $("btnSignAtomicBlend")].filter(Boolean);
+      btns.forEach((b) => (b.disabled = true));
+      outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying single-TX Atomic Blend on live Mainnet RPC…</div>';
+      try {
+        let signer = signLive
+          ? connectedMainnetWallet?.pubkey
+          : (currentData?.snapshots?.phoenixTrader?.wallet || "");
+        if (!isValidSolanaPubkey(signer)) throw new Error("Missing valid evaluated Phoenix trader wallet.");
+        if (!signLive && currentData?.positionMode === "HYPOTHETICAL_SIZE_STRESS_TEST") {
+          throw new Error("Turn off What-If Stress Test to run same-wallet Atomic Blend simulation against real on-chain Phoenix lots.");
+        }
+        let signerNote = "";
+        if (!signLive) {
+          // Strict same-wallet invariant: NEVER silently substitute a different trader with a different side/position!
+          const balRes = await fetch("/api/wallet/balances?cluster=mainnet-beta&wallet=" + encodeURIComponent(signer)).then((r) => r.json()).catch(() => null);
+          if (mySeq !== atomicSimSeq) return;
+          if (!balRes?.ok || Number(balRes.ataUsdcUi || 0) < amountInUsdc || Number(balRes.solUi || 0) < 0.006) {
+            outEl.innerHTML =
+              '<div class="notice warn xs" style="margin-bottom:0;">'
+              + '<strong>Same-Wallet Dry-Run Prerequisite:</strong> Wallet <span class="mono">' + escHtml(signer.slice(0, 8)) + '…</span> holds '
+              + escHtml(Number(balRes?.ataUsdcUi || 0).toFixed(4)) + ' canonical-ATA USDC (need &gt;= ' + escHtml(amountInUsdc.toFixed(2)) + ' USDC + 0.006 SOL). '
+              + 'Connect Phantom/Solflare, OR switch to live public SOL+USDC trader <span class="mono">96GLv8FH…</span> (holds real LONG 0.83 SOL + canonical-ATA USDC): '
+              + '<button type="button" class="btn primary tiny" id="btnSwitchToAtomicTrader" style="margin-top:4px;">Load Same-Wallet Trader 96GLv8FH…</button>'
+              + '</div>';
+            if ($("btnSwitchToAtomicTrader")) {
+              $("btnSwitchToAtomicTrader").onclick = () => {
+                $("inWallet").value = "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ";
+                $("inSub").value = "";
+                $("chkStress").checked = false;
+                $("stressInputs").style.display = "none";
+                $("inMaxLoss").value = "";
+                runEvaluate();
+              };
+            }
+            return;
+          }
+          signerNote = " (same-wallet dry-run · " + Number(balRes.ataUsdcUi).toFixed(2) + " canonical ATA USDC)";
+        }
+        const prepRes = await fetch("/api/atomic-blend/prepare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            signer,
+            subaccountIndex: ap.subaccountIndex ?? 0,
+            marketPda,
+            direction: ap.coverDirection,
+            amountInUsdc,
+            slippageBps,
+            trimBaseLots,
+            phoenixSide: ap.phoenixSide,
+            simulationFault: signLive ? "none" : fault,
+          }),
+        });
+        const prep = await prepRes.json();
+        if (mySeq !== atomicSimSeq) return;
+        if (!prepRes.ok || !prep.ok) throw new Error(prep.error || ("Prepare failed HTTP " + prepRes.status));
+
+        const msgBytes = b64ToBytes(prep.messageBase64);
+        const expectedDirByte = ap.coverDirection === "usdcToNo" ? 1 : 0;
+        const localVerified = verifyV2BundleMessageLocal(msgBytes, {
+          kind: "ATOMIC_PHOENIX_BLEND",
+          signer,
+          phoenixSide: ap.phoenixSide,
+          trimBaseLots,
+          phoenixPriceInTicks: prep.phoenix?.priceInTicks,
+          legs: [{ marketPda, dirByte: expectedDirByte, amountInRaw: Math.round(amountInUsdc * 1e6), minOutputRaw: prep.quote?.effectiveMinOutputRaw }],
+        });
+
+        if (signLive) {
+          const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "Atomic Blend");
+          outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE ATOMIC BLEND TX!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
+          wireCopySigButtons(outEl);
+          refreshMainnetBalances();
+          return;
+        }
+
+        const simRes = await fetch("/api/swap/simulate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: prep.messageBase64 }),
+        });
+        const sim = await simRes.json();
+        if (mySeq !== atomicSimSeq) return;
+        if (!simRes.ok || !sim.ok) throw new Error(sim.error || ("Simulate failed HTTP " + simRes.status));
+
+        const d = sim.postStateDiff || {};
+        const phx = d.phoenix || {};
+        const leg0 = d.legs?.[0];
+        const rb = sim.rollbackProof;
+        const okExpectedRollback = fault !== "none" && Boolean(rb);
+        const boxCls = sim.simulationPassed || okExpectedRollback ? "ok" : "warn";
+        const headline = sim.simulationPassed
+          ? "ATOMIC 2-LEG BLEND PASSED (1 Legacy TX · BOTH Phoenix & PREDICT Succeeded)"
+          : okExpectedRollback
+            ? "BIDIRECTIONAL ATOMIC ROLLBACK VERIFIED (" + rb.direction + ")"
+            : "ATOMIC SIMULATION RETURNED ERROR";
+
+        logExec("V2 Atomic Blend [" + fault + "]: wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " err=" + JSON.stringify(sim.err) + " phxLots=" + phx.beforeBaseLots + "->" + phx.afterBaseLots + " usdc=" + d.usdcDeltaUi);
+        outEl.innerHTML =
+          '<div class="notice ' + boxCls + ' xs" style="margin-bottom:0;">'
+          + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">'
+          + '<strong>' + escHtml(headline) + '</strong>'
+          + '<span class="badge pass">✓ LOCAL BYTES VERIFIED (ReduceOnly=128)</span>'
+          + '</div>'
+          + '<div class="mono" style="margin-top:4px;">Slot ' + escHtml(sim.slot) + ' · Wire ' + escHtml(localVerified.wireBytesLength) + '/1232 B · CU ' + escHtml(sim.unitsConsumed ?? "null") + '/1,400,000 · err=' + escHtml(JSON.stringify(sim.err)) + escHtml(signerNote) + '</div>'
+          + '<div class="mono" style="margin-top:4px;color:#93c5fd;">'
+          + 'Leg 1 (Phoenix ' + escHtml(phx.side || "") + '): Lots <strong>' + escHtml(phx.beforeBaseLots ?? "—") + ' → ' + escHtml(phx.afterBaseLots ?? "—") + '</strong>'
+          + (sim.simulationPassed ? (' · Filled ' + escHtml(phx.effectiveFilledBaseLots) + ' lots ($' + escHtml(Number(phx.filledQuoteUsd || 0).toFixed(4)) + ' @ $' + escHtml(Number(phx.avgFillPriceUsd || 0).toFixed(2)) + ')') : (' · Rolled back by SVM (' + escHtml(phx.filledBaseLotsInLog || 0) + ' pre-revert lots undone)'))
+          + '<br/>Leg 2 (PREDICT): Canonical USDC <strong>' + (Number(d.usdcDeltaUi || 0) >= 0 ? '+' : '') + escHtml(Number(d.usdcDeltaUi || 0).toFixed(6)) + '</strong> · '
+          + escHtml(leg0?.side || "OUT") + ' Shares <strong>' + (Number(leg0?.sharesDeltaUi || 0) >= 0 ? '+' : '') + escHtml(Number(leg0?.sharesDeltaUi || 0).toFixed(6)) + '</strong>'
+          + '</div>'
+          + (rb ? '<div style="margin-top:4px;"><strong>Rollback Proof:</strong> ' + escHtml(rb.summary) + '</div>' : '')
+          + '</div>';
+      } catch (err) {
+        if (mySeq === atomicSimSeq) {
+          logExec("V2 Atomic Blend error: " + (err?.message || err));
+          outEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;">' + escHtml(err?.message || err) + '</div>';
+        }
+      } finally {
+        btns.forEach((b) => (b.disabled = false));
+      }
+    }
+
+    async function runTwoStrikeAction({ signLive = false, scaledBudgetUsdc = null } = {}) {
+      const mySeq = ++twoStrikeSimSeq;
+      const outEl = $("twoStrikeSimResult");
+      const ts = currentData?.decision?.twoStrikeLadder;
+      if (!ts?.available || !ts.bestCandidate?.legs || ts.bestCandidate.legs.length !== 2) {
+        outEl.innerHTML = '<div class="notice warn xs">No 2-strike candidate available for current wallet.</div>';
+        return;
+      }
+      const rawLegs = ts.bestCandidate.legs;
+      const rawTotal = Number(ts.bestCandidate.totalSpendUsdc || 0);
+      const scaleFactor = scaledBudgetUsdc && rawTotal > 0 ? scaledBudgetUsdc / rawTotal : 1;
+      const legs = rawLegs.map((l) => ({
+        ...l,
+        spendUsdc: Math.max(0.05, Math.round(l.spendUsdc * scaleFactor * 1e4) / 1e4),
+      }));
+      const totalSpend = Math.round((legs[0].spendUsdc + legs[1].spendUsdc) * 1e4) / 1e4;
+      const slippageBps = Number(currentData?.decision?.constraints?.slippageBps || 200);
+      const btns = [$("btnSimTwoStrike"), $("btnSignTwoStrike")].filter(Boolean);
+      btns.forEach((b) => (b.disabled = true));
+      outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying 2-Strike Atomic Bundle (2× PREDICT swaps in 1 Legacy TX)…</div>';
+      try {
+        let signer = signLive ? connectedMainnetWallet?.pubkey : null;
+        let dryNote = scaledBudgetUsdc ? " (explicit $" + totalSpend.toFixed(2) + " dry-run size)" : "";
+        if (!signLive) {
+          const drRes = await fetch("/api/swap/dry-run-payer?minUsdc=" + encodeURIComponent(String(Math.max(0.05, totalSpend))));
+          const dr = await drRes.json().catch(() => ({}));
+          if (mySeq !== twoStrikeSimSeq) return;
+          if (!drRes.ok || !dr?.ok || !isValidSolanaPubkey(dr.payer)) {
+            outEl.innerHTML =
+              '<div class="notice warn xs" style="margin-bottom:0;">'
+              + escHtml(dr?.error || ("No public dry-run ATA holds >= $" + totalSpend.toFixed(2) + " USDC."))
+              + ' <button type="button" class="btn primary tiny" id="btnSimTwoStrikeScaled" style="margin-top:4px;">Dry-Run Same 2-Strike Split at $4.00</button>'
+              + '</div>';
+            if ($("btnSimTwoStrikeScaled")) {
+              $("btnSimTwoStrikeScaled").onclick = () => runTwoStrikeAction({ signLive: false, scaledBudgetUsdc: 4 });
+            }
+            return;
+          }
+          signer = dr.payer;
+          dryNote += " (public dry-run ATA " + signer.slice(0, 8) + "… · " + Number(dr.ataUsdcUi).toFixed(2) + " USDC)";
+        }
+        const prepRes = await fetch("/api/two-strike/prepare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            signer,
+            slippageBps,
+            legs: legs.map((l) => ({ marketPda: l.marketPda, direction: l.direction, amountInUsdc: l.spendUsdc })),
+          }),
+        });
+        const prep = await prepRes.json();
+        if (mySeq !== twoStrikeSimSeq) return;
+        if (!prepRes.ok || !prep.ok) throw new Error(prep.error || ("2-strike prepare HTTP " + prepRes.status));
+
+        const msgBytes = b64ToBytes(prep.messageBase64);
+        const localVerified = verifyV2BundleMessageLocal(msgBytes, {
+          kind: "TWO_STRIKE_BUNDLE",
+          signer,
+          legs: legs.map((l, i) => ({
+            marketPda: l.marketPda,
+            dirByte: l.direction === "usdcToNo" ? 1 : 0,
+            amountInRaw: Math.round(l.spendUsdc * 1e6),
+            minOutputRaw: prep.legs?.[i]?.minOutputRaw,
+          })),
+        });
+
+        if (signLive) {
+          const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "2-Strike Bundle");
+          outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE 2-STRIKE BUNDLE!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
+          wireCopySigButtons(outEl);
+          refreshMainnetBalances();
+          return;
+        }
+
+        const simRes = await fetch("/api/swap/simulate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: prep.messageBase64 }),
+        });
+        const sim = await simRes.json();
+        if (mySeq !== twoStrikeSimSeq) return;
+        if (!simRes.ok || !sim.ok) throw new Error(sim.error || ("2-strike simulate HTTP " + simRes.status));
+
+        const d = sim.postStateDiff || {};
+        const legLines = (d.legs || []).map((ld, idx) =>
+          "Leg " + (idx + 1) + " ($" + legs[idx].strikeUsd + " " + ld.side + "): +" + Number(ld.sharesDeltaUi || 0).toFixed(6) + " sh (min " + Number(ld.minOutputExpectedUi || 0).toFixed(4) + ")"
+        ).join(" · ");
+        logExec("V2 2-Strike Bundle: passed=" + sim.simulationPassed + " wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " pmSucc=" + sim.pmAmmSuccessCount + " usdc=" + d.usdcDeltaUi);
+        outEl.innerHTML =
+          '<div class="notice ' + (sim.simulationPassed ? "ok" : "warn") + ' xs" style="margin-bottom:0;">'
+          + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">'
+          + '<strong>' + (sim.simulationPassed ? 'ATOMIC 2-STRIKE BUNDLE PASSED (2× GV1FMGHR::swap in 1 TX)' : '2-STRIKE SIMULATION FAILED') + '</strong>'
+          + '<span class="badge pass">✓ 24 SWAP ACCOUNTS VERIFIED</span>'
+          + '</div>'
+          + '<div class="mono" style="margin-top:4px;">Slot ' + escHtml(sim.slot) + ' · Wire ' + escHtml(localVerified.wireBytesLength) + '/1232 B · CU ' + escHtml(sim.unitsConsumed ?? "null") + '/1,400,000 · pmAmmSuccessCount=' + escHtml(sim.pmAmmSuccessCount) + ' · err=' + escHtml(JSON.stringify(sim.err)) + escHtml(dryNote) + '</div>'
+          + '<div class="mono" style="margin-top:4px;color:#93c5fd;">USDC Delta: <strong>' + escHtml(Number(d.usdcDeltaUi || 0).toFixed(6)) + '</strong> · ' + escHtml(legLines) + '</div>'
+          + '</div>';
+      } catch (err) {
+        if (mySeq === twoStrikeSimSeq) {
+          logExec("V2 2-Strike error: " + (err?.message || err));
+          outEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;">' + escHtml(err?.message || err) + '</div>';
+        }
+      } finally {
+        btns.forEach((b) => (b.disabled = false));
+      }
+    }
+
+    async function runAccrueProbe() {
+      const mySeq = ++accrueSeq;
+      const btn = $("btnRunAccrueProbe");
+      const outEl = $("accrueProbeResult");
+      btn.disabled = true;
+      outEl.innerHTML = '<div class="notice xs">Simulating permissionless GV1FMGHR::accrue on SOL &gt; $55 Mainnet pool…</div>';
+      try {
+        const r = await fetch("/api/pm-amm/accrue-probe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ marketKey: "sol_55" }),
+        });
+        const j = await r.json();
+        if (mySeq !== accrueSeq) return;
+        if (!r.ok || !j.ok) throw new Error(j.error || ("Accrue probe HTTP " + r.status));
+        const dl = j.accrualDelta || {};
+        outEl.innerHTML =
+          '<div class="notice ' + (j.simulationPassed ? "ok" : "warn") + ' xs" style="margin-bottom:0;">'
+          + '<strong>Live Mainnet <span class="mono">GV1FMGHR::accrue</span> (dC_t Time-Decay Proof · SIMULATION_ONLY):</strong><br/>'
+          + '<span class="mono">Pool SOL &gt; $' + escHtml(j.strikeUsd) + ' · Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed) + ' · err=' + escHtml(JSON.stringify(j.err))
+          + ' · Elapsed ' + escHtml(dl.elapsedSeconds ?? "—") + 's · YES distributed ' + escHtml(j.before?.totalYesDistributed) + ' → ' + escHtml(j.after?.totalYesDistributed)
+          + ' (+' + escHtml(dl.yesDistributedDeltaRaw ?? 0) + ') · NO distributed ' + escHtml(j.before?.totalNoDistributed) + ' → ' + escHtml(j.after?.totalNoDistributed)
+          + ' (+' + escHtml(dl.noDistributedDeltaRaw ?? 0) + ')</span></div>';
+      } catch (err) {
+        if (mySeq === accrueSeq) {
+          outEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;">' + escHtml(err?.message || err) + '</div>';
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     async function switchMode(asset) {
       if (currentAsset === asset) return;
       currentAsset = asset;
       currentFundingUsd = 0;
+      atomicSimSeq++;
+      twoStrikeSimSeq++;
+      accrueSeq++;
+      if ($("atomicSimResult")) $("atomicSimResult").innerHTML = "";
+      if ($("twoStrikeSimResult")) $("twoStrikeSimResult").innerHTML = "";
+      if ($("accrueProbeResult")) $("accrueProbeResult").innerHTML = "";
       bumpExecForm("switched mode to " + asset);
       $("execReceiptWrap").innerHTML = "";
       $("inMaxLoss").value = "";
@@ -2433,6 +3097,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     $("btnNewBurner").onclick = () => loadOrCreateBurner(true).then(refreshBalances);
     $("btnPrepareNormal").onclick = () => prepareSwap("normal");
     $("btnPrepare6007").onclick = () => prepareSwap("test_6007");
+    if ($("btnSimAtomicPass")) $("btnSimAtomicPass").onclick = () => runAtomicBlendAction({ fault: "none", signLive: false });
+    if ($("btnSimAtomic24578")) $("btnSimAtomic24578").onclick = () => runAtomicBlendAction({ fault: "phoenix_ioc_abort_24578", signLive: false });
+    if ($("btnSimAtomic6007")) $("btnSimAtomic6007").onclick = () => runAtomicBlendAction({ fault: "predict_slippage_6007", signLive: false });
+    if ($("btnSignAtomicBlend")) $("btnSignAtomicBlend").onclick = () => runAtomicBlendAction({ fault: "none", signLive: true });
+    if ($("btnSimTwoStrike")) $("btnSimTwoStrike").onclick = () => runTwoStrikeAction({ signLive: false });
+    if ($("btnSignTwoStrike")) $("btnSignTwoStrike").onclick = () => runTwoStrikeAction({ signLive: true });
+    if ($("btnRunAccrueProbe")) $("btnRunAccrueProbe").onclick = runAccrueProbe;
   </script>
 </body>
 </html>`;

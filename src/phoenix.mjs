@@ -104,6 +104,54 @@ function assertSupportedSymbol(symbol) {
   return sym;
 }
 
+export async function fetchPhoenixExchange(ttlSec = 60) {
+  const res = await fetchJsonCached(`${PHOENIX_API}/v1/view/exchange`, ttlSec);
+  const keys = res.data?.keys;
+  const markets = Array.isArray(res.data?.markets) ? res.data.markets : [];
+  if (!keys || typeof keys !== "object") {
+    throw new HttpError(502, "Phoenix /v1/view/exchange missing keys object", { upstream: "phoenix" });
+  }
+  const requiredAddrs = [keys.globalConfig, keys.perpAssetMap];
+  const gti = Array.isArray(keys.globalTraderIndex) ? keys.globalTraderIndex : [];
+  const atb = Array.isArray(keys.activeTraderBuffer) ? keys.activeTraderBuffer : [];
+  if (gti.length === 0 || atb.length === 0) {
+    throw new HttpError(502, "Phoenix /v1/view/exchange missing globalTraderIndex or activeTraderBuffer", { upstream: "phoenix" });
+  }
+  for (const addr of [...requiredAddrs, ...gti, ...atb]) {
+    if (!isValidSolanaPubkey(String(addr || ""))) {
+      throw new HttpError(502, `Invalid Phoenix exchange pubkey in /v1/view/exchange`, { upstream: "phoenix" });
+    }
+  }
+  const marketsBySymbol = {};
+  for (const m of markets) {
+    if (!m?.symbol || !SUPPORTED_PHOENIX_SYMBOLS.has(m.symbol)) continue;
+    if (!isValidSolanaPubkey(String(m.marketPubkey || "")) || !isValidSolanaPubkey(String(m.splinePubkey || ""))) continue;
+    marketsBySymbol[m.symbol] = {
+      symbol: m.symbol,
+      assetId: m.assetId,
+      marketPubkey: m.marketPubkey,
+      splinePubkey: m.splinePubkey,
+      tickSize: m.tickSize,
+      baseLotsDecimals: m.baseLotsDecimals,
+      takerFee: m.takerFee,
+      makerFee: m.makerFee,
+      marketStatus: m.marketStatus,
+    };
+  }
+  return {
+    exchange: {
+      globalConfig: keys.globalConfig,
+      perpAssetMap: keys.perpAssetMap,
+      globalTraderIndex: gti,
+      activeTraderBuffer: atb,
+      marketsBySymbol,
+    },
+    fetchedAt: res.fetchedAt,
+    ageSeconds: res.ageSeconds,
+    cacheHit: res.cacheHit,
+  };
+}
+
 export async function fetchMarketConfig(symbol = "AVGO", ttlSec = 60) {
   const sym = assertSupportedSymbol(symbol);
   const res = await fetchJsonCached(`${PHOENIX_API}/v1/view/exchange/markets`, ttlSec);
@@ -114,6 +162,7 @@ export async function fetchMarketConfig(symbol = "AVGO", ttlSec = 60) {
       symbol: mkt.symbol,
       assetId: mkt.assetId,
       marketPubkey: mkt.marketPubkey,
+      splinePubkey: mkt.splinePubkey,
       marketStatus: mkt.marketStatus,
       tickSize: mkt.tickSize,
       tickSizeUsd: 0.01,

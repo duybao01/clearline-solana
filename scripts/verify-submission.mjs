@@ -357,6 +357,119 @@ async function main() {
       : JSON.stringify({ prep: prep?.error, mnPrep: mnPrep?.error, simJson }),
   );
 
+  // 3b. V2 Checks: Atomic Cross-Protocol Blend (Phoenix + PREDICT in 1 TX), Bidirectional Rollback (24578 & 6007), 2-Strike Atomic Bundle, Accrue Probe, and Non-ReduceOnly Relay Block
+  const atomicSigner = "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ";
+  const [abPassPrep, ab24578Prep, ab6007Prep, twoStrikePrep, accrueProbeRes] = await Promise.all([
+    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: atomicSigner, subaccountIndex: 0, marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2, slippageBps: 200, trimBaseLots: 10, phoenixSide: 1, simulationFault: "none" }),
+    }).then(async (r) => ({ status: r.status, json: await r.json() })),
+    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: atomicSigner, subaccountIndex: 0, marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2, slippageBps: 200, trimBaseLots: 10, phoenixSide: 1, simulationFault: "phoenix_ioc_abort_24578" }),
+    }).then(async (r) => ({ status: r.status, json: await r.json() })),
+    fetch(`${targetUrl}/api/atomic-blend/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: atomicSigner, subaccountIndex: 0, marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2, slippageBps: 200, trimBaseLots: 10, phoenixSide: 1, simulationFault: "predict_slippage_6007" }),
+    }).then(async (r) => ({ status: r.status, json: await r.json() })),
+    fetch(`${targetUrl}/api/two-strike/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: atomicSigner, slippageBps: 500, legs: [{ marketKey: "sol_65", direction: "usdcToNo", amountInUsdc: 2 }, { marketKey: "sol_60", direction: "usdcToNo", amountInUsdc: 2 }] }),
+    }).then(async (r) => ({ status: r.status, json: await r.json() })),
+    fetch(`${targetUrl}/api/pm-amm/accrue-probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ marketKey: "sol_55" }),
+    }).then(async (r) => ({ status: r.status, json: await r.json() })),
+  ]);
+
+  const [abPassSim, ab24578Sim, ab6007Sim, twoStrikeSim] = await Promise.all([
+    abPassPrep.json?.messageBase64
+      ? fetch(`${targetUrl}/api/swap/simulate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: abPassPrep.json.messageBase64 }) }).then((r) => r.json())
+      : Promise.resolve(null),
+    ab24578Prep.json?.messageBase64
+      ? fetch(`${targetUrl}/api/swap/simulate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: ab24578Prep.json.messageBase64 }) }).then((r) => r.json())
+      : Promise.resolve(null),
+    ab6007Prep.json?.messageBase64
+      ? fetch(`${targetUrl}/api/swap/simulate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: ab6007Prep.json.messageBase64 }) }).then((r) => r.json())
+      : Promise.resolve(null),
+    twoStrikePrep.json?.messageBase64
+      ? fetch(`${targetUrl}/api/swap/simulate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: twoStrikePrep.json.messageBase64 }) }).then((r) => r.json())
+      : Promise.resolve(null),
+  ]);
+
+  const abPassOk = Boolean(
+    abPassPrep.status === 200 &&
+      abPassPrep.json.wireBytesLength <= 1232 &&
+      abPassSim?.simulationPassed === true &&
+      abPassSim.err === null &&
+      abPassSim.phoenixSucceeded === true &&
+      abPassSim.pmAmmSucceeded === true &&
+      abPassSim.postStateDiff?.phoenix?.effectiveFilledBaseLots === 10 &&
+      abPassSim.postStateDiff?.usdcDeltaUi === -2 &&
+      abPassSim.postStateDiff?.legs?.[0]?.sharesDeltaUi > 0,
+  );
+  record(
+    "V2 Module A: Atomic Cross-Protocol Blend (Phoenix Perp Trim + PREDICT Swap in 1 Legacy TX)",
+    abPassOk,
+    `wire=${abPassPrep.json?.wireBytesLength}B, CU=${abPassSim?.unitsConsumed}, err=${JSON.stringify(abPassSim?.err)}, lots=${abPassSim?.postStateDiff?.phoenix?.beforeBaseLots}->${abPassSim?.postStateDiff?.phoenix?.afterBaseLots}, usdc=${abPassSim?.postStateDiff?.usdcDeltaUi}, no=+${abPassSim?.postStateDiff?.legs?.[0]?.sharesDeltaUi}`,
+  );
+
+  const abRollbackOk = Boolean(
+    ab24578Sim?.rollbackProof?.direction === "LEG1_PHOENIX_IOC_ABORT_24578" &&
+      ab24578Sim.pmAmmInvoked === false &&
+      ab24578Sim.postStateDiff?.usdcDeltaUi === 0 &&
+      ab6007Sim?.rollbackProof?.direction === "LEG2_PREDICT_SLIPPAGE_6007_ROLLED_BACK_PHOENIX" &&
+      ab6007Sim.phoenixSucceeded === true &&
+      ab6007Sim.postStateDiff?.usdcDeltaUi === 0 &&
+      ab6007Sim.postStateDiff?.phoenix?.beforeBaseLots === ab6007Sim.postStateDiff?.phoenix?.afterBaseLots,
+  );
+  record(
+    "V2 Module A/D: Bidirectional Atomic Rollback Proof (Phoenix 24578 Abort + PREDICT 6007 Rolls Back Phoenix)",
+    abRollbackOk,
+    `leg1Abort=${ab24578Sim?.rollbackProof?.direction}(pmInvoked=${ab24578Sim?.pmAmmInvoked},usdc=${ab24578Sim?.postStateDiff?.usdcDeltaUi}), leg2Rollback=${ab6007Sim?.rollbackProof?.direction}(phxPreFill=${ab6007Sim?.phoenixSucceeded},lots=${ab6007Sim?.postStateDiff?.phoenix?.beforeBaseLots}->${ab6007Sim?.postStateDiff?.phoenix?.afterBaseLots})`,
+  );
+
+  const twoStrikeAndAccrueOk = Boolean(
+    twoStrikePrep.status === 200 &&
+      twoStrikePrep.json.wireBytesLength <= 1232 &&
+      twoStrikeSim?.simulationPassed === true &&
+      twoStrikeSim.pmAmmSuccessCount === 2 &&
+      twoStrikeSim.postStateDiff?.usdcDeltaUi === -4 &&
+      twoStrikeSim.postStateDiff?.legs?.length === 2 &&
+      twoStrikeSim.postStateDiff.legs.every((l) => l.sharesDeltaUi > 0) &&
+      accrueProbeRes.status === 200 &&
+      accrueProbeRes.json?.simulationPassed === true &&
+      accrueProbeRes.json?.unitsConsumed > 0,
+  );
+  record(
+    "V2 Module B/C: Atomic 2-Strike PREDICT Bundle (1 TX) + Live Mainnet pm-AMM Accrue Probe",
+    twoStrikeAndAccrueOk,
+    `2strike=(${twoStrikePrep.json?.wireBytesLength}B, CU=${twoStrikeSim?.unitsConsumed}, pmSucc=${twoStrikeSim?.pmAmmSuccessCount}, usdc=${twoStrikeSim?.postStateDiff?.usdcDeltaUi}, legs=${JSON.stringify(twoStrikeSim?.postStateDiff?.legs?.map((l) => l.sharesDeltaUi))}), accrue=(CU=${accrueProbeRes.json?.unitsConsumed}, yesDelta=+${accrueProbeRes.json?.accrualDelta?.yesDistributedDeltaRaw})`,
+  );
+
+  // V2 Relay Hardening: verify Mainnet relay blocks out-of-bounds fault-injection Phoenix ticks (403)
+  let badPhxRelayStatus = 0;
+  if (ab24578Prep.json?.messageBase64) {
+    const rawMsg = Buffer.from(ab24578Prep.json.messageBase64, "base64");
+    const fakeSigned = Buffer.concat([Buffer.from([1]), Buffer.alloc(64, 7), rawMsg]).toString("base64");
+    const r = await fetch(`${targetUrl}/api/rpc/mainnet`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [fakeSigned, { encoding: "base64" }] }),
+    });
+    badPhxRelayStatus = r.status;
+  }
+  record(
+    "V2 Security: Mainnet Relay Blocks Fault-Injected / Unverified Phoenix Blend Wire TX (403)",
+    badPhxRelayStatus === 403,
+    `faultedPhoenixBlendRelay -> HTTP ${badPhxRelayStatus}`,
+  );
+
   // 4. Independent Solana Devnet RPC Verification of Markets + Short Lifecycle Receipts
   const mPdas = [
     manifest.markets.avgoEarnings.marketPda,

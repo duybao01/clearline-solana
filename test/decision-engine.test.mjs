@@ -549,3 +549,98 @@ test("Audit #4 regressions: strict gt (>) SOL above $K rule, invalid NaN/sub gua
     assert.doesNotMatch(row.reason, /closer to S0/i, "Equidistant strikes ($55 vs $65 at S0=$60) must never say 'closer to S0'");
   }
 });
+
+test("V2 Module B & C: 2-Strike Convex Ladder search (10 pairs), live pm-AMM vs CPMM comparison, and monotonicity coherence flag", () => {
+  const nowTs = 1796706000;
+  const solOb = { slot: 10, symbol: "SOL", bids: [[60.4, 50], [60.35, 100]], asks: [[60.42, 100]] };
+  const solTrader = {
+    symbol: "SOL",
+    authority: "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ",
+    slot: 10,
+    baseLotsDecimals: 2,
+    baseTakerFee: 0.00035,
+    feeDisclosure: "Base 3.5 bps.",
+    activePosition: { derivedMarkUsd: 60.4, liquidationPriceUsd: null, liquidationStatus: "UNKNOWN_CROSS_MARGIN" },
+    side: "LONG",
+    basePositionLots: 83,
+    qtyBase: 0.83,
+    qtyAvgo: 0.83,
+    subaccountIndex: 0,
+  };
+  const ladderSpecs = [
+    { key: "sol_50", strikeUsd: 50, priceYes: 0.83, dep: 5, pda: "BVqzEraKMua8pgZd6N5GyaKEfu7cYPmM3hZ3Y9rpgWrf" },
+    { key: "sol_55", strikeUsd: 55, priceYes: 0.63, dep: 45, pda: "Dvjv35BJP9eW7yiP9jpUstHkBkmXguAkos2tPkWbua1M" },
+    { key: "sol_60", strikeUsd: 60, priceYes: 0.47, dep: 11, pda: "BcAXYCYHEFfCDRkgSEXcSCvuD63bgMhgH9r1CC1fDgeq" },
+    { key: "sol_65", strikeUsd: 65, priceYes: 0.30, dep: 7, pda: "6nDYnfjqiLCUYXxrK1Cd8qX2Ed9aFurV9zWw6NkjTP7j" },
+    { key: "sol_70", strikeUsd: 70, priceYes: 0.18, dep: 5, pda: "2hfWx3uYkDnPuWjwNuk4vG38ggoS2HzanS8YnPRqiKZj" },
+  ].map((s) => {
+    const raw = makePoolSnapshot({ nowTs, endTs: nowTs + 6 * 86400, depositUsdc: s.dep, priceYes: s.priceYes });
+    const st = marketState(raw, nowTs);
+    return {
+      key: s.key,
+      marketPda: s.pda,
+      name: `SOL above $${s.strikeUsd}`,
+      strikeUsd: s.strikeUsd,
+      comparison: "gt",
+      authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+      spotPriceYes: st.priceYes,
+      spotPriceNo: st.priceNo,
+      lEffUi: st.lEff / 1e6,
+      vaultUsdcUi: s.dep,
+      tradable: true,
+      liveStatus: "OPEN_TRADABLE",
+      _state: st,
+    };
+  });
+
+  const res = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 5.0,
+    minExposureRatio: 0.6,
+    slippageBps: 200,
+  });
+
+  // Module B assertions
+  const ts = res.decision.twoStrikeLadder;
+  assert.equal(ts.available, true);
+  assert.equal(ts.pairsTested, 10);
+  assert.equal(ts.bestCandidate.legs.length, 2);
+  assert.notEqual(ts.bestCandidate.legs[0].marketPda, ts.bestCandidate.legs[1].marketPda);
+  assert.ok(ts.bestCandidate.totalMinOutputShares > 0);
+  assert.ok(ts.equalBudgetComparison !== null);
+
+  // Module C assertions (6 bins summing to 100%, coherent, 5 pool comparisons)
+  const qe = res.decision.pmAmmQuantEdge;
+  assert.equal(qe.impliedDistributionBins.length, 6);
+  const sumPct = qe.impliedDistributionBins.reduce((s, b) => s + b.probPct, 0);
+  assert.ok(Math.abs(sumPct - 100) < 1e-4, `Expected bins to sum to 100%, got ${sumPct}`);
+  assert.equal(qe.monotonicityViolation, false);
+  assert.equal(qe.poolComparisons.length, 5);
+  assert.ok(qe.poolComparisons.every((p) => p.pmAmmOutShares > 0 && p.cpmmOutShares > 0));
+
+  // Module A plan assertions
+  const ap = res.decision.atomicBlendPlan;
+  assert.equal(ap.available, true);
+  assert.equal(ap.phoenixSide, 1); // ASK reduces LONG
+  assert.equal(ap.currentBaseLots, 83);
+  assert.ok(ap.trimBaseLots >= 1 && ap.trimBaseLots <= 83);
+
+  // Inverted probability ladder MUST trigger monotonicityViolation === true
+  const invertedSpecs = ladderSpecs.map((m) => {
+    if (m.strikeUsd !== 65) return m;
+    const rawInv = makePoolSnapshot({ nowTs, endTs: nowTs + 6 * 86400, depositUsdc: 7, priceYes: 0.55 }); // > $60's 0.47!
+    return { ...m, _state: marketState(rawInv, nowTs) };
+  });
+  const invRes = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: invertedSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 5.0,
+    minExposureRatio: 0.6,
+  });
+  assert.equal(invRes.decision.pmAmmQuantEdge.monotonicityViolation, true);
+});

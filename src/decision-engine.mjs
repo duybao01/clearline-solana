@@ -9,7 +9,7 @@
  * Pure deterministic logic — zero network calls, zero mocks, zero silent fallbacks.
  */
 
-import { buildPmAmmSizeCurve, marketState, quoteSwap } from "./pm-amm-core.mjs";
+import { buildPmAmmSizeCurve, capitalPhi, marketState, phi, quoteSwap } from "./pm-amm-core.mjs";
 
 const round6 = (n) => Math.round(n * 1e6) / 1e6;
 const roundTick = (p, tickUsd = 0.01) => Math.round(p / tickUsd) * tickUsd;
@@ -1233,6 +1233,35 @@ export function evaluateLadderDecision({
     };
   });
 
+  const twoStrikeLadder = evaluateTwoStrikeConvexLadder({
+    trader,
+    S0,
+    evals,
+    sharedBounds,
+    nowTs,
+    maxAcceptableLossUsd,
+    minExposureRatio,
+    slippageBps,
+    fundingAssumptionUsd,
+    tickSizeUsd,
+  });
+
+  const pmAmmQuantEdge = computePmAmmQuantEdge({
+    ladderMarkets,
+    nowTs,
+    direction: chosen.dec.baseline.coverDirection,
+    slippageBps,
+    benchmarkSpendUsdc: 5,
+  });
+
+  const atomicBlendPlan = buildAtomicBlendPlan({
+    trader,
+    orderbook,
+    chosenEval: chosen,
+    autoBestEval: autoBest,
+    slippageBps,
+  });
+
   return {
     selectedMarket: chosen.mkt,
     autoBestMarketPda: autoBest ? autoBest.mkt.marketPda : null,
@@ -1242,6 +1271,483 @@ export function evaluateLadderDecision({
       autoBestStrikeUsd: autoBest ? autoBest.mkt.strikeUsd : null,
       sharedLadderBounds: sharedBounds,
       ladderComparison,
+      twoStrikeLadder,
+      pmAmmQuantEdge,
+      atomicBlendPlan,
     },
+  };
+}
+
+function inverseNormalCdf(p) {
+  const clamped = Math.min(1 - 1e-9, Math.max(1e-9, p));
+  let lo = -6;
+  let hi = 6;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (capitalPhi(mid) < clamped) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+/**
+ * Module B: Search all unordered pairs of tradable SOL ladder pools on the exact same
+ * shared strike-boundary grid using fee-inclusive conservative `min_output` shares.
+ * Strictly gated: recommends a 2-strike atomic bundle ONLY when it measurably improves
+ * worst-case loss or favorable P&L vs the best single-strike cover at equal budget/exposure.
+ */
+export function evaluateTwoStrikeConvexLadder({
+  trader,
+  S0,
+  evals,
+  sharedBounds,
+  nowTs,
+  maxAcceptableLossUsd,
+  minExposureRatio = 0.6,
+  slippageBps = 100,
+  fundingAssumptionUsd = 0,
+  tickSizeUsd = 0.01,
+}) {
+  const tradable = (evals || []).filter((e) => e.isTradable && e.mkt?._state);
+  if (tradable.length < 2 || !sharedBounds || !trader || trader.side === "FLAT" || !(trader.qtyBase > 0)) {
+    return {
+      available: false,
+      recommended: false,
+      reason: "Need at least 2 tradable SOL pools and an active position for 2-strike convex ladder.",
+    };
+  }
+
+  const side = trader.side;
+  const qtyBase = trader.qtyBase;
+  const coverSide = side === "LONG" ? "NO" : "YES";
+  const direction = coverSide === "YES" ? "usdcToYes" : "usdcToNo";
+  const comparison = tradable[0].mkt.comparison || "gt";
+  const isCoverWinner = (price, strike) => {
+    const yesWins = comparison === "gt" ? price > strike : price >= strike;
+    return coverSide === "YES" ? yesWins : !yesWins;
+  };
+  const perpPnl = (price) => (side === "LONG" ? (price - S0) * qtyBase : (S0 - price) * qtyBase);
+
+  const checkPrices = Array.from(
+    new Set([
+      round6(S0),
+      round6(sharedBounds.favPrice),
+      round6(sharedBounds.farAdversePrice),
+      ...(sharedBounds.extraCheckPrices || []).map(round6),
+    ]),
+  ).sort((a, b) => a - b);
+
+  // Best single-strike pure Cover benchmark across all 5 pools on the EXACT same grid
+  const singleCoverBenchmarks = tradable
+    .map((e) => {
+      const cov = e.dec?.strategies?.cover;
+      if (!cov || !(cov.coverSpendMusdc > 0)) return null;
+      return {
+        marketPda: e.mkt.marketPda,
+        key: e.mkt.key,
+        strikeUsd: e.mkt.strikeUsd,
+        spendUsdc: cov.coverSpendMusdc,
+        minOutShares: cov.coverMinOutputShares,
+        worstCaseLossUsd: cov.worstCaseLossUsd,
+        favorablePnl: cov.favorablePnl,
+        eligible: Boolean(cov.eligible),
+      };
+    })
+    .filter(Boolean);
+
+  singleCoverBenchmarks.sort(
+    (a, b) =>
+      Number(b.eligible) - Number(a.eligible) ||
+      a.worstCaseLossUsd - b.worstCaseLossUsd ||
+      b.favorablePnl - a.favorablePnl ||
+      a.spendUsdc - b.spendUsdc,
+  );
+  const bestSingleCover = singleCoverBenchmarks[0] || null;
+
+  // Build realistic total USDC budget grid (always includes exact bestSingleCover.spendUsdc for apples-to-apples comparison!)
+  const rawBudgets = new Set([0.5, 1, 2, 4, 6, 10, 15, 25]);
+  if (bestSingleCover?.spendUsdc >= 0.1) {
+    rawBudgets.add(round6(bestSingleCover.spendUsdc));
+    if (bestSingleCover.spendUsdc * 0.75 >= 0.1) rawBudgets.add(round6(bestSingleCover.spendUsdc * 0.75));
+    if (bestSingleCover.spendUsdc * 1.25 <= 200) rawBudgets.add(round6(bestSingleCover.spendUsdc * 1.25));
+  }
+  const budgets = Array.from(rawBudgets)
+    .filter((b) => b >= 0.1 && b <= 200)
+    .sort((a, b) => a - b);
+  const splits = [0.25, 0.35, 0.5, 0.65, 0.75];
+
+  // Memoize per-pool quotes by raw input
+  const quoteCache = new Map();
+  const safeQuote = (pool, amountUsdc) => {
+    const raw = Math.round(amountUsdc * 1e6);
+    if (raw < 10_000 || raw > 200_000_000) return null;
+    const key = `${pool.marketPda}:${raw}`;
+    if (quoteCache.has(key)) return quoteCache.get(key);
+    try {
+      const q = quoteSwap(pool._state, direction, raw, nowTs, slippageBps);
+      if (!(q.minOutputRaw > 0)) {
+        quoteCache.set(key, null);
+        return null;
+      }
+      quoteCache.set(key, q);
+      return q;
+    } catch {
+      quoteCache.set(key, null);
+      return null;
+    }
+  };
+
+  function evaluatePairBudget(entryA, entryB, totalSpendUsdc, splitA) {
+    const spendA = round6(totalSpendUsdc * splitA);
+    const spendB = round6(totalSpendUsdc - spendA);
+    if (spendA < 0.05 || spendB < 0.05) return null;
+    const qA = safeQuote(entryA.mkt, spendA);
+    const qB = safeQuote(entryB.mkt, spendB);
+    if (!qA || !qB) return null;
+    const totalSpend = round6(qA.amountInUi + qB.amountInUi);
+    let minPnl = Infinity;
+    let worstPrice = S0;
+    for (const price of checkPrices) {
+      const payA = isCoverWinner(price, entryA.mkt.strikeUsd) ? qA.minOutputUi : 0;
+      const payB = isCoverWinner(price, entryB.mkt.strikeUsd) ? qB.minOutputUi : 0;
+      const pnl = perpPnl(price) - totalSpend + payA + payB + fundingAssumptionUsd;
+      if (pnl < minPnl) {
+        minPnl = pnl;
+        worstPrice = price;
+      }
+    }
+    // Touch & Revert: adverse intraday spike reverts to S0 -> both binary covers pay $0
+    const touchPnl = perpPnl(S0) - totalSpend + fundingAssumptionUsd;
+    if (touchPnl < minPnl) {
+      minPnl = touchPnl;
+      worstPrice = S0;
+    }
+
+    const favPayA = isCoverWinner(sharedBounds.favPrice, entryA.mkt.strikeUsd) ? qA.minOutputUi : 0;
+    const favPayB = isCoverWinner(sharedBounds.favPrice, entryB.mkt.strikeUsd) ? qB.minOutputUi : 0;
+    const favorablePnl = round6(perpPnl(sharedBounds.favPrice) - totalSpend + favPayA + favPayB + fundingAssumptionUsd);
+    const worstCaseLossUsd = round6(Math.max(0, -minPnl));
+    const eligible = worstCaseLossUsd <= maxAcceptableLossUsd + 1e-9 && 1 >= minExposureRatio - 1e-9;
+
+    // Order legs deterministically by strike descending for LONG (NO) or ascending for SHORT (YES)
+    const legs = [
+      {
+        key: entryA.mkt.key,
+        marketPda: entryA.mkt.marketPda,
+        strikeUsd: entryA.mkt.strikeUsd,
+        direction,
+        weightPct: Math.round(splitA * 100),
+        spendUsdc: qA.amountInUi,
+        amountInRaw: qA.amountInRaw,
+        expectedOutShares: qA.outUi,
+        minOutputShares: qA.minOutputUi,
+        minOutputRaw: qA.minOutputRaw,
+        pricePerShare: qA.pricePerShare,
+        priceImpactBps: qA.priceImpactBps,
+      },
+      {
+        key: entryB.mkt.key,
+        marketPda: entryB.mkt.marketPda,
+        strikeUsd: entryB.mkt.strikeUsd,
+        direction,
+        weightPct: Math.round((1 - splitA) * 100),
+        spendUsdc: qB.amountInUi,
+        amountInRaw: qB.amountInRaw,
+        expectedOutShares: qB.outUi,
+        minOutputShares: qB.minOutputUi,
+        minOutputRaw: qB.minOutputRaw,
+        pricePerShare: qB.pricePerShare,
+        priceImpactBps: qB.priceImpactBps,
+      },
+    ];
+
+    return {
+      legs,
+      direction,
+      coverSide,
+      totalSpendUsdc: totalSpend,
+      totalMinOutputShares: round6(qA.minOutputUi + qB.minOutputUi),
+      totalExpectedOutShares: round6(qA.outUi + qB.outUi),
+      worstCaseLossUsd,
+      worstCasePriceUsd: worstPrice,
+      favorablePnl,
+      remainingExposureRatio: 1,
+      eligible,
+    };
+  }
+
+  let pairsTested = 0;
+  let candidatesTested = 0;
+  const allCandidates = [];
+  const equalBudgetCandidates = [];
+
+  for (let i = 0; i < tradable.length; i++) {
+    for (let j = i + 1; j < tradable.length; j++) {
+      pairsTested++;
+      for (const budget of budgets) {
+        for (const splitA of splits) {
+          candidatesTested++;
+          const cand = evaluatePairBudget(tradable[i], tradable[j], budget, splitA);
+          if (!cand) continue;
+          allCandidates.push(cand);
+          if (bestSingleCover && Math.abs(budget - bestSingleCover.spendUsdc) <= 1e-4) {
+            equalBudgetCandidates.push(cand);
+          }
+        }
+      }
+    }
+  }
+
+  if (allCandidates.length === 0) {
+    return {
+      available: false,
+      recommended: false,
+      pairsTested,
+      candidatesTested,
+      reason: "No valid 2-strike swap splits could be quoted under current pool depth and slippage bounds.",
+    };
+  }
+
+  const rankTwoStrike = (a, b) =>
+    Number(b.eligible) - Number(a.eligible) ||
+    (a.eligible && b.eligible
+      ? b.favorablePnl - a.favorablePnl || a.totalSpendUsdc - b.totalSpendUsdc || a.worstCaseLossUsd - b.worstCaseLossUsd
+      : a.worstCaseLossUsd - b.worstCaseLossUsd || b.favorablePnl - a.favorablePnl || a.totalSpendUsdc - b.totalSpendUsdc);
+
+  allCandidates.sort(rankTwoStrike);
+  const bestOverall = allCandidates[0];
+
+  equalBudgetCandidates.sort(
+    (a, b) => a.worstCaseLossUsd - b.worstCaseLossUsd || b.favorablePnl - a.favorablePnl || b.totalMinOutputShares - a.totalMinOutputShares,
+  );
+  const bestAtEqualBudget = equalBudgetCandidates[0] || null;
+
+  const equalBudgetComparison =
+    bestSingleCover && bestAtEqualBudget
+      ? {
+          budgetUsdc: bestSingleCover.spendUsdc,
+          singleStrikeUsd: bestSingleCover.strikeUsd,
+          singleWorstCaseLossUsd: bestSingleCover.worstCaseLossUsd,
+          singleFavorablePnl: bestSingleCover.favorablePnl,
+          singleMinOutShares: bestSingleCover.minOutShares,
+          twoStrikePair: bestAtEqualBudget.legs.map((l) => `$${l.strikeUsd} (${l.weightPct}%)`).join(" + "),
+          twoStrikeWorstCaseLossUsd: bestAtEqualBudget.worstCaseLossUsd,
+          twoStrikeFavorablePnl: bestAtEqualBudget.favorablePnl,
+          twoStrikeMinOutShares: bestAtEqualBudget.totalMinOutputShares,
+          worstLossImprovementUsd: round6(bestSingleCover.worstCaseLossUsd - bestAtEqualBudget.worstCaseLossUsd),
+          beatsSingleAtEqualBudget:
+            bestAtEqualBudget.worstCaseLossUsd < bestSingleCover.worstCaseLossUsd - 1e-4 ||
+            (Math.abs(bestAtEqualBudget.worstCaseLossUsd - bestSingleCover.worstCaseLossUsd) <= 1e-4 &&
+              bestAtEqualBudget.favorablePnl > bestSingleCover.favorablePnl + 1e-4),
+        }
+      : null;
+
+  let beatsBestSingleCover = false;
+  let advantageReason = null;
+  if (bestOverall.eligible) {
+    if (!bestSingleCover || !bestSingleCover.eligible) {
+      beatsBestSingleCover = true;
+      advantageReason = `2-Strike Convex Ladder (${bestOverall.legs.map((l) => `$${l.strikeUsd} ${l.weightPct}%`).join(" + ")}) satisfies max loss <= $${maxAcceptableLossUsd.toFixed(4)} (worst $${bestOverall.worstCaseLossUsd.toFixed(4)}) where NO single strike was eligible.`;
+    } else if (
+      bestOverall.favorablePnl > bestSingleCover.favorablePnl + 1e-4 ||
+      (Math.abs(bestOverall.favorablePnl - bestSingleCover.favorablePnl) <= 1e-4 &&
+        bestOverall.worstCaseLossUsd < bestSingleCover.worstCaseLossUsd - 1e-4)
+    ) {
+      beatsBestSingleCover = true;
+      advantageReason = `2-Strike Ladder (${bestOverall.legs.map((l) => `$${l.strikeUsd}`).join("+")}) beats best single strike ($${bestSingleCover.strikeUsd}): favorable P&L ${bestOverall.favorablePnl >= 0 ? "+" : ""}$${bestOverall.favorablePnl.toFixed(4)} vs $${bestSingleCover.favorablePnl.toFixed(4)}, worst loss $${bestOverall.worstCaseLossUsd.toFixed(4)} vs $${bestSingleCover.worstCaseLossUsd.toFixed(4)}.`;
+    } else {
+      advantageReason = `Single-strike $${bestSingleCover.strikeUsd} dominates under current constraints (favorable $${bestSingleCover.favorablePnl.toFixed(4)} vs 2-strike $${bestOverall.favorablePnl.toFixed(4)}); keeping single-strike as primary while 2-strike atomic bundle remains available for Pin-Risk smoothing.`;
+    }
+  } else if (equalBudgetComparison?.beatsSingleAtEqualBudget) {
+    advantageReason = `At equal $${equalBudgetComparison.budgetUsdc.toFixed(2)} budget, 2-Strike (${equalBudgetComparison.twoStrikePair}) cuts worst-case loss by $${equalBudgetComparison.worstLossImprovementUsd.toFixed(4)} vs single $${equalBudgetComparison.singleStrikeUsd}, though neither alone meets strict $${maxAcceptableLossUsd.toFixed(4)} limit (Blend/Trim needed).`;
+  } else {
+    advantageReason = `Neither single-strike nor 2-strike pure Cover alone satisfies $${maxAcceptableLossUsd.toFixed(4)} max loss (best 2-strike worst loss $${bestOverall.worstCaseLossUsd.toFixed(4)}); Phoenix Trim or Atomic Blend is required.`;
+  }
+
+  return {
+    available: true,
+    recommended: beatsBestSingleCover,
+    beatsBestSingleCover,
+    reason: advantageReason,
+    pairsTested,
+    candidatesTested,
+    svmConstraintNote: "2-strike atomic bundle fits 1 Legacy Solana TX (~940-1,058 B <= 1,232 B, ~1.27-1.32M CU <= 1.4M CU); 3-strike exceeds 1,232 B.",
+    bestCandidate: bestOverall,
+    bestSingleCover,
+    equalBudgetComparison,
+  };
+}
+
+/**
+ * Module C: Quantitative "Why pm-AMM?" & 5-Strike Implied Distribution Engine from live reserves.
+ * Compares PREDICT dynamic Gaussian pm-AMM (fee-inclusive) against a matched starting-price &
+ * matched pool-USD-value Constant-Product FPMM (x*y=k) across all live strikes.
+ */
+export function computePmAmmQuantEdge({
+  ladderMarkets,
+  nowTs,
+  direction = "usdcToNo",
+  slippageBps = 100,
+  benchmarkSpendUsdc = 5,
+}) {
+  const sorted = [...(ladderMarkets || [])]
+    .filter((m) => m?._state)
+    .sort((a, b) => a.strikeUsd - b.strikeUsd);
+
+  const impliedDistributionBins = [];
+  let monotonicityViolation = false;
+  if (sorted.length > 0) {
+    const pList = sorted.map((m) => {
+      const st = marketState(m._state, nowTs);
+      return { strikeUsd: m.strikeUsd, pYes: st.priceYes, marketPda: m.marketPda };
+    });
+    impliedDistributionBins.push({
+      label: `<= $${pList[0].strikeUsd}`,
+      probPct: round6((1 - pList[0].pYes) * 100),
+      negativeArbFlag: false,
+    });
+    for (let i = 0; i < pList.length - 1; i++) {
+      const mass = pList[i].pYes - pList[i + 1].pYes;
+      const neg = mass < -1e-6;
+      if (neg) monotonicityViolation = true;
+      impliedDistributionBins.push({
+        label: `($${pList[i].strikeUsd}, $${pList[i + 1].strikeUsd}]`,
+        probPct: round6(mass * 100),
+        negativeArbFlag: neg,
+      });
+    }
+    impliedDistributionBins.push({
+      label: `> $${pList[pList.length - 1].strikeUsd}`,
+      probPct: round6(pList[pList.length - 1].pYes * 100),
+      negativeArbFlag: false,
+    });
+  }
+
+  const benchmarkRaw = Math.round(benchmarkSpendUsdc * 1e6);
+  const poolComparisons = [];
+  for (const m of sorted) {
+    const st = marketState(m._state, nowTs);
+    if (st.resolved || st.expired || !(st.lEff > 0)) continue;
+    let q;
+    try {
+      q = quoteSwap(m._state, direction, benchmarkRaw, nowTs, slippageBps);
+    } catch {
+      continue;
+    }
+    const pY = st.priceYes;
+    const lEffUsdc = q.lEffUi;
+    const z = inverseNormalCdf(pY);
+    const tvlUsdc = lEffUsdc * phi(z);
+    // Matched-TVL, matched-starting-price Gnosis FPMM (x*y=k):
+    // priceYes = rN/(rY+rN) = pY, pool USD value = 2*rY*rN/(rY+rN) = tvlUsdc => rY = tvl/(2*pY), rN = tvl/(2*(1-pY))
+    const rY = tvlUsdc / (2 * Math.max(1e-6, pY));
+    const rN = tvlUsdc / (2 * Math.max(1e-6, 1 - pY));
+    const feeRate = q.amountInUi > 0 ? q.feeUi / q.amountInUi : 0;
+    const netIn = benchmarkSpendUsdc * (1 - feeRate);
+    const cpmmOutUi =
+      direction === "usdcToYes"
+        ? netIn + (rY * netIn) / (rN + netIn)
+        : netIn + (rN * netIn) / (rY + netIn);
+    const pmVsCpmmEdgePct = cpmmOutUi > 0 ? round6(((q.outUi / cpmmOutUi) - 1) * 100) : 0;
+    poolComparisons.push({
+      key: m.key,
+      marketPda: m.marketPda,
+      strikeUsd: m.strikeUsd,
+      spotPriceYes: round6(pY),
+      lEffUsdc: round6(lEffUsdc),
+      gaussianTvlUsdc: round6(tvlUsdc),
+      secondsLeft: Math.round(st.secondsLeft),
+      feeBps: Math.round(feeRate * 10_000),
+      benchmarkSpendUsdc,
+      direction,
+      pmAmmOutShares: round6(q.outUi),
+      pmAmmImpactBps: q.priceImpactBps,
+      cpmmOutShares: round6(cpmmOutUi),
+      pmVsCpmmEdgePct,
+    });
+  }
+
+  return {
+    benchmarkSpendUsdc,
+    direction,
+    methodology: "Fee-inclusive PREDICT dynamic Gaussian pm-AMM vs constant-product binary FPMM (x·y=k) matched on exact starting spot price p_YES and Gaussian pool USD value V(p)=L_eff·φ(Φ⁻¹(p)).",
+    impliedDistributionBins,
+    monotonicityViolation,
+    coherenceStatus: monotonicityViolation
+      ? "MONOTONICITY_ARB_DETECTED (adjacent strike probabilities inverted)"
+      : "COHERENT (strictly non-increasing across $50..$70)",
+    poolComparisons,
+  };
+}
+
+/**
+ * Module A metadata: compute exact Phoenix Reduce-Only IOC Trim + PREDICT Cover parameters
+ * for 1-transaction atomic execution on Solana Mainnet (`EtrnLzgb...` + `GV1FMGHR...`).
+ */
+export function buildAtomicBlendPlan({ trader, orderbook, chosenEval, autoBestEval, slippageBps = 100 }) {
+  if (!trader || trader.side === "FLAT" || !(trader.qtyBase > 0)) {
+    return { available: false, reason: "No active Phoenix SOL position to trim." };
+  }
+  const srcEval = autoBestEval || chosenEval;
+  const dec = srcEval?.dec;
+  const mkt = srcEval?.mkt;
+  if (!dec || !mkt) return { available: false, reason: "Missing ladder evaluation." };
+
+  const rec = dec.recommendedStrategy;
+  const bld = dec.strategies?.blend;
+  const cov = dec.strategies?.cover;
+  const isRecommendedBlend = dec.verdict === "TRIM_AND_COVER_BLEND" && rec?.trimLots > 0 && rec?.coverSpendMusdc > 0;
+
+  const baseLotsDecimals = trader.baseLotsDecimals ?? 2;
+  const baseLotsDiv = 10 ** baseLotsDecimals;
+  const totalLots = Math.abs(trader.basePositionLots);
+  const trimLots = isRecommendedBlend
+    ? rec.trimLots
+    : bld?.trimLots > 0
+      ? bld.trimLots
+      : Math.max(1, Math.min(totalLots, Math.round(totalLots * 0.15)));
+
+  const coverSpendUsdc = isRecommendedBlend
+    ? rec.coverSpendMusdc
+    : bld?.coverSpendMusdc > 0
+      ? bld.coverSpendMusdc
+      : cov?.coverSpendMusdc > 0
+        ? Math.min(cov.coverSpendMusdc, 2)
+        : 1;
+
+  const phoenixSide = trader.side === "LONG" ? 1 : 0; // 1=Ask sells LONG, 0=Bid covers SHORT
+  const phoenixSideLabel = phoenixSide === 1 ? "ASK (Sell / Reduce LONG)" : "BID (Buy / Reduce SHORT)";
+  const refPrice =
+    phoenixSide === 1
+      ? (orderbook?.topBid ?? orderbook?.bids?.[0]?.[0] ?? null)
+      : (orderbook?.topAsk ?? orderbook?.asks?.[0]?.[0] ?? null);
+  const slipMult = Math.max(0.005, Math.min(0.1, (slippageBps || 100) / 10_000));
+  const limitPriceUsd =
+    refPrice != null
+      ? round6(phoenixSide === 1 ? refPrice * (1 - slipMult) : refPrice * (1 + slipMult))
+      : null;
+
+  return {
+    available: Boolean(limitPriceUsd && trimLots >= 1 && trimLots <= totalLots),
+    isRecommendedVerdict: isRecommendedBlend,
+    verdict: dec.verdict,
+    phoenixSymbol: "SOL",
+    subaccountIndex: trader.subaccountIndex ?? 0,
+    positionSide: trader.side,
+    currentBaseLots: totalLots,
+    currentQtyBase: trader.qtyBase,
+    phoenixSide,
+    phoenixSideLabel,
+    trimBaseLots: trimLots,
+    trimQtyBase: round6(trimLots / baseLotsDiv),
+    postTrimBaseLots: Math.max(0, totalLots - trimLots),
+    postTrimQtyBase: round6(Math.max(0, totalLots - trimLots) / baseLotsDiv),
+    refBookPriceUsd: refPrice ?? null,
+    limitPriceUsd,
+    slippageBps,
+    coverMarketPda: mkt.marketPda,
+    coverStrikeUsd: mkt.strikeUsd,
+    coverDirection: dec.baseline.coverDirection,
+    coverSpendUsdc: round6(Math.min(200, Math.max(0.01, coverSpendUsdc))),
   };
 }

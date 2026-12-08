@@ -20,6 +20,7 @@ import {
   fetchMarketCandles,
   fetchMarketConfig,
   fetchMarketOrderbook,
+  fetchPhoenixExchange,
   fetchPhoenixTrader,
 } from "./phoenix.mjs";
 import {
@@ -41,12 +42,19 @@ import {
   parsePhoenixTrader,
 } from "./decision-engine.mjs";
 import {
+  PHOENIX_PERPS_PROGRAM_ID,
   buildSignedPracticeFaucetTx,
+  buildUnsignedAccrueTx,
+  buildUnsignedAtomicBlendTx,
   buildUnsignedSwapTx,
+  buildUnsignedTwoStrikeBundleTx,
+  decodeSplTokenAmount,
   getCanonicalAtaAddress,
   parseSimulateRpcResult,
+  phoenixTicksToUsd,
+  priceUsdToPhoenixTicks,
+  verifyClearLineMessageBytes,
   verifySignedWireTransactionForRelay,
-  verifySwapMessageBytes,
 } from "./solana-tx.mjs";
 import { PROOF_MANIFEST } from "./proof-data.mjs";
 import { renderDeskPage, renderNotFoundPage, renderProofPage } from "./ui.mjs";
@@ -515,9 +523,17 @@ function parseFiniteParam(sp, name, { min = -Infinity, max = Infinity, integer =
  * Phoenix so judges never hit a dead FLAT landing screen.
  */
 async function resolveLandingWallet(symbol, marketConfig, subParam = null) {
-  const candidates = (PROOF_MANIFEST.sampleWallets || [])
-    .filter((w) => !/closed/i.test(w.label))
-    .map((w) => w.address);
+  const candidates = [];
+  if (symbol === "SOL") {
+    // Prefer a public Mainnet trader that holds BOTH an active Phoenix SOL Perp AND canonical-ATA USDC
+    // so judges get true same-wallet before/after Atomic Blend & 2-Strike dry-run proof on cold landing.
+    candidates.push(DRY_RUN_MAINNET_CANDIDATES[0].pubkey);
+  }
+  for (const w of PROOF_MANIFEST.sampleWallets || []) {
+    if (!/closed/i.test(w.label) && !candidates.includes(w.address)) {
+      candidates.push(w.address);
+    }
+  }
   if (!candidates.length) candidates.push("DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm");
 
   const settled = await Promise.allSettled(candidates.map((addr) => fetchPhoenixTrader(addr, 5)));
@@ -1327,10 +1343,427 @@ async function handleApiDryRunPayer(url, env) {
   );
 }
 
+function rawBytesContainPubkey(bytes, pubkeyBytes) {
+  outer: for (let i = 0; i <= bytes.length - 32; i++) {
+    for (let j = 0; j < 32; j++) {
+      if (bytes[i + j] !== pubkeyBytes[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+const PHOENIX_PROG_PUBKEY_BYTES = (() => {
+  // Base58 decode EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih once at module load
+  const ALPH = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let x = 0n;
+  for (const ch of PHOENIX_PERPS_PROGRAM_ID) x = x * 58n + BigInt(ALPH.indexOf(ch));
+  const out = new Uint8Array(32);
+  for (let i = 31; i >= 0; i--) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
+})();
+
+/**
+ * Module A: Prepare an unsigned Atomic 2-Leg Solana Mainnet Legacy TX combining:
+ *  - Leg 1: Phoenix Perpetuals `PlaceMarketOrder` (IOC, ReduceOnly=128, minBaseLotsToFill=trimBaseLots, bounded ticks)
+ *  - Leg 2: PREDICT `pm-AMM` `swap` (`usdcToYes` or `usdcToNo`)
+ * Supports optional dry-run `simulationFault` (`phoenix_ioc_abort_24578` | `predict_slippage_6007`)
+ * to prove bidirectional atomic rollback on live Mainnet RPC.
+ */
+async function handleApiAtomicBlendPrepare(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+  const signer = String(body?.signer || "").trim();
+  if (!isValidSolanaPubkey(signer)) {
+    return jsonResponse({ ok: false, error: "Invalid signer pubkey (must decode to 32 bytes)" }, 400);
+  }
+  const subaccountIndex = body?.subaccountIndex === undefined || body?.subaccountIndex === null || body?.subaccountIndex === ""
+    ? 0
+    : Number(body.subaccountIndex);
+  if (!Number.isInteger(subaccountIndex) || subaccountIndex < 0 || subaccountIndex > 31) {
+    return jsonResponse({ ok: false, error: "subaccountIndex must be an integer in [0, 31]" }, 400);
+  }
+  const reqMarket = String(body?.marketPda || body?.marketKey || "").trim();
+  const spec = MAINNET_SOL_LADDER_POOLS.find((p) => p.marketPda === reqMarket || p.key === reqMarket);
+  if (!spec) {
+    return jsonResponse({ ok: false, error: `Invalid Mainnet SOL market '${reqMarket}'. Must be one of the 5 official SOL pools.` }, 400);
+  }
+  const direction = String(body?.direction || "").trim();
+  if (direction !== "usdcToYes" && direction !== "usdcToNo") {
+    return jsonResponse({ ok: false, error: `Invalid direction '${direction}'. Must be 'usdcToYes' or 'usdcToNo'` }, 400);
+  }
+  const amountInUsdc = Number(body?.amountInUsdc);
+  if (!Number.isFinite(amountInUsdc) || amountInUsdc < 0.01 || amountInUsdc > 200) {
+    return jsonResponse({ ok: false, error: "amountInUsdc must be between 0.01 and 200" }, 400);
+  }
+  const slippageBps = body?.slippageBps === undefined || body?.slippageBps === null || body?.slippageBps === ""
+    ? 100
+    : Number(body.slippageBps);
+  if (!Number.isInteger(slippageBps) || slippageBps < 10 || slippageBps > 2000) {
+    return jsonResponse({ ok: false, error: "slippageBps must be an integer between 10 and 2000" }, 400);
+  }
+  const trimBaseLots = Number(body?.trimBaseLots);
+  if (!Number.isInteger(trimBaseLots) || trimBaseLots < 1 || trimBaseLots > 100_000) {
+    return jsonResponse({ ok: false, error: "trimBaseLots must be an integer between 1 and 100000" }, 400);
+  }
+  const phoenixSide = Number(body?.phoenixSide);
+  if (phoenixSide !== 0 && phoenixSide !== 1) {
+    return jsonResponse({ ok: false, error: "phoenixSide must be 0 (BID/reduce SHORT) or 1 (ASK/reduce LONG)" }, 400);
+  }
+  const simulationFault = body?.simulationFault ? String(body.simulationFault).trim() : "none";
+  if (simulationFault !== "none" && simulationFault !== "phoenix_ioc_abort_24578" && simulationFault !== "predict_slippage_6007") {
+    return jsonResponse({ ok: false, error: "simulationFault must be 'none', 'phoenix_ioc_abort_24578', or 'predict_slippage_6007'" }, 400);
+  }
+
+  const [exRes, obRes, traderRes, ladder, bhRes] = await Promise.all([
+    fetchPhoenixExchange(60),
+    fetchMarketOrderbook("SOL", 10),
+    fetchPhoenixTrader(signer, 5).catch(() => null),
+    loadMainnetSolLadder(env, { bypassCache: true }),
+    mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+  ]);
+
+  const solMeta = exRes.exchange.marketsBySymbol?.SOL;
+  if (!solMeta) {
+    return jsonResponse({ ok: false, error: "SOL market metadata unavailable from Phoenix /v1/view/exchange" }, 502);
+  }
+  const mkt = ladder.pools.find((p) => p.marketPda === spec.marketPda);
+  if (!mkt || !mkt._state) {
+    return jsonResponse({ ok: false, error: "Selected Mainnet SOL pool not found on RPC" }, 404);
+  }
+  if (!mkt.tradable) {
+    return jsonResponse({ ok: false, error: `Pool '${mkt.name}' is not tradable (${mkt.liveStatus})` }, 409);
+  }
+
+  let limitPriceUsd;
+  if (body?.limitPriceUsd !== undefined && body?.limitPriceUsd !== null && String(body.limitPriceUsd).trim() !== "") {
+    limitPriceUsd = Number(body.limitPriceUsd);
+    if (!Number.isFinite(limitPriceUsd) || limitPriceUsd <= 0) {
+      return jsonResponse({ ok: false, error: "limitPriceUsd must be a positive finite number" }, 400);
+    }
+  } else {
+    const slipFrac = Math.max(0.005, slippageBps / 10_000);
+    limitPriceUsd = phoenixSide === 1 ? obRes.orderbook.topBid * (1 - slipFrac) : obRes.orderbook.topAsk * (1 + slipFrac);
+  }
+
+  let priceInTicks;
+  if (simulationFault === "phoenix_ioc_abort_24578") {
+    priceInTicks = phoenixSide === 1 ? 999_999_999n : 1n;
+  } else {
+    priceInTicks = priceUsdToPhoenixTicks(limitPriceUsd, {
+      tickSize: solMeta.tickSize,
+      baseLotsDecimals: solMeta.baseLotsDecimals,
+      side: phoenixSide,
+    });
+  }
+
+  const amountInRaw = Math.round(amountInUsdc * 1e6);
+  const quote = quoteSwap(mkt._state, direction, amountInRaw, ladder.chainNowTs, slippageBps);
+  const effectiveMinOutRaw = simulationFault === "predict_slippage_6007" ? quote.outRaw * 2 : quote.minOutputRaw;
+
+  const built = buildUnsignedAtomicBlendTx({
+    signerPubkeyStr: signer,
+    subaccountIndex,
+    phoenixExchange: exRes.exchange,
+    phoenixSymbol: "SOL",
+    phoenixSide,
+    numBaseLots: trimBaseLots,
+    priceInTicks,
+    marketPdaStr: mkt.marketPda,
+    marketDecoded: mkt._decoded,
+    direction,
+    amountInRaw: quote.amountInRaw,
+    minOutputRaw: effectiveMinOutRaw,
+    recentBlockhash: bhRes.value.blockhash,
+  });
+
+  const parsedTrader = traderRes ? parsePhoenixTrader(traderRes.rawTrader, solMeta, subaccountIndex, "SOL") : null;
+  const snappedLimitUsd = phoenixTicksToUsd(priceInTicks, {
+    tickSize: solMeta.tickSize,
+    baseLotsDecimals: solMeta.baseLotsDecimals,
+  });
+
+  return jsonResponse({
+    ok: true,
+    txKind: built.txKind,
+    cluster: "mainnet-beta",
+    simulationFault,
+    simulationOnlyFault: simulationFault !== "none",
+    wireBytesLength: built.wireBytesLength,
+    maxWireBytes: 1232,
+    messageBase64: built.messageBase64,
+    blockhash: bhRes.value.blockhash,
+    lastValidBlockHeight: bhRes.value.lastValidBlockHeight,
+    phoenix: {
+      ...built.phoenix,
+      limitPriceUsd: snappedLimitUsd,
+      topBidUsd: obRes.orderbook.topBid,
+      topAskUsd: obRes.orderbook.topAsk,
+      baseLotsDecimals: solMeta.baseLotsDecimals,
+      trimQtyBase: trimBaseLots / 10 ** solMeta.baseLotsDecimals,
+    },
+    preState: {
+      traderBaseLots: parsedTrader?.basePositionLots ?? null,
+      traderQtyBase: parsedTrader?.qtyBase ?? null,
+      traderSide: parsedTrader?.side ?? null,
+      subaccountIndex,
+      phoenixTraderSlot: traderRes?.rawTrader?.slot ?? null,
+    },
+    accounts: built.accounts,
+    quote: {
+      ...quote,
+      effectiveMinOutputRaw: effectiveMinOutRaw,
+      effectiveMinOutputUi: effectiveMinOutRaw / 1e6,
+    },
+    preSignCard: {
+      txKind: built.txKind,
+      cluster: "Solana Mainnet-Beta (Atomic Phoenix Perp Trim + PREDICT USDC Cover — 1 Legacy TX)",
+      clusterKey: "mainnet-beta",
+      unitLabel: "USDC",
+      wireBytesLength: built.wireBytesLength,
+      phoenixProgramId: PHOENIX_PERPS_PROGRAM_ID,
+      pmAmmProgramId: PM_AMM_PROGRAM_ID,
+      phoenixSideLabel: phoenixSide === 1 ? "ASK (Reduce LONG)" : "BID (Reduce SHORT)",
+      trimBaseLots,
+      trimQtyBase: trimBaseLots / 10 ** solMeta.baseLotsDecimals,
+      limitPriceUsd: snappedLimitUsd,
+      priceInTicks: priceInTicks.toString(),
+      orderFlags: "ReduceOnly (128) · All-or-Nothing IOC (minFill = orderLots)",
+      marketPda: mkt.marketPda,
+      marketName: mkt.name,
+      strikeUsd: mkt.strikeUsd,
+      direction,
+      tokenSide: direction === "usdcToYes" ? "YES" : "NO",
+      maxSpendUi: quote.amountInUi,
+      expectedOutShares: quote.outUi,
+      minOutputShares: effectiveMinOutRaw / 1e6,
+      slippageBps,
+      simulationFault,
+      quotedAtChainTs: ladder.chainNowTs,
+      quotedAtIso: new Date(ladder.chainNowTs * 1000).toISOString(),
+    },
+  });
+}
+
+/**
+ * Module B: Prepare an unsigned Atomic 2-Strike PREDICT `pm-AMM` Convex Ladder TX
+ * executing 2 distinct Mainnet SOL strike swaps inside 1 Legacy Solana TX (<= 1,232B, <= 1.4M CU).
+ */
+async function handleApiTwoStrikePrepare(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+  const signer = String(body?.signer || "").trim();
+  if (!isValidSolanaPubkey(signer)) {
+    return jsonResponse({ ok: false, error: "Invalid signer pubkey (must decode to 32 bytes)" }, 400);
+  }
+  const rawLegs = body?.legs;
+  if (!Array.isArray(rawLegs) || rawLegs.length !== 2) {
+    return jsonResponse({ ok: false, error: "legs must be an array of exactly 2 distinct Mainnet SOL pool orders" }, 400);
+  }
+  const slippageBps = body?.slippageBps === undefined || body?.slippageBps === null || body?.slippageBps === ""
+    ? 100
+    : Number(body.slippageBps);
+  if (!Number.isInteger(slippageBps) || slippageBps < 10 || slippageBps > 2000) {
+    return jsonResponse({ ok: false, error: "slippageBps must be an integer between 10 and 2000" }, 400);
+  }
+
+  const parsedSpecs = [];
+  let totalSpendUsdc = 0;
+  for (let i = 0; i < 2; i++) {
+    const leg = rawLegs[i];
+    const reqMkt = String(leg?.marketPda || leg?.marketKey || "").trim();
+    const spec = MAINNET_SOL_LADDER_POOLS.find((p) => p.marketPda === reqMkt || p.key === reqMkt);
+    if (!spec) {
+      return jsonResponse({ ok: false, error: `Leg ${i + 1}: invalid Mainnet SOL pool '${reqMkt}'` }, 400);
+    }
+    const dir = String(leg?.direction || "").trim();
+    if (dir !== "usdcToYes" && dir !== "usdcToNo") {
+      return jsonResponse({ ok: false, error: `Leg ${i + 1}: invalid direction '${dir}'` }, 400);
+    }
+    const amt = Number(leg?.amountInUsdc);
+    if (!Number.isFinite(amt) || amt < 0.01 || amt > 200) {
+      return jsonResponse({ ok: false, error: `Leg ${i + 1}: amountInUsdc must be between 0.01 and 200` }, 400);
+    }
+    totalSpendUsdc += amt;
+    parsedSpecs.push({ spec, direction: dir, amountInUsdc: amt });
+  }
+  if (parsedSpecs[0].spec.marketPda === parsedSpecs[1].spec.marketPda) {
+    return jsonResponse({ ok: false, error: "Two-strike atomic bundle legs must target 2 distinct SOL pools" }, 400);
+  }
+  if (totalSpendUsdc > 200 + 1e-6) {
+    return jsonResponse({ ok: false, error: `Combined 2-strike spend ($${totalSpendUsdc.toFixed(2)}) exceeds 200 USDC cap` }, 400);
+  }
+
+  const [ladder, bhRes] = await Promise.all([
+    loadMainnetSolLadder(env, { bypassCache: true }),
+    mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+  ]);
+
+  const txLegs = [];
+  const quotes = [];
+  for (const item of parsedSpecs) {
+    const mkt = ladder.pools.find((p) => p.marketPda === item.spec.marketPda);
+    if (!mkt || !mkt._state) return jsonResponse({ ok: false, error: `Pool ${item.spec.key} not found on RPC` }, 404);
+    if (!mkt.tradable) return jsonResponse({ ok: false, error: `Pool ${mkt.name} is not tradable (${mkt.liveStatus})` }, 409);
+    const amountInRaw = Math.round(item.amountInUsdc * 1e6);
+    const quote = quoteSwap(mkt._state, item.direction, amountInRaw, ladder.chainNowTs, slippageBps);
+    txLegs.push({
+      marketPdaStr: mkt.marketPda,
+      marketDecoded: mkt._decoded,
+      direction: item.direction,
+      amountInRaw: quote.amountInRaw,
+      minOutputRaw: quote.minOutputRaw,
+    });
+    quotes.push({ mkt, quote });
+  }
+
+  const built = buildUnsignedTwoStrikeBundleTx({
+    signerPubkeyStr: signer,
+    legs: txLegs,
+    recentBlockhash: bhRes.value.blockhash,
+  });
+
+  const totalMinOutputShares = quotes.reduce((s, x) => s + x.quote.minOutputUi, 0);
+  const totalExpectedOutShares = quotes.reduce((s, x) => s + x.quote.outUi, 0);
+
+  return jsonResponse({
+    ok: true,
+    txKind: built.txKind,
+    cluster: "mainnet-beta",
+    programId: PM_AMM_PROGRAM_ID,
+    wireBytesLength: built.wireBytesLength,
+    maxWireBytes: 1232,
+    messageBase64: built.messageBase64,
+    blockhash: bhRes.value.blockhash,
+    lastValidBlockHeight: bhRes.value.lastValidBlockHeight,
+    totalSpendUsdc: Math.round(totalSpendUsdc * 1e6) / 1e6,
+    totalExpectedOutShares: Math.round(totalExpectedOutShares * 1e6) / 1e6,
+    totalMinOutputShares: Math.round(totalMinOutputShares * 1e6) / 1e6,
+    legs: built.legs.map((l, idx) => ({
+      ...l,
+      strikeUsd: quotes[idx].mkt.strikeUsd,
+      marketName: quotes[idx].mkt.name,
+      quote: quotes[idx].quote,
+    })),
+    preSignCard: {
+      txKind: built.txKind,
+      cluster: "Solana Mainnet-Beta (Atomic 2-Strike PREDICT pm-AMM Convex Ladder — 1 Legacy TX)",
+      clusterKey: "mainnet-beta",
+      unitLabel: "USDC",
+      wireBytesLength: built.wireBytesLength,
+      programId: PM_AMM_PROGRAM_ID,
+      legsSummary: quotes.map((x) => `$${x.mkt.strikeUsd} ${x.quote.direction === "usdcToYes" ? "YES" : "NO"} ($${x.quote.amountInUi.toFixed(2)} -> min ${x.quote.minOutputUi.toFixed(4)} sh)`),
+      totalSpendUsdc: Math.round(totalSpendUsdc * 1e6) / 1e6,
+      totalMinOutputShares: Math.round(totalMinOutputShares * 1e6) / 1e6,
+      slippageBps,
+      quotedAtChainTs: ladder.chainNowTs,
+      quotedAtIso: new Date(ladder.chainNowTs * 1000).toISOString(),
+    },
+  });
+}
+
+/**
+ * Module C: Standalone live Mainnet simulation of permissionless `GV1FMGHR::accrue`
+ * proving dynamic `dC_t` time-decay accrual on-chain (before/after reserve & distribution diff).
+ */
+async function handleApiAccrueProbe(request, env) {
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const reqMkt = String(body?.marketPda || body?.marketKey || "sol_55").trim();
+  const spec = MAINNET_SOL_LADDER_POOLS.find((p) => p.marketPda === reqMkt || p.key === reqMkt);
+  if (!spec) {
+    return jsonResponse({ ok: false, error: `Invalid Mainnet SOL pool '${reqMkt}'` }, 400);
+  }
+  const payerStr = DRY_RUN_MAINNET_CANDIDATES[0].pubkey;
+  const [beforeAcc, bhRes] = await Promise.all([
+    mainnetRpc(env, "getAccountInfo", [spec.marketPda, { encoding: "base64", commitment: "confirmed" }]),
+    mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+  ]);
+  if (!beforeAcc?.value?.data?.[0]) {
+    return jsonResponse({ ok: false, error: `Pool account ${spec.marketPda} unavailable on Mainnet RPC` }, 502);
+  }
+  const beforeDec = decodeMarketAccount(beforeAcc.value.data[0]);
+  const built = buildUnsignedAccrueTx({
+    signerPubkeyStr: payerStr,
+    marketPdaStr: spec.marketPda,
+    recentBlockhash: bhRes.value.blockhash,
+  });
+  const wire = new Uint8Array(1 + 64 + built.messageBytes.length);
+  wire[0] = 1;
+  wire.set(built.messageBytes, 65);
+  let bin = "";
+  for (let i = 0; i < wire.length; i++) bin += String.fromCharCode(wire[i]);
+
+  const simRes = await mainnetRpc(env, "simulateTransaction", [
+    btoa(bin),
+    {
+      encoding: "base64",
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+      commitment: "confirmed",
+      accounts: { encoding: "base64", addresses: [spec.marketPda] },
+    },
+  ]);
+  const parsed = parseSimulateRpcResult(simRes, { programId: PM_AMM_PROGRAM_ID, expectedPmAmmSuccessCount: 1 });
+  const afterData = parsed.accounts?.[0]?.data?.[0] || null;
+  const afterDec = afterData ? decodeMarketAccount(afterData) : null;
+
+  return jsonResponse({
+    ok: true,
+    simulationOnly: true,
+    marketPda: spec.marketPda,
+    strikeUsd: spec.strikeUsd,
+    slot: parsed.slot,
+    err: parsed.err,
+    unitsConsumed: parsed.unitsConsumed,
+    simulationPassed: parsed.simulationPassed,
+    before: {
+      lastAccrualTs: beforeDec.lastAccrualTs,
+      totalYesDistributed: String(beforeDec.totalYesDistributed ?? 0),
+      totalNoDistributed: String(beforeDec.totalNoDistributed ?? 0),
+      reserveYesRaw: String(beforeDec.reserveYes),
+      reserveNoRaw: String(beforeDec.reserveNo),
+    },
+    after: afterDec
+      ? {
+          lastAccrualTs: afterDec.lastAccrualTs,
+          totalYesDistributed: String(afterDec.totalYesDistributed ?? 0),
+          totalNoDistributed: String(afterDec.totalNoDistributed ?? 0),
+          reserveYesRaw: String(afterDec.reserveYes),
+          reserveNoRaw: String(afterDec.reserveNo),
+        }
+      : null,
+    accrualDelta: afterDec
+      ? {
+          elapsedSeconds: Number(afterDec.lastAccrualTs) - Number(beforeDec.lastAccrualTs),
+          yesDistributedDeltaRaw: Number(afterDec.totalYesDistributed ?? 0) - Number(beforeDec.totalYesDistributed ?? 0),
+          noDistributedDeltaRaw: Number(afterDec.totalNoDistributed ?? 0) - Number(beforeDec.totalNoDistributed ?? 0),
+        }
+      : null,
+    logs: parsed.logs,
+  });
+}
+
 /**
  * Dry-run `simulateTransaction` (`sigVerify: false`, `replaceRecentBlockhash: true`) for an
- * unsigned Legacy swap message. Strictly verifies all instructions, writable/readonly flags,
- * and all 12 accounts against live decoded pool metadata (fail-closed) before simulating.
+ * unsigned Legacy swap, 2-strike bundle, or atomic Phoenix+PREDICT Blend message.
+ * Strictly verifies all instructions/accounts (fail-closed) AND returns exact before/after
+ * SPL token & Phoenix fill post-state diffs + bidirectional atomic rollback classification.
  */
 async function handleApiSwapSimulate(request, env) {
   let body;
@@ -1347,19 +1780,45 @@ async function handleApiSwapSimulate(request, env) {
     return jsonResponse({ ok: false, error: "Invalid messageBase64" }, 400);
   }
 
-  const marketMap = await loadClusterMarketDecodedMap(env, cluster);
   let msgBytes;
-  let verified;
   try {
     msgBytes = decodeBase64(body.messageBase64);
-    verified = verifySwapMessageBytes(msgBytes, {
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid base64 messageBase64" }, 400);
+  }
+
+  const containsPhoenix = cluster === "mainnet-beta" && rawBytesContainPubkey(msgBytes, PHOENIX_PROG_PUBKEY_BYTES);
+  const [marketMap, phxExRes] = await Promise.all([
+    loadClusterMarketDecodedMap(env, cluster),
+    containsPhoenix ? fetchPhoenixExchange(60) : Promise.resolve(null),
+  ]);
+
+  let verified;
+  try {
+    verified = verifyClearLineMessageBytes(msgBytes, {
       collateralMint: cluster === "mainnet-beta" ? MAINNET_USDC_MINT : MUSDC_MINT,
       allowedMarkets: getAllowlistedMarketsForCluster(cluster),
       marketMap,
       requireMarketMetadata: true,
+      allowTwoStrikeBundle: cluster === "mainnet-beta",
+      allowAtomicPhoenixBlend: cluster === "mainnet-beta" && Boolean(phxExRes?.exchange),
+      phoenixExchange: phxExRes?.exchange || null,
     });
   } catch (err) {
     return jsonResponse({ ok: false, error: `Message rejected before simulation: ${sanitizeError(err)}` }, 400);
+  }
+
+  // Build watch list for before/after SPL token account diffs (userCollateral + each leg's output token ATA)
+  const watchAddrs = [verified.accounts.userCollateral];
+  const legOutWatchIdx = [];
+  for (const leg of verified.swaps) {
+    const outAta = leg.dirByte === 0 ? leg.accounts.userYes : leg.accounts.userNo;
+    let idx = watchAddrs.indexOf(outAta);
+    if (idx === -1) {
+      idx = watchAddrs.length;
+      watchAddrs.push(outAta);
+    }
+    legOutWatchIdx.push({ leg, outAta, watchIdx: idx });
   }
 
   // Construct unsigned wire tx (1 zeroed 64-byte signature + messageBytes) for sigVerify=false simulation
@@ -1370,19 +1829,29 @@ async function handleApiSwapSimulate(request, env) {
   for (let i = 0; i < wire.length; i++) bin += String.fromCharCode(wire[i]);
   const wireBase64 = btoa(bin);
 
-  const simRes = await clusterRpc(env, cluster, "simulateTransaction", [
-    wireBase64,
-    {
-      encoding: "base64",
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      commitment: "confirmed",
-    },
+  const [preAccsRes, preTraderRes, simRes] = await Promise.all([
+    clusterRpc(env, cluster, "getMultipleAccounts", [watchAddrs, { encoding: "base64", commitment: "confirmed" }]).catch(() => null),
+    verified.phoenix ? fetchPhoenixTrader(verified.signer, 5).catch(() => null) : Promise.resolve(null),
+    clusterRpc(env, cluster, "simulateTransaction", [
+      wireBase64,
+      {
+        encoding: "base64",
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        commitment: "confirmed",
+        accounts: { encoding: "base64", addresses: watchAddrs },
+      },
+    ]),
   ]);
 
   let parsedSim;
   try {
-    parsedSim = parseSimulateRpcResult(simRes, PM_AMM_PROGRAM_ID);
+    parsedSim = parseSimulateRpcResult(simRes, {
+      programId: PM_AMM_PROGRAM_ID,
+      expectedPmAmmSuccessCount: verified.swaps.length,
+      expectPhoenixSuccess: Boolean(verified.phoenix),
+      baseLotsDecimals: phxExRes?.exchange?.marketsBySymbol?.SOL?.baseLotsDecimals ?? 2,
+    });
   } catch (err) {
     return jsonResponse(
       {
@@ -1395,16 +1864,100 @@ async function handleApiSwapSimulate(request, env) {
     );
   }
 
+  // Compute exact before/after SPL token & Phoenix position diff
+  const preVals = preAccsRes?.value || [];
+  const postVals = parsedSim.accounts || [];
+  const preCol = decodeSplTokenAmount(preVals[0]?.data?.[0], 6);
+  const postCol = parsedSim.err === null ? decodeSplTokenAmount(postVals[0]?.data?.[0], 6) : preCol;
+  const usdcBeforeUi = preCol ? preCol.ui : 0;
+  const usdcAfterUi = postCol ? postCol.ui : usdcBeforeUi;
+  const usdcDeltaUi = Math.round((usdcAfterUi - usdcBeforeUi) * 1e6) / 1e6;
+
+  const legDiffs = legOutWatchIdx.map(({ leg, outAta, watchIdx }) => {
+    const preTok = decodeSplTokenAmount(preVals[watchIdx]?.data?.[0], 6);
+    const postTok = parsedSim.err === null ? decodeSplTokenAmount(postVals[watchIdx]?.data?.[0], 6) : preTok;
+    const beforeUi = preTok ? preTok.ui : 0;
+    const afterUi = postTok ? postTok.ui : beforeUi;
+    return {
+      market: leg.market,
+      side: leg.dirByte === 0 ? "YES" : "NO",
+      outputAta: outAta,
+      sharesBeforeUi: beforeUi,
+      sharesAfterUi: afterUi,
+      sharesDeltaUi: Math.round((afterUi - beforeUi) * 1e6) / 1e6,
+      minOutputExpectedUi: Number(leg.minOutputRaw) / 1e6,
+    };
+  });
+
+  let phoenixDiff = null;
+  let rollbackProof = null;
+  if (verified.phoenix) {
+    const solMeta = phxExRes?.exchange?.marketsBySymbol?.SOL;
+    const parsedTrader = preTraderRes && solMeta
+      ? parsePhoenixTrader(preTraderRes.rawTrader, solMeta, verified.phoenix.subaccountIndex, "SOL")
+      : null;
+    const beforeLots = parsedTrader?.basePositionLots ?? null;
+    const filledLots = parsedSim.phoenixReturn?.filledBaseLots ?? 0;
+    const signedDeltaLots = parsedSim.err === null ? (verified.phoenix.side === 1 ? -filledLots : filledLots) : 0;
+    const afterLots = beforeLots !== null ? beforeLots + signedDeltaLots : null;
+    phoenixDiff = {
+      programId: PHOENIX_PERPS_PROGRAM_ID,
+      side: verified.phoenix.sideLabel,
+      reduceOnly: verified.phoenix.reduceOnly,
+      requestedBaseLots: verified.phoenix.numBaseLots,
+      beforeBaseLots: beforeLots,
+      afterBaseLots: afterLots,
+      filledBaseLotsInLog: filledLots,
+      effectiveFilledBaseLots: parsedSim.err === null ? filledLots : 0,
+      filledQuoteUsd: parsedSim.err === null ? parsedSim.phoenixReturn?.filledQuoteUsd ?? null : 0,
+      avgFillPriceUsd: parsedSim.phoenixReturn?.avgFillPriceUsd ?? null,
+      rolledBackBySvm: parsedSim.err !== null,
+    };
+
+    if (parsedSim.err !== null) {
+      const errStr = JSON.stringify(parsedSim.err);
+      const logsJoin = parsedSim.logs.join("\n");
+      if (logsJoin.includes("OrderIocMinimumNotMet") || errStr.includes("24578")) {
+        rollbackProof = {
+          direction: "LEG1_PHOENIX_IOC_ABORT_24578",
+          summary: "Leg 1 (Phoenix Reduce-Only IOC) aborted with OrderIocMinimumNotMet (24578); Leg 2 (PREDICT swap) never executed (0 USDC spent, 0 shares minted).",
+          phoenixSucceededBeforeFailure: false,
+          predictInvoked: parsedSim.pmAmmInvoked,
+        };
+      } else if (parsedSim.phoenixSucceeded && (logsJoin.includes("SlippageExceeded") || errStr.includes("6007"))) {
+        rollbackProof = {
+          direction: "LEG2_PREDICT_SLIPPAGE_6007_ROLLED_BACK_PHOENIX",
+          summary: `Leg 1 (Phoenix) filled ${filledLots} lots first, THEN Leg 2 (PREDICT) failed with SlippageExceeded (6007) — Solana SVM rolled back the entire transaction atomically (${beforeLots ?? "?"} -> ${afterLots ?? "?"} lots unchanged, 0 USDC spent).`,
+          phoenixSucceededBeforeFailure: true,
+          predictInvoked: parsedSim.pmAmmInvoked,
+        };
+      }
+    }
+  }
+
   return jsonResponse({
     ok: true,
+    txKind: verified.txKind,
+    wireBytesLength: verified.wireBytesLength,
     rpcResponded: true,
     simulationPassed: parsedSim.simulationPassed,
     pmAmmInvoked: parsedSim.pmAmmInvoked,
+    pmAmmSuccessCount: parsedSim.pmAmmSuccessCount,
     pmAmmSucceeded: parsedSim.pmAmmSucceeded,
+    phoenixInvoked: parsedSim.phoenixInvoked,
+    phoenixSucceeded: parsedSim.phoenixSucceeded,
     cluster,
     simulationOnly: true,
-    disclosure: "Dry-run RPC simulateTransaction (sigVerify=false). Proves instruction/account validity on live RPC state; NOT an on-chain signed receipt.",
+    disclosure: "Dry-run RPC simulateTransaction (sigVerify=false). Proves exact instruction/account execution & state diff on live RPC state; NOT an on-chain signed receipt.",
     verifiedSwap: verified,
+    postStateDiff: {
+      usdcBeforeUi,
+      usdcAfterUi,
+      usdcDeltaUi,
+      legs: legDiffs,
+      phoenix: phoenixDiff,
+    },
+    rollbackProof,
     err: parsedSim.err,
     unitsConsumed: parsedSim.unitsConsumed,
     logs: parsedSim.logs,
@@ -1451,14 +2004,32 @@ async function handleApiRpcProxy(request, env, cluster = "devnet") {
     if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || params[0].length === 0 || params[0].length > 4096) {
       return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid serialized transaction parameter" } }, 400);
     }
-    // FULL-INSTRUCTION + 12-ACCOUNT + WRITABLE/READONLY + ED25519 SIGNATURE VERIFICATION (fail-closed!)
+    // FULL-INSTRUCTION + DUAL-PROTOCOL + WRITABLE/READONLY + PRICE-BOUND + ED25519 SIGNATURE VERIFICATION (fail-closed!)
     try {
-      const marketMap = await loadClusterMarketDecodedMap(env, cluster);
+      const wireBytes = decodeBase64(params[0]);
+      const needsPhoenix = cluster === "mainnet-beta" && rawBytesContainPubkey(wireBytes, PHOENIX_PROG_PUBKEY_BYTES);
+      const [marketMap, phxExRes, phxObRes] = await Promise.all([
+        loadClusterMarketDecodedMap(env, cluster),
+        needsPhoenix ? fetchPhoenixExchange(60) : Promise.resolve(null),
+        needsPhoenix ? fetchMarketOrderbook("SOL", 10) : Promise.resolve(null),
+      ]);
+      let phoenixPriceBounds = null;
+      if (needsPhoenix && phxExRes?.exchange?.marketsBySymbol?.SOL && phxObRes?.orderbook?.mid > 0) {
+        const solMeta = phxExRes.exchange.marketsBySymbol.SOL;
+        const mid = phxObRes.orderbook.mid;
+        phoenixPriceBounds = {
+          minTicks: priceUsdToPhoenixTicks(mid * 0.75, { tickSize: solMeta.tickSize, baseLotsDecimals: solMeta.baseLotsDecimals, side: 0 }).toString(),
+          maxTicks: priceUsdToPhoenixTicks(mid * 1.25, { tickSize: solMeta.tickSize, baseLotsDecimals: solMeta.baseLotsDecimals, side: 1 }).toString(),
+        };
+      }
       await verifySignedWireTransactionForRelay(params[0], {
         cluster,
         allowedMarkets: getAllowlistedMarketsForCluster(cluster),
         marketMap,
+        phoenixExchange: phxExRes?.exchange || null,
+        phoenixPriceBounds,
         requireMarketMetadata: true,
+        allowMainnetBundles: cluster === "mainnet-beta",
       });
     } catch (err) {
       return jsonResponse(
@@ -1656,6 +2227,18 @@ export default {
 
       if (pathname === "/api/swap/prepare" && request.method === "POST") {
         return await handleApiSwapPrepare(request, env);
+      }
+
+      if (pathname === "/api/atomic-blend/prepare" && request.method === "POST") {
+        return await handleApiAtomicBlendPrepare(request, env);
+      }
+
+      if (pathname === "/api/two-strike/prepare" && request.method === "POST") {
+        return await handleApiTwoStrikePrepare(request, env);
+      }
+
+      if (pathname === "/api/pm-amm/accrue-probe" && request.method === "POST") {
+        return await handleApiAccrueProbe(request, env);
       }
 
       if (pathname === "/api/swap/simulate" && request.method === "POST") {
