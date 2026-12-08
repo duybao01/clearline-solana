@@ -18,10 +18,12 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import {
+  MAINNET_USDC_MINT,
   MUSDC_MINT,
   PM_AMM_PROGRAM_ID,
   PROTOCOL_DAO,
   SWAP_DISCRIMINATOR,
+  decodeBase64,
   encodeBase58,
 } from "./pm-amm-core.mjs";
 
@@ -203,11 +205,14 @@ export function buildSignedGasDripTx({ funderSecretArray, recipientPubkeyStr, la
 function readCompactU16(bytes, pos) {
   let val = 0;
   let shift = 0;
+  let count = 0;
   while (true) {
+    if (pos >= bytes.length || count >= 3) throw new Error("Truncated or invalid compact-u16");
     const b = bytes[pos++];
     val |= (b & 0x7f) << shift;
     if ((b & 0x80) === 0) break;
     shift += 7;
+    count++;
   }
   return [val, pos];
 }
@@ -216,15 +221,18 @@ function readCompactU16(bytes, pos) {
  * Pure-JS Legacy Message verifier: ensures a transaction message contains ONLY
  * allowlisted programs and exact expected `GV1FMGHR::swap` parameters before signing.
  */
-export function verifySwapMessageBytes(messageBytes, expected) {
+export function verifySwapMessageBytes(messageBytes, expected = {}) {
   const bytes = messageBytes instanceof Uint8Array ? messageBytes : new Uint8Array(messageBytes);
+  if (bytes.length < 36) throw new Error("Transaction message too short");
   let pos = 0;
   const numReqSigs = bytes[pos++];
+  if ((numReqSigs & 0x80) !== 0) throw new Error("Versioned v0 transactions not supported by swap verifier");
   pos += 2; // roSigned, roUnsigned
   if (numReqSigs !== 1) throw new Error(`Expected 1 required signer, got ${numReqSigs}`);
 
   let numKeys;
   [numKeys, pos] = readCompactU16(bytes, pos);
+  if (pos + numKeys * 32 + 32 > bytes.length) throw new Error("Truncated account keys or blockhash");
   const keys = [];
   for (let i = 0; i < numKeys; i++) {
     keys.push(encodeBase58(bytes.subarray(pos, pos + 32)));
@@ -241,17 +249,21 @@ export function verifySwapMessageBytes(messageBytes, expected) {
   let swapCount = 0;
 
   for (let i = 0; i < numIxs; i++) {
+    if (pos >= bytes.length) throw new Error("Truncated instruction header");
     const progIdx = bytes[pos++];
+    if (progIdx >= keys.length) throw new Error("Instruction program index out of bounds");
     const programId = keys[progIdx];
     if (!ALLOWLISTED_SWAP_PROGRAMS.has(programId)) {
       throw new Error(`Disallowed program in swap tx: ${programId}`);
     }
     let acctLen;
     [acctLen, pos] = readCompactU16(bytes, pos);
+    if (pos + acctLen > bytes.length) throw new Error("Truncated instruction accounts");
     const acctIndices = Array.from(bytes.subarray(pos, pos + acctLen));
     pos += acctLen;
     let dataLen;
     [dataLen, pos] = readCompactU16(bytes, pos);
+    if (pos + dataLen > bytes.length) throw new Error("Truncated instruction data");
     const data = bytes.subarray(pos, pos + dataLen);
     pos += dataLen;
 
@@ -281,6 +293,7 @@ export function verifySwapMessageBytes(messageBytes, expected) {
       swapCount++;
       if (swapCount > 1) throw new Error("Multiple pm-AMM instructions not allowed");
       if (data.length !== 25) throw new Error(`Unexpected pm-AMM ix data length: ${data.length}`);
+      if (acctIndices.length < 12) throw new Error(`Unexpected pm-AMM swap account count: ${acctIndices.length}`);
       for (let d = 0; d < 8; d++) {
         if (data[d] !== SWAP_DISCRIMINATOR[d]) throw new Error("pm-AMM instruction is not swap");
       }
@@ -293,6 +306,7 @@ export function verifySwapMessageBytes(messageBytes, expected) {
       const collateralMintKey = keys[acctIndices[2]];
       swapFound = {
         programId,
+        signer: keys[0],
         market: marketKey,
         collateralMint: collateralMintKey,
         dirByte,
@@ -302,9 +316,13 @@ export function verifySwapMessageBytes(messageBytes, expected) {
     }
   }
 
+  if (pos !== bytes.length) throw new Error("Trailing unexpected bytes in transaction message");
   if (!swapFound || swapCount !== 1) throw new Error("Expected exactly 1 GV1FMGHR::swap instruction");
   if (expected.market && swapFound.market !== expected.market) {
     throw new Error(`Market mismatch: got ${swapFound.market}, expected ${expected.market}`);
+  }
+  if (expected.allowedMarkets && !expected.allowedMarkets.includes(swapFound.market)) {
+    throw new Error(`Market not allowlisted for cluster: ${swapFound.market}`);
   }
   if (expected.collateralMint && swapFound.collateralMint !== expected.collateralMint) {
     throw new Error(`Collateral mint mismatch: got ${swapFound.collateralMint}, expected ${expected.collateralMint}`);
@@ -319,4 +337,30 @@ export function verifySwapMessageBytes(messageBytes, expected) {
     throw new Error(`minOutput mismatch: got ${swapFound.minOutputRaw}, expected ${expected.minOutputRaw}`);
   }
   return swapFound;
+}
+
+/**
+ * Full-instruction verifier for serialized base64 Solana Legacy wire transactions
+ * submitted to `/api/rpc/devnet` or `/api/rpc/mainnet` (`sendTransaction`).
+ * Rejects any transaction containing non-allowlisted programs, arbitrary transfers,
+ * wrong cluster collateral mint, or non-allowlisted markets.
+ */
+export function verifyWireTransactionForRelay(base64WireTx, { cluster = "devnet", allowedMarkets = null } = {}) {
+  let wire;
+  try {
+    wire = decodeBase64(base64WireTx);
+  } catch {
+    throw new Error("Invalid base64 transaction payload");
+  }
+  if (wire.length < 1 + 64 + 36) throw new Error("Serialized wire transaction too short");
+  const [sigCount, posAfterCount] = readCompactU16(wire, 0);
+  if (sigCount !== 1) throw new Error(`Expected exactly 1 signature on wire tx, got ${sigCount}`);
+  const msgStart = posAfterCount + sigCount * 64;
+  if (msgStart >= wire.length) throw new Error("Wire transaction missing message bytes");
+  const messageBytes = wire.subarray(msgStart);
+  const expectedMint = cluster === "mainnet-beta" ? MAINNET_USDC_MINT : MUSDC_MINT;
+  return verifySwapMessageBytes(messageBytes, {
+    collateralMint: expectedMint,
+    allowedMarkets,
+  });
 }

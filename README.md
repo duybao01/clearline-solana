@@ -1,50 +1,41 @@
-# ClearLine — Pre-Trade Catalyst Decision & Execution Engine
+# ClearLine — Dual-Mode Pre-Trade Catalyst Decision & Execution Engine
 
-**Phoenix Perpetuals (Mainnet Read-Only) × PREDICT `pm-AMM` (Solana Devnet `GV1FMGHR…`)**
+**Mode 1 (Solana Mainnet): Phoenix `SOL` Perp × PREDICT `pm-AMM` 5-Strike `USDC` Ladder (`EPjFWdd5…`)**  
+**Mode 2 (Solana Devnet): Phoenix `AVGO` Earnings (`2026-12-09 amc`) × PREDICT `pm-AMM` + 2-PDA Timelock Controller (`F6Cdihii…`)**
 
-ClearLine helps perpetual futures traders evaluate catalyst risk on **Broadcom (`AVGO`) earnings (`2026-12-09 amc`)** before clicking trade. Instead of showing disconnected quotes, ClearLine compares **Hold**, **Trim (Phoenix L2 sweep + 3.5 bps taker fee)**, **Cover (PREDICT `pm-AMM` accrual-aware quote using conservative `min_output` shares)**, and a discrete **Trim + Cover Blend** on the **exact same baseline mark `S0`** across 6 mandatory price scenarios — including **Pin Risk (`K - 1 tick`)** and **Touch & Revert**.
+ClearLine evaluates perpetual futures catalyst risk **before** you trade. On the **exact same baseline mark `S0`**, it compares **Hold**, **Trim (Phoenix L2 sweep + 3.5 bps taker fee)**, **Cover (PREDICT `pm-AMM` accrual-aware quote using conservative `min_output` shares)**, and a discrete **Trim + Cover Blend** across 6 mandatory price scenarios — including **Pin Risk** (exact 1-tick cliff where binary cover pays `$0`) and **Touch & Revert**.
 
 - **Live Web App:** https://clearline-solana.tranduybaocloud2026.workers.dev
 - **Live Proof & Receipts Page:** https://clearline-solana.tranduybaocloud2026.workers.dev/proof
 - **Machine-Readable Proof Manifest:** https://clearline-solana.tranduybaocloud2026.workers.dev/api/proof.json
-- **PREDICT `pm-AMM` Program (Devnet):** `GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y`
+- **PREDICT `pm-AMM` Program (Mainnet & Devnet):** `GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y`
 - **ClearLine 2-PDA Timelock Controller (Devnet):** `F6CdihiiNohTXCND5sP7EAtygYBiHzxG621A569VZcGs`
+- **Mainnet Collateral Mint (`USDC`):** `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`
 - **Devnet Collateral Mint (`mUSDC`):** `3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ`
 
 ---
 
-## Core Architecture & Decision Math
+## Core Architecture & Dual-Mode Design
 
-1. **Live Phoenix Mainnet Reader (`src/phoenix.mjs`)**
-   - Reads `/v1/view/exchange/markets` (`AVGO`: `baseLotsDecimals=3`, `takerFee=0.00035`, `earningsDatesV2`), `/v1/view/orderbook/AVGO`, `/v1/candles_v2/AVGO` (`includePartial=false`, `isFinal: true`, `markClose`), and `/v1/trader/state/{wallet}` (`snapshot.subaccounts`).
-   - Stops recommendations immediately when a wallet has `0` open AVGO position (`NO_ACTIVE_POSITION`), and never guesses liquidation price when Phoenix reports `-1` (`UNKNOWN_CROSS_MARGIN`).
+1. **Mode 1 — Live Solana Mainnet 5-Strike `SOL` Ladder (`src/worker.mjs`, `src/decision-engine.mjs`)**
+   - Reads live Phoenix Mainnet `SOL` perp positions + L2 orderbook (`124+` bid / `157+` ask levels) and batch-reads all 5 official PREDICT Mainnet `SOL` Dec 15 `20:00 UTC` pools (`$50 / $55 / $60 / $65 / $70`, real `EPjFWdd5…` USDC, `$0` founder seed capital) via `getMultipleAccounts`.
+   - Models strict `>` (`"SOL above $K"`), automatically selects the **single optimal strike** under user constraints, and prints explicit rejection / ranking reasons for the other 4 pools (showing directly on live Mainnet `5 USDC` vaults when thin `pm-AMM` liquidity forces `Trim` or `Blend` over pure `Cover`).
+   - Supports **Wallet Standard / Phantom / Solflare** live Mainnet signing with local raw-byte message verification + zero-wallet Mainnet RPC dry-run simulation (`POST /api/swap/simulate`, explicitly labeled `SIMULATION_ONLY`).
 
-2. **Unified `S0` Decision Engine (`src/decision-engine.mjs`)**
-   - **Trim:** Sweeps real Phoenix L2 `bids` for `LONG` and `asks` for `SHORT`, applies base `3.5 bps` taker fee strictly on filled notional, and retains any unfilled book remainder in open scenario P&L.
-   - **Cover:** Uses exact accrual-aware `quoteSwap` (`L_eff = L_0 * sqrt(max(end_ts - now, 1))`, 2% USDC fee) matching official `pm-amm-helpers.ts`, computing all-in `pricePerShare = amountIn / out` and conservative payout from `min_output` shares (`maxPricePerShare = amountIn / minOutput`).
-   - **Discrete Trim + Cover Blend:** Tests discrete Phoenix lot increments × discrete Devnet `pm-AMM` quotes on the same snapshot. Recommended **only** when it satisfies both `maxAcceptableLossUsd` (scenario-bounded) and `minExposureRatio` while measurably outperforming pure `Hold`, `Trim`, and `Cover`.
-   - **Pin Risk & Touch-and-Revert:** Exposes the exact 1-tick binary cliff (`K - $0.01` for `YES`, exact `K` for `NO`) and path-dependent intraday spikes that revert before settlement (`$0` binary payout).
+2. **Mode 2 — `AVGO` Q4 Earnings Catalyst & Zero-Wallet Devnet Burner (`src/ui.mjs`, `src/solana-tx.mjs`)**
+   - Reads live Phoenix Mainnet `AVGO` (`baseLotsDecimals=3`, `takerFee=0.00035`, `earningsDatesV2`) and quotes live Devnet `AVGO Earnings` (`Fe21hkTB…`, cutoff `2026-12-09T20:55:00Z`) and `AVGO Practice` (`7pPVTjqV…`, open through `2026-12-20T00:00:00Z`, `350 mUSDC` liquidity).
+   - Browser-local WebCrypto `Ed25519` Devnet burner inspects raw compiled Solana Legacy Message bytes locally (program allowlist, exact 1 `GV1FMGHR::swap`, verified ATA owners/mints, exact `amount_in` & `min_output`) before signing and broadcasting through the full-instruction-verified RPC relay.
+   - Stops recommendations immediately for `0`-position wallets (`NO_ACTIVE_POSITION`), never guesses liquidation when Phoenix returns `-1`, locks decision `strike` strictly to pool settlement strike (`HTTP 400` on mismatch), and locks case export when upstream errors occur.
 
-3. **Three Devnet Market Roles (`proof/markets.json`, `proof/lifecycle.json`)**
-   - **AVGO Earnings Market (`Pending`):** Trading cutoff `2026-12-09T20:55:00Z` (before Broadcom Q4 FY26 AMC release), deterministic Phoenix `/v1/candles_v2/AVGO` `15m` `isFinal: true` `markClose` resolution spec.
-   - **AVGO Practice Market (Open Past Dec 15 Judging):** Trading cutoff `2026-12-20T00:00:00Z`, seeded with `350 mUSDC` Devnet liquidity so judges can execute a brand-new swap at any point during judging.
-   - **Short Lifecycle Market (Settled Proof):** Complete end-to-end Devnet receipts for `swap`, native on-chain `SlippageExceeded (6007)` rejection with `0` token delta, `resolveMarket` from committed Phoenix 1m `markClose`, and `claimWinnings` with verified positive `+mUSDC` balance increase.
+3. **Why PREDICT `pm-AMM` (vs CLOB / LMSR / CPMM) for Catalyst Risk**
+   - **Time-decaying liquidity (`L_eff = L_0·√(T−t)`):** Unlike constant-product AMMs (`x·y=k`) or static LMSR where LP loss-versus-rebalancing (LVR) explodes into expiry, `pm-AMM` decays effective liquidity automatically toward cutoff so small pools (`$5–$350`) remain continuously quotable right up to catalyst cutoff.
+   - **No zero-depth book cliff:** Thin binary CLOBs often pull quotes minutes before earnings; `pm-AMM` gives deterministic closed-form fill quotes across `[0.25, 1, 5]` (Mainnet) and `[1, 10, 50]` (Devnet) with native on-chain slippage protection (`SlippageExceeded 6007`).
+   - **Accrual-aware `quoteSwap` & conservative `min_output`:** ClearLine matches `@pm-amm/sdk/math` (`< 1e-12`) and official `pm-amm-helpers.ts`, reporting all-in `pricePerShare = amountIn / out` and capping payout conservatively at `min_output` shares.
+   - **Identified protocol limitation solved on-chain:** Native `pm-AMM` shares a single `end_ts` between trading cutoff and earliest resolution under an EOA authority — solved by ClearLine's 2-PDA Rust controller below.
 
-4. **Local WebCrypto `Ed25519` Devnet Burner (`src/ui.mjs`, `src/solana-tx.mjs`)**
-   - Generates a browser-local `Ed25519` Devnet keypair (private key never leaves browser).
-   - Verifies raw compiled Solana Legacy Message bytes locally before signing (program allowlist, exactly 1 `GV1FMGHR::swap` instruction, validated ComputeBudget & idempotent ATA instructions, exact market PDA, mint, direction, `amount_in`, `min_output`).
-   - Supports 1-click Devnet funding (`POST /api/faucet` with automatic fallback to ClearLine's Devnet Practice Reserve when PREDICT's faucet hits its 24h `429` cap) and 1-click deliberate on-chain `6007` rejection testing.
-
-5. **On-Chain 2-PDA Timelock & Exact-Candle Resolution Controller (`programs/clearline-timelock/src/lib.rs`)**
-   - Solves native `pm-AMM`'s shared `end_ts` limitation where trading cutoff and earliest resolution share one timestamp under a human EOA authority.
-   - Splits each locked market into a program-owned `controller_state` PDA (locking `trading_cutoff_ts`, `resolve_after_ts > trading_cutoff_ts`, `expected_candle_open_ms`, `strike_e6`, and `resolver`) and a 0-byte System-Program-owned `market_authority` PDA that funds & CPIs `GV1FMGHR::initialize_market` (sweeping unused lamports back to payer) so **`Market.authority == market_authority` PDA**.
-   - Verified on Solana Devnet (`proof/controller.json`, Program ID `F6CdihiiNohTXCND5sP7EAtygYBiHzxG621A569VZcGs`):
-     1. `create_locked_market` (`29xYyyZZ…`): `Market.authority == PDA`, measured net rent `28,561,725` lamports + liquidity + swaps.
-     2. `ResolutionTooEarly (6102)` (`2VwfGQXa…`): blocked inside `end_ts < Clock.now < resolve_after_ts`.
-     3. Direct Human EOA Bypass Blocked (`5imJS1D7…`): native `GV1FMGHR` rejects direct EOA with `Unauthorized (6008)`.
-     4. `WrongCandleWindow (6103)` (`47RsLugZ…`): rejects wrong `candle_open_ms`.
-     5. Valid `resolve_locked_market` CPI (`5euiRpBy…`) + QA `claimWinnings` (`3JPZJMxf…`, `+9.983588 mUSDC`).
-   - **Trust Disclosure:** Devnet prototype upgrade authority is held by deployer `34juMm…FeWs`; resolver reports Phoenix REST `markClose` off-chain, while timelock, exact candle-open timestamp equality, PDA ownership, authorized resolver, and `mark_close_e6 >= strike_e6` strike math are enforced on-chain by BPF bytecode.
+4. **On-Chain 2-PDA Timelock & Exact-Candle Controller (`programs/clearline-timelock/src/lib.rs`)**
+   - Deployed on Solana Devnet (`F6CdihiiNohTXCND5sP7EAtygYBiHzxG621A569VZcGs`) with 2 PDAs (`controller_state` + 0-byte System-owned `market_authority` PDA so `Market.authority == PDA`), enforcing `resolve_after_ts > trading_cutoff_ts`, exact `candle_open_ms == expected_candle_open_ms`, authorized resolver, and on-chain `mark_close_e6 >= strike_e6`.
+   - Verified on Devnet (`proof/controller.json`) with 6 on-chain receipts: `create_locked_market` (`29xYyyZZ…`), QA swap (`2YtuBz77…`), `ResolutionTooEarly 6102` (`2VwfGQXa…`), direct EOA `Unauthorized 6008` (`5imJS1D7…`), `WrongCandleWindow 6103` (`47RsLugZ…`), and CPI `resolve` (`5euiRpBy…`) + `+9.983588 mUSDC` `claimWinnings` (`3JPZJMxf…`).
 
 ---
 
@@ -56,13 +47,15 @@ npm test
 npm run verify:submission -- --url "https://clearline-solana.tranduybaocloud2026.workers.dev" --manifest proof/submission.json
 ```
 
-`verify:submission` independently verifies live Worker endpoints, live Phoenix L2/trader slots, RPC proxy security allowlist, unsigned swap byte verification, live Devnet `Market` account decoding (`GV1FMGHR…`), Practice Market open status past Dec 15, and every Short Lifecycle Devnet transaction (`swap`, `6007` rejection with `0` delta, `resolve`, and positive `mUSDC` `claimWinnings`).
+`verify:submission` independently verifies live Worker endpoints, strict `400` validation (`strike=350`, `minExp=NaN`, empty/invalid wallet, invalid swap enums/bounds), full-instruction RPC relay blocking, Mode 1 live Mainnet 5-strike `SOL` ladder + Mainnet USDC swap build & simulation, Mode 2 live Phoenix `AVGO` active decision (`status=OK`) & closed-wallet stop, Practice Market open status past Dec 15, all Short Lifecycle Devnet receipts, Browser E2E receipts, and all Gate 2 2-PDA Timelock Controller proofs (`6102`/`6008`/`6103`/inner CPI/claim).
 
 ---
 
 ## Honest Disclosures
 
-- **Units & Cluster Separation:** Phoenix perpetuals P&L is Mainnet USD (read-only); PREDICT `pm-AMM` quotes and swaps execute on **Solana Devnet** using test `mUSDC` (`3WQ8hCqT…`) as a 1:1 practice numeraire for pre-trade decision modeling — **not** a live Mainnet cash hedge.
-- **Liquidation Boundary:** Binary Cover settles strictly after the committed Phoenix `markClose` candle (`isFinal: true`) and does **not** prevent Phoenix margin liquidation on intraday spikes.
-- **Internal QA Labeling:** Seed liquidity and Short Lifecycle receipts (`proof/lifecycle.json`) are explicitly labeled internal QA from dedicated Devnet signers separate from external testers.
-- **Zero Paid Spend:** Built and operated strictly on `$0` out-of-pocket spend using read-only Mainnet REST, Solana Devnet test tokens, and free tiers.
+- **Units & Cluster Separation:** Mode 1 (`SOL` Mainnet Ladder) uses live Phoenix Mainnet USD and live Solana Mainnet USDC (`EPjFWdd5…`); Mode 2 (`AVGO` Devnet) uses Mainnet read-only perp USD and Devnet test `mUSDC` (`3WQ8hCqT…`) as a 1:1 practice numeraire — not a live Mainnet cash hedge.
+- **Authority & Settlement Scope:**
+  - Mode 1 Mainnet `SOL` pools (`5tiDSgjj…`) are official PREDICT Mainnet pools settled off-chain by PREDICT's authority without an integrated on-chain oracle.
+  - Mode 2 Devnet `AVGO Earnings` (`Fe21hkTB…`) and `AVGO Practice` (`7pPVTjqV…`) were initialized pre-Gate-2 under EOA `34juMm…`; the 2-PDA Timelock Controller (`F6Cdihii…`) is proven on locked market `Fmm3ehUq…` (with Devnet prototype upgrade authority held by `34juMm…` and off-chain Phoenix candle submission by the authorized resolver).
+- **Liquidation Boundary:** Binary Cover settles strictly at market resolution and can pay `$0` on touch-and-revert spikes; it does **not** prevent Phoenix margin liquidation.
+- **Internal QA Labeling & Zero Paid Spend:** Built and operated strictly on `$0` out-of-pocket spend; all seed, Short Lifecycle, Browser E2E, and Controller receipts are explicitly labeled internal QA separately from external user runs.

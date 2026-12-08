@@ -17,8 +17,11 @@ import {
 } from "../src/pm-amm-core.mjs";
 import {
   buildScenarioGrid,
+  doesCoverTrigger,
   evaluateDecision,
+  evaluateLadderDecision,
   parsePhoenixAvgoTrader,
+  parsePhoenixTrader,
   walkOrderbookTrim,
 } from "../src/decision-engine.mjs";
 
@@ -350,4 +353,91 @@ test("Codex Audit #1 regressions: 429-byte Market decode, 32-char zero pubkey, s
   const st1 = marketState(pool, nowTs);
   const st2 = marketState(st1, nowTs);
   assert.deepEqual(st2, st1);
+});
+
+test("Audit #4 regressions: strict gt (>) SOL above $K rule, invalid NaN/sub guards, and 5-strike Mainnet SOL ladder selector", () => {
+  // 1. Strict > rule ("SOL above $60")
+  assert.equal(doesCoverTrigger({ ST: 60.0, strike: 60, coverSide: "YES", comparison: "gt" }), false);
+  assert.equal(doesCoverTrigger({ ST: 60.01, strike: 60, coverSide: "YES", comparison: "gt" }), true);
+  assert.equal(doesCoverTrigger({ ST: 60.0, strike: 60, coverSide: "NO", comparison: "gt" }), true);
+  assert.equal(doesCoverTrigger({ ST: 60.01, strike: 60, coverSide: "NO", comparison: "gt" }), false);
+
+  const gtGridLong = buildScenarioGrid({ S0: 60.31, strike: 55, side: "LONG", tickSizeUsd: 0.01, comparison: "gt" });
+  assert.equal(gtGridLong.find((s) => s.id === "pin_risk").price, 55.01);
+  assert.equal(gtGridLong.find((s) => s.id === "payout_boundary").price, 55.0);
+  assert.match(gtGridLong.find((s) => s.id === "touch_and_revert").note, /^Drops to /);
+
+  // 2. Non-numeric subaccount throws instead of returning NaN
+  const avgoConfig = step0.phoenixAvgo.config;
+  assert.throws(() => parsePhoenixTrader({ authority: "abc", snapshot: { subaccounts: [] } }, avgoConfig, "abc", "AVGO"), /Invalid subaccount index/);
+
+  // 3. Invalid NaN minExposureRatio or non-positive strike throws in evaluateDecision
+  const nowTs = 1796706000;
+  const pool = makePoolSnapshot({ nowTs, endTs: nowTs + 86400, depositUsdc: 5, priceYes: 0.47 });
+  const solOb = { slot: 1, symbol: "SOL", bids: [[60.31, 19], [60.30, 50]], asks: [[60.32, 135]] };
+  const solTrader = {
+    symbol: "SOL",
+    authority: "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm",
+    slot: 1,
+    baseLotsDecimals: 2,
+    baseTakerFee: 0.00035,
+    feeDisclosure: "Base 3.5 bps.",
+    activePosition: { derivedMarkUsd: 60.31, liquidationPriceUsd: null, liquidationStatus: "UNKNOWN_CROSS_MARGIN" },
+    side: "LONG",
+    basePositionLots: 2,
+    qtyBase: 0.02,
+    qtyAvgo: 0.02,
+    subaccountIndex: 0,
+  };
+  assert.throws(
+    () => evaluateDecision({ trader: solTrader, orderbook: solOb, pmMarket: pool, nowTs, strike: 60, maxAcceptableLossUsd: 0.1, minExposureRatio: NaN }),
+    /Invalid minExposureRatio/,
+  );
+  assert.throws(
+    () => evaluateDecision({ trader: solTrader, orderbook: solOb, pmMarket: pool, nowTs, strike: -100, maxAcceptableLossUsd: 0.1, minExposureRatio: 0.6 }),
+    /Invalid strike/,
+  );
+
+  // 4. 5-Strike SOL Mainnet Ladder evaluates all 5 pools, picks 1 optimal strike, and gives explicit reasons for all 5
+  const ladderSpecs = [
+    { key: "sol_50", strikeUsd: 50, priceYes: 0.83, pda: "BVqzEraKMua8pgZd6N5GyaKEfu7cYPmM3hZ3Y9rpgWrf" },
+    { key: "sol_55", strikeUsd: 55, priceYes: 0.66, pda: "Dvjv35BJP9eW7yiP9jpUstHkBkmXguAkos2tPkWbua1M" },
+    { key: "sol_60", strikeUsd: 60, priceYes: 0.47, pda: "BcAXYCYHEFfCDRkgSEXcSCvuD63bgMhgH9r1CC1fDgeq" },
+    { key: "sol_65", strikeUsd: 65, priceYes: 0.30, pda: "6nDYnfjqiLCUYXxrK1Cd8qX2Ed9aFurV9zWw6NkjTP7j" },
+    { key: "sol_70", strikeUsd: 70, priceYes: 0.18, pda: "2hfWx3uYkDnPuWjwNuk4vG38ggoS2HzanS8YnPRqiKZj" },
+  ].map((s) => {
+    const raw = makePoolSnapshot({ nowTs, endTs: nowTs + 6 * 86400, depositUsdc: 5, priceYes: s.priceYes });
+    const st = marketState(raw, nowTs);
+    return {
+      key: s.key,
+      marketPda: s.pda,
+      name: `SOL above $${s.strikeUsd} at 20:00 UTC on 15 Dec 2026?`,
+      strikeUsd: s.strikeUsd,
+      comparison: "gt",
+      authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+      spotPriceYes: st.priceYes,
+      spotPriceNo: st.priceNo,
+      lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
+      vaultUsdcUi: 5,
+      tradable: true,
+      liveStatus: "OPEN_TRADABLE",
+      _state: st,
+    };
+  });
+
+  const ladderRes = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 0.12,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  assert.equal(ladderRes.decision.status, "OK");
+  assert.equal(ladderRes.decision.unitCluster, "mainnet-beta");
+  assert.equal(ladderRes.decision.coverUnit, "USDC");
+  assert.equal(ladderRes.decision.ladderComparison.length, 5);
+  assert.equal(ladderRes.decision.ladderComparison.filter((r) => r.selected).length, 1);
+  assert.ok(ladderRes.decision.ladderComparison.every((r) => typeof r.reason === "string" && r.reason.length > 10));
 });

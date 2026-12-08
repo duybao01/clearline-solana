@@ -6,7 +6,15 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { decodeBase64, decodeMarketAccount, marketState, PM_AMM_PROGRAM_ID, MUSDC_MINT } from "../src/pm-amm-core.mjs";
+import {
+  decodeBase64,
+  decodeMarketAccount,
+  marketState,
+  PM_AMM_PROGRAM_ID,
+  MUSDC_MINT,
+  MAINNET_USDC_MINT,
+  MAINNET_SOL_LADDER_POOLS,
+} from "../src/pm-amm-core.mjs";
 import { verifySwapMessageBytes } from "../src/solana-tx.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -110,40 +118,108 @@ async function main() {
     `PDA=${pract?.marketPda}, endIso=${pract?.endIso}, L_eff=${pract?.lEffUi}, YES=$${pract?.spotPriceYes}`,
   );
 
-  // 2. Live Phoenix Decision (Active + Closed 0-position stop)
-  const [decActiveRes, decClosedRes] = await Promise.all([
-    fetch(`${targetUrl}/api/decision?wallet=DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm`),
-    fetch(`${targetUrl}/api/decision?wallet=9neW5s72WUe4CvJH48eiB6FSwnJihFXJcvoH5inXjAxf`),
+  // 2. Live Phoenix Decision (Active auto-pick + Closed 0-position stop + Mainnet SOL 5-Strike Ladder)
+  const [decActiveRes, decClosedRes, decSolRes] = await Promise.all([
+    fetch(`${targetUrl}/api/decision?asset=AVGO`),
+    fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=9neW5s72WUe4CvJH48eiB6FSwnJihFXJcvoH5inXjAxf`),
+    fetch(`${targetUrl}/api/decision?asset=SOL`),
   ]);
   const decActive = await decActiveRes.json();
   const decClosed = await decClosedRes.json();
+  const decSol = await decSolRes.json();
   record(
-    "Live Phoenix L2 + Trader Decision",
-    decActiveRes.ok && decActive.snapshots?.phoenixOrderbook?.slot > 0 && decActive.snapshots?.phoenixTrader?.slot > 0 && decActive.decision?.verdict,
-    `L2 slot=${decActive.snapshots?.phoenixOrderbook?.slot}, trader slot=${decActive.snapshots?.phoenixTrader?.slot}, side=${decActive.decision?.trader?.side}, verdict=${decActive.decision?.verdict}`,
+    "Live Phoenix AVGO L2 + Active Trader Decision (Strict status=OK)",
+    decActiveRes.ok &&
+      decActive.snapshots?.phoenixOrderbook?.slot > 0 &&
+      decActive.snapshots?.phoenixTrader?.slot > 0 &&
+      decActive.decision?.status === "OK" &&
+      decActive.decision?.verdict &&
+      decActive.decision?.verdict !== "NO_RECOMMENDATION",
+    `L2 slot=${decActive.snapshots?.phoenixOrderbook?.slot}, wallet=${decActive.snapshots?.phoenixTrader?.wallet?.slice(0, 8)}…, side=${decActive.decision?.trader?.side}, status=${decActive.decision?.status}, verdict=${decActive.decision?.verdict}`,
   );
   record(
     "Zero-Position Wallet Stops Recommendations",
     decClosedRes.ok && decClosed.decision?.status === "NO_ACTIVE_POSITION" && decClosed.decision?.verdict === "NO_RECOMMENDATION",
     `status=${decClosed.decision?.status}, verdict=${decClosed.decision?.verdict}`,
   );
+  record(
+    "Mode 1: Live Mainnet SOL 5-Strike Ladder (Real USDC EPjFWdd5…)",
+    decSolRes.ok &&
+      decSol.asset === "SOL" &&
+      decSol.cluster === "mainnet-beta" &&
+      decSol.decision?.status === "OK" &&
+      decSol.decision?.unitCluster === "mainnet-beta" &&
+      Array.isArray(decSol.decision?.ladderComparison) &&
+      decSol.decision.ladderComparison.length === 5 &&
+      decSol.selectedMarket?.collateralMint === MAINNET_USDC_MINT,
+    `slot=${decSol.snapshots?.mainnetPmAmm?.slot}, strikes=5, bestStrike=$${decSol.decision?.autoBestStrikeUsd}, verdict=${decSol.decision?.verdict}`,
+  );
 
-  // 3. RPC Proxy Security Allowlist + Fresh Unsigned Swap Preparation Verification
-  const badRpcRes = await fetch(`${targetUrl}/api/rpc/devnet`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: [PM_AMM_PROGRAM_ID] }),
-  });
-  record("Devnet RPC Proxy Blocks Non-Allowlisted Method", badRpcRes.status === 403, `getProgramAccounts -> HTTP ${badRpcRes.status}`);
+  // 2b. Strict Validation & Anti-Silent-Fallback Regression Checks (all must return HTTP 400, zero HTTP 500)
+  const [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, badSwapEnumRes, tinySwapRes, nanSlipRes] = await Promise.all([
+    fetch(`${targetUrl}/api/decision?asset=AVGO&strike=350`),
+    fetch(`${targetUrl}/api/decision?asset=AVGO&minExp=NaN`),
+    fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=`),
+    fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=not-a-pubkey`),
+    fetch(`${targetUrl}/api/swap/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs", marketKey: "oops", direction: "oops", amountInUsdc: 2, slippageBps: 100 }),
+    }),
+    fetch(`${targetUrl}/api/swap/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs", marketKey: "practice", direction: "usdcToYes", amountInUsdc: 0.0000001, slippageBps: 100 }),
+    }),
+    fetch(`${targetUrl}/api/swap/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signer: "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs", marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: "NaN" }),
+    }),
+  ]);
+  const all400 = [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, badSwapEnumRes, tinySwapRes, nanSlipRes].every((r) => r.status === 400);
+  record(
+    "Strict 400 Validation (Strike Lock, minExp=NaN, Empty/Bad Wallet, Swap Enums/Bounds)",
+    all400,
+    `statuses=[strike350:${badStrikeRes.status}, minExpNaN:${nanMinExpRes.status}, emptyWal:${emptyWalRes.status}, badWal:${badWalRes.status}, badEnum:${badSwapEnumRes.status}, tinyAmt:${tinySwapRes.status}, nanSlip:${nanSlipRes.status}]`,
+  );
+
+  // 3. RPC Proxy Security Allowlist + Full-Instruction Relay Block + Fresh Devnet & Mainnet Swap Preparation/Simulation
+  const [badRpcRes, badRelayRes] = await Promise.all([
+    fetch(`${targetUrl}/api/rpc/devnet`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: [PM_AMM_PROGRAM_ID] }),
+    }),
+    fetch(`${targetUrl}/api/rpc/devnet`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: ["AAAA", { encoding: "base64" }] }),
+    }),
+  ]);
+  record(
+    "RPC Proxy Blocks Non-Allowlisted Method & Unverified sendTransaction",
+    badRpcRes.status === 403 && badRelayRes.status === 403,
+    `getProgramAccounts -> HTTP ${badRpcRes.status}, arbitrary sendTransaction -> HTTP ${badRelayRes.status}`,
+  );
 
   const dummySigner = "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs";
-  const prepRes = await fetch(`${targetUrl}/api/swap/prepare`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ signer: dummySigner, marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100, mode: "normal" }),
-  });
+  const [prepRes, mnPrepRes] = await Promise.all([
+    fetch(`${targetUrl}/api/swap/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cluster: "devnet", signer: dummySigner, marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100, mode: "normal" }),
+    }),
+    fetch(`${targetUrl}/api/swap/prepare`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cluster: "mainnet-beta", signer: dummySigner, marketPda: MAINNET_SOL_LADDER_POOLS[2].marketPda, direction: "usdcToNo", amountInUsdc: 0.5, slippageBps: 100 }),
+    }),
+  ]);
   const prep = await prepRes.json();
+  const mnPrep = await mnPrepRes.json();
   let verifiedMsg = null;
+  let verifiedMnMsg = null;
   if (prepRes.ok && prep.messageBase64) {
     verifiedMsg = verifySwapMessageBytes(decodeBase64(prep.messageBase64), {
       signer: dummySigner,
@@ -153,10 +229,33 @@ async function main() {
       minOutputRaw: prep.preSignCard.minOutputRaw,
     });
   }
+  if (mnPrepRes.ok && mnPrep.messageBase64) {
+    verifiedMnMsg = verifySwapMessageBytes(decodeBase64(mnPrep.messageBase64), {
+      signer: dummySigner,
+      market: mnPrep.preSignCard.marketPda,
+      collateralMint: MAINNET_USDC_MINT,
+      amountInRaw: mnPrep.preSignCard.amountInRaw,
+      minOutputRaw: mnPrep.preSignCard.minOutputRaw,
+    });
+  }
+  let mnSimOk = false;
+  let mnSimSlot = null;
+  if (verifiedMnMsg) {
+    const simRes = await fetch(`${targetUrl}/api/swap/simulate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: mnPrep.messageBase64 }),
+    });
+    const simJson = await simRes.json();
+    mnSimOk = simRes.ok && simJson.ok === true && simJson.simulationOnly === true && simJson.slot > 0;
+    mnSimSlot = simJson.slot;
+  }
   record(
-    "Fresh Unsigned Swap Build + Local Byte Verification",
-    Boolean(verifiedMsg),
-    verifiedMsg ? `market=${verifiedMsg.market.slice(0, 10)}…, amtIn=${verifiedMsg.amountInRaw}, minOut=${verifiedMsg.minOutputRaw}` : JSON.stringify(prep),
+    "Fresh Unsigned Swap Build (Devnet + Mainnet USDC) & Local Byte Verification",
+    Boolean(verifiedMsg && verifiedMnMsg && mnSimOk),
+    verifiedMsg && verifiedMnMsg
+      ? `devnet=${verifiedMsg.market.slice(0, 8)}…(amt=${verifiedMsg.amountInRaw}), mainnet=${verifiedMnMsg.market.slice(0, 8)}…(mint=EPjFWdd5…, simSlot=${mnSimSlot})`
+      : JSON.stringify({ prep, mnPrep }),
   );
 
   // 4. Independent Solana Devnet RPC Verification of Markets + Short Lifecycle Receipts

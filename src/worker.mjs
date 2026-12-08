@@ -1,32 +1,49 @@
 /**
- * ClearLine Cloudflare Worker Backend
+ * ClearLine Cloudflare Worker Backend (Dual-Mode: Solana Mainnet SOL 5-Strike Ladder + Devnet AVGO Sandbox)
  * Routes:
- *   GET  /                 - AVGO Catalyst Decision & Execution Desk UI
- *   GET  /proof            - Live RPC-checked Proof & Verification Page
- *   GET  /health           - Service & config healthcheck
- *   GET  /api/markets      - Live Devnet RPC decode of Earnings, Practice, and Short Lifecycle markets
- *   GET  /api/decision     - Live Phoenix Mainnet + Devnet pm-AMM decision JSON (same schema as UI + download)
- *   GET  /api/proof.json   - Canonical machine-readable submission manifest
- *   POST /api/faucet       - PREDICT Devnet mUSDC faucet + strictly capped micro-SOL gas drip when sol=0
- *   POST /api/swap/prepare - Fresh live-quoted unsigned GV1FMGHR::swap transaction + pre-sign card
- *   POST /api/rpc/devnet   - Strictly allowlisted Devnet JSON-RPC proxy (never leaks RPC keys)
+ *   GET  /                  - Dual-Mode Catalyst Decision & Execution Desk UI
+ *   GET  /proof             - Live RPC-checked Proof & Verification Page (Mainnet SOL + Devnet AVGO/Controller)
+ *   GET  /favicon.ico       - Inline SVG favicon (zero 404)
+ *   GET  /health            - Service & config healthcheck
+ *   GET  /api/markets       - Live RPC decode of Devnet AVGO markets + Mainnet 5-Strike SOL Ladder
+ *   GET  /api/decision      - Live Phoenix Mainnet + PREDICT pm-AMM decision JSON (strict 400 validation)
+ *   GET  /api/proof.json    - Canonical machine-readable submission manifest + live Mainnet/Devnet RPC checks
+ *   POST /api/faucet        - Devnet-only PREDICT mUSDC faucet + Reserve top-up (0.007 SOL for fresh burner ATAs)
+ *   POST /api/swap/prepare  - Fresh cluster-isolated unsigned GV1FMGHR::swap TX + pre-sign card (zero silent fallbacks)
+ *   POST /api/swap/simulate - Dry-run RPC simulateTransaction (sigVerify=false) for unsigned swap TX
+ *   POST /api/rpc/devnet    - Strictly allowlisted Devnet RPC proxy with full-instruction sendTransaction verification
+ *   POST /api/rpc/mainnet   - Strictly allowlisted Mainnet RPC proxy with full-instruction sendTransaction verification
  */
 
-import { fetchAvgoCandles, fetchAvgoConfig, fetchAvgoOrderbook, fetchPhoenixTrader } from "./phoenix.mjs";
 import {
+  HttpError,
+  fetchMarketCandles,
+  fetchMarketConfig,
+  fetchMarketOrderbook,
+  fetchPhoenixTrader,
+} from "./phoenix.mjs";
+import {
+  MAINNET_SOL_LADDER_POOLS,
+  MAINNET_USDC_MINT,
   MUSDC_MINT,
   PM_AMM_PROGRAM_ID,
   buildPmAmmSizeCurve,
+  decodeBase64,
   decodeMarketAccount,
   marketState,
   quoteSwap,
 } from "./pm-amm-core.mjs";
-import { evaluateDecision, parsePhoenixAvgoTrader } from "./decision-engine.mjs";
-import { buildSignedPracticeFaucetTx, buildUnsignedSwapTx } from "./solana-tx.mjs";
+import { evaluateDecision, evaluateLadderDecision, parsePhoenixTrader } from "./decision-engine.mjs";
+import {
+  buildSignedPracticeFaucetTx,
+  buildUnsignedSwapTx,
+  verifySwapMessageBytes,
+  verifyWireTransactionForRelay,
+} from "./solana-tx.mjs";
 import { PROOF_MANIFEST } from "./proof-data.mjs";
-import { renderDeskPage, renderProofPage } from "./ui.mjs";
+import { renderDeskPage, renderNotFoundPage, renderProofPage } from "./ui.mjs";
 
-const ALLOWED_DEVNET_RPC_METHODS = new Set([
+const ALLOWED_RPC_METHODS = new Set([
   "getBalance",
   "getTokenAccountsByOwner",
   "getSignatureStatuses",
@@ -38,14 +55,29 @@ const ALLOWED_DEVNET_RPC_METHODS = new Set([
   "getAccountInfo",
 ]);
 
-const GAS_DRIP_LAMPORTS = 4_000_000; // 0.004 SOL (ATA rent + several swaps)
-const MIN_SOL_SKIP_DRIP = 3_000_000; // skip SOL top-up if wallet already >= 0.003 SOL
-const RESERVE_MUSDC_DRIP_RAW = 15_000_000n; // 15 Devnet test mUSDC when PREDICT faucet hits 24h cap
-const MIN_MUSDC_SKIP_DRIP = 10_000_000n; // skip mUSDC top-up if wallet already >= 10 mUSDC
+const B58_PK = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const B58_SIG = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
+
+// Raised to 0.007 SOL so a brand-new 0-SOL fresh burner easily covers userYes + userNo ATA rent (0.00408 SOL) + tx fees
+const GAS_DRIP_LAMPORTS = 7_000_000;
+const MIN_SOL_SKIP_DRIP = 4_500_000;
+const RESERVE_MUSDC_DRIP_RAW = 15_000_000n;
+const MIN_MUSDC_SKIP_DRIP = 10_000_000n;
 const DRIP_WALLET_COOLDOWN_MS = 60 * 60 * 1000;
 const DRIP_IP_COOLDOWN_MS = 10 * 60 * 1000;
 const dripWalletHistory = new Map();
 const dripIpHistory = new Map();
+
+const MAINNET_LADDER_CACHE_TTL_MS = 10_000;
+let mainnetLadderCache = null;
+
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#0284c7"/></linearGradient></defs><rect width="36" height="36" rx="9" fill="url(#g)"/><text x="18" y="23.5" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="16" fill="#04101c">CL</text></svg>`;
+
+function resolveCommitSha(env) {
+  return (env?.BUILD_COMMIT_SHA && /^[0-9a-f]{7,40}$/i.test(env.BUILD_COMMIT_SHA.trim()))
+    ? env.BUILD_COMMIT_SHA.trim()
+    : PROOF_MANIFEST.commitSha;
+}
 
 function sanitizeError(err) {
   return String(err?.message || err || "Unknown error")
@@ -76,16 +108,23 @@ function htmlResponse(html, status = 200) {
   });
 }
 
-function getDevnetRpcCandidates(env) {
+function getRpcCandidates(env, cluster = "devnet") {
   const urls = [];
-  if (env?.HELIUS_DEVNET_RPC) urls.push(env.HELIUS_DEVNET_RPC);
-  urls.push(env?.SOLANA_DEVNET_FALLBACK_RPC || "https://api.devnet.solana.com");
-  return [...new Set(urls)];
+  if (cluster === "mainnet-beta") {
+    if (env?.HELIUS_MAINNET_RPC) urls.push(env.HELIUS_MAINNET_RPC);
+    urls.push("https://api.mainnet-beta.solana.com");
+    if (env?.SOLANA_MAINNET_FALLBACK_RPC) urls.push(env.SOLANA_MAINNET_FALLBACK_RPC);
+  } else {
+    if (env?.HELIUS_DEVNET_RPC) urls.push(env.HELIUS_DEVNET_RPC);
+    urls.push(env?.SOLANA_DEVNET_FALLBACK_RPC || "https://api.devnet.solana.com");
+  }
+  return [...new Set(urls.filter(Boolean))];
 }
 
-async function devnetRpcRaw(env, method, params) {
-  const candidates = getDevnetRpcCandidates(env);
+async function clusterRpcRaw(env, cluster, method, params) {
+  const candidates = getRpcCandidates(env, cluster);
   let lastErr = null;
+  let saw429 = false;
   for (const url of candidates) {
     try {
       const res = await fetch(url, {
@@ -94,40 +133,65 @@ async function devnetRpcRaw(env, method, params) {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
         signal: AbortSignal.timeout(12_000),
       });
-      if (res.status === 429 || res.status >= 500) {
-        lastErr = new Error(`Devnet RPC HTTP ${res.status}`);
+      if (res.status === 429) {
+        saw429 = true;
+        lastErr = new HttpError(429, `${cluster} RPC rate-limited (HTTP 429)`, {
+          upstream: `${cluster}_rpc`,
+          retryAfterSeconds: Number(res.headers.get("Retry-After")) || 10,
+        });
+        continue;
+      }
+      if (res.status >= 500) {
+        lastErr = new HttpError(502, `${cluster} RPC HTTP ${res.status}`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
         continue;
       }
       const body = await res.json();
+      if (body?.error?.code === 429 || String(body?.error?.message || "").toLowerCase().includes("too many requests")) {
+        saw429 = true;
+        lastErr = new HttpError(429, `${cluster} RPC rate-limited`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 10 });
+        continue;
+      }
       return body;
     } catch (err) {
       lastErr = err;
     }
   }
-  throw lastErr || new Error("All Devnet RPC endpoints unavailable");
+  if (saw429 && lastErr instanceof HttpError) throw lastErr;
+  throw lastErr || new HttpError(503, `All ${cluster} RPC endpoints unavailable`, { retryAfterSeconds: 10 });
 }
 
-async function devnetRpc(env, method, params) {
-  const body = await devnetRpcRaw(env, method, params);
-  if (body.error) {
-    throw new Error(`Devnet RPC error ${body.error.code ?? ""}: ${body.error.message ?? JSON.stringify(body.error)}`);
+async function clusterRpc(env, cluster, method, params) {
+  const body = await clusterRpcRaw(env, cluster, method, params);
+  if (body?.error) {
+    throw new HttpError(502, `${cluster} RPC error ${body.error.code ?? ""}: ${body.error.message ?? JSON.stringify(body.error)}`);
   }
   return body.result;
 }
 
-async function fetchLiveChainClock(env) {
-  const slot = await devnetRpc(env, "getSlot", [{ commitment: "confirmed" }]);
+const devnetRpc = (env, method, params) => clusterRpc(env, "devnet", method, params);
+const mainnetRpc = (env, method, params) => clusterRpc(env, "mainnet-beta", method, params);
+
+async function fetchLiveChainClock(env, cluster = "devnet") {
+  const slot = await clusterRpc(env, cluster, "getSlot", [{ commitment: "confirmed" }]);
   let blockTime = null;
   try {
-    blockTime = await devnetRpc(env, "getBlockTime", [slot]);
+    blockTime = await clusterRpc(env, cluster, "getBlockTime", [slot]);
   } catch {
     blockTime = null;
   }
   return {
     slot,
     nowTs: typeof blockTime === "number" && blockTime > 0 ? blockTime : Math.floor(Date.now() / 1000),
-    timeSource: typeof blockTime === "number" && blockTime > 0 ? "devnet_block_time" : "edge_clock_fallback",
+    timeSource: typeof blockTime === "number" && blockTime > 0 ? `${cluster}_block_time` : "edge_clock_fallback",
   };
+}
+
+function getAllowlistedMarketsForCluster(cluster) {
+  if (cluster === "mainnet-beta") {
+    return MAINNET_SOL_LADDER_POOLS.map((p) => p.marketPda);
+  }
+  const mkts = PROOF_MANIFEST.markets || {};
+  return [mkts.avgoEarnings?.marketPda, mkts.avgoPractice?.marketPda].filter(Boolean);
 }
 
 async function loadLiveMarkets(env) {
@@ -136,21 +200,15 @@ async function loadLiveMarkets(env) {
   const ctrl = PROOF_MANIFEST.timelockController || null;
 
   const entries = [];
-  if (mkts.avgoEarnings?.marketPda) {
-    entries.push({ key: "earnings", meta: mkts.avgoEarnings });
-  }
-  if (mkts.avgoPractice?.marketPda) {
-    entries.push({ key: "practice", meta: mkts.avgoPractice });
-  }
+  if (mkts.avgoEarnings?.marketPda) entries.push({ key: "earnings", meta: mkts.avgoEarnings });
+  if (mkts.avgoPractice?.marketPda) entries.push({ key: "practice", meta: mkts.avgoPractice });
   if (lc?.market?.marketPda) {
     entries.push({ key: "shortLifecycle", meta: { ...lc.market, role: "short_lifecycle_proof", resolutionContract: lc.resolutionRule } });
   }
-  if (ctrl?.lockedMarket?.marketPda) {
-    entries.push({ key: "controllerLocked", meta: ctrl.lockedMarket });
-  }
+  if (ctrl?.lockedMarket?.marketPda) entries.push({ key: "controllerLocked", meta: ctrl.lockedMarket });
 
   const [clock, accountsRes] = await Promise.all([
-    fetchLiveChainClock(env),
+    fetchLiveChainClock(env, "devnet"),
     entries.length
       ? devnetRpc(env, "getMultipleAccounts", [entries.map((e) => e.meta.marketPda), { encoding: "base64", commitment: "confirmed" }])
       : Promise.resolve({ context: { slot: 0 }, value: [] }),
@@ -161,7 +219,7 @@ async function loadLiveMarkets(env) {
     const { key, meta } = entries[i];
     const acct = accountsRes?.value?.[i];
     if (!acct?.data?.[0]) {
-      result[key] = { ...meta, liveStatus: "NOT_FOUND_ON_RPC", decoded: null, state: null };
+      result[key] = { ...meta, cluster: "devnet", liveStatus: "NOT_FOUND_ON_RPC", decoded: null, state: null };
       continue;
     }
     const decoded = decodeMarketAccount(acct.data[0]);
@@ -169,12 +227,18 @@ async function loadLiveMarkets(env) {
     const tradable = !st.resolved && !st.expired && st.lEff > 0;
     const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [1, 10, 50], clock.nowTs, 100);
     const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [1, 10, 50], clock.nowTs, 100);
+    const authorityType =
+      ctrl?.lockedMarket?.marketAuthorityPda && decoded.authority === ctrl.lockedMarket.marketAuthorityPda
+        ? "2-PDA Timelock Controller"
+        : "EOA Authority (Pre-Gate-2)";
     result[key] = {
       key,
+      cluster: "devnet",
       role: meta.role,
       name: decoded.name || meta.name,
       marketPda: meta.marketPda,
       authority: decoded.authority,
+      authorityType,
       collateralMint: decoded.collateralMint,
       yesMint: decoded.yesMint,
       noMint: decoded.noMint,
@@ -196,7 +260,6 @@ async function loadLiveMarkets(env) {
       createSignature: meta.createSignature || null,
       curveYes,
       curveNo,
-      // Keep raw numeric state for engine consumption
       _state: st,
       _decoded: {
         authority: decoded.authority,
@@ -221,6 +284,143 @@ async function loadLiveMarkets(env) {
   };
 }
 
+/**
+ * Batch-read all 5 official Solana Mainnet PREDICT SOL Dec 15 pools + their USDC vaults.
+ * Uses a 10s edge cache to prevent Mainnet 429 storms; throws typed 429/503 with snapshot age if upstream fails.
+ */
+async function loadMainnetSolLadder(env, { bypassCache = false } = {}) {
+  const nowMs = Date.now();
+  if (!bypassCache && mainnetLadderCache && nowMs - mainnetLadderCache.fetchedAtMs < MAINNET_LADDER_CACHE_TTL_MS) {
+    return {
+      ...mainnetLadderCache.data,
+      cacheHit: true,
+      ageSeconds: Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000),
+    };
+  }
+
+  try {
+    const pdas = MAINNET_SOL_LADDER_POOLS.map((p) => p.marketPda);
+    const [clock, acctsRes] = await Promise.all([
+      fetchLiveChainClock(env, "mainnet-beta"),
+      mainnetRpc(env, "getMultipleAccounts", [pdas, { encoding: "base64", commitment: "confirmed" }]),
+    ]);
+
+    const decodedList = [];
+    const vaultAddrs = [];
+    for (let i = 0; i < MAINNET_SOL_LADDER_POOLS.length; i++) {
+      const spec = MAINNET_SOL_LADDER_POOLS[i];
+      const acct = acctsRes?.value?.[i];
+      if (!acct?.data?.[0]) {
+        decodedList.push({ spec, decoded: null });
+        continue;
+      }
+      const decoded = decodeMarketAccount(acct.data[0]);
+      decodedList.push({ spec, decoded });
+      vaultAddrs.push(decoded.vault);
+    }
+
+    const vaultsRes = vaultAddrs.length
+      ? await mainnetRpc(env, "getMultipleAccounts", [vaultAddrs, { encoding: "jsonParsed", commitment: "confirmed" }]).catch(() => null)
+      : null;
+
+    const vaultMap = new Map();
+    if (vaultsRes?.value) {
+      for (let i = 0; i < vaultAddrs.length; i++) {
+        const ui = vaultsRes.value[i]?.data?.parsed?.info?.tokenAmount?.uiAmount;
+        vaultMap.set(vaultAddrs[i], Number.isFinite(Number(ui)) ? Math.round(Number(ui) * 1e6) / 1e6 : null);
+      }
+    }
+
+    const pools = [];
+    for (const { spec, decoded } of decodedList) {
+      if (!decoded) {
+        pools.push({
+          ...spec,
+          cluster: "mainnet-beta",
+          role: "mainnet_sol_ladder",
+          liveStatus: "NOT_FOUND_ON_RPC",
+          tradable: false,
+          _state: null,
+          _decoded: null,
+        });
+        continue;
+      }
+      const st = marketState(decoded, clock.nowTs);
+      const tradable = !st.resolved && !st.expired && st.lEff > 0;
+      const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [0.25, 1, 5], clock.nowTs, 100);
+      const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [0.25, 1, 5], clock.nowTs, 100);
+      pools.push({
+        key: spec.key,
+        cluster: "mainnet-beta",
+        role: "mainnet_sol_ladder",
+        symbol: "SOL",
+        strikeUsd: spec.strikeUsd,
+        comparison: spec.comparison,
+        name: decoded.name,
+        marketPda: spec.marketPda,
+        authority: decoded.authority,
+        authorityType: "PREDICT Mainnet Resolver (Off-Chain)",
+        collateralMint: decoded.collateralMint,
+        yesMint: decoded.yesMint,
+        noMint: decoded.noMint,
+        vault: decoded.vault,
+        vaultUsdcUi: vaultMap.get(decoded.vault) ?? null,
+        startTs: decoded.startTs,
+        endTs: decoded.endTs,
+        endIso: new Date(decoded.endTs * 1000).toISOString(),
+        initialPriceBps: decoded.initialPriceBps,
+        resolved: st.resolved,
+        expired: st.expired,
+        winner: st.winner,
+        tradable,
+        secondsLeft: st.secondsLeft,
+        spotPriceYes: Math.round(st.priceYes * 1e6) / 1e6,
+        spotPriceNo: Math.round(st.priceNo * 1e6) / 1e6,
+        lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
+        liveStatus: st.resolved ? `RESOLVED_${(st.winner || "").toUpperCase()}` : st.expired ? "PENDING_RESOLUTION_TRADING_CLOSED" : "OPEN_TRADABLE",
+        settlementNote: spec.settlementNote,
+        resolutionContract: {
+          underlying: "SOL",
+          strikeUsd: spec.strikeUsd,
+          comparison: `YES iff SOL > $${spec.strikeUsd} at 2026-12-15T20:00:00Z, else NO`,
+          resolverAuthority: decoded.authority,
+          oracleNote: spec.settlementNote,
+        },
+        curveYes,
+        curveNo,
+        _state: st,
+        _decoded: {
+          authority: decoded.authority,
+          collateralMint: decoded.collateralMint,
+          yesMint: decoded.yesMint,
+          noMint: decoded.noMint,
+          vault: decoded.vault,
+          name: decoded.name,
+          endTs: decoded.endTs,
+        },
+      });
+    }
+
+    const payload = {
+      capturedAt: new Date().toISOString(),
+      mainnetSlot: acctsRes?.context?.slot ?? clock.slot,
+      chainNowTs: clock.nowTs,
+      timeSource: clock.timeSource,
+      programId: PM_AMM_PROGRAM_ID,
+      collateralMint: MAINNET_USDC_MINT,
+      pools,
+    };
+    mainnetLadderCache = { data: payload, fetchedAtMs: nowMs };
+    return { ...payload, cacheHit: false, ageSeconds: 0 };
+  } catch (err) {
+    const lastAge = mainnetLadderCache ? Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000) : null;
+    if (err instanceof HttpError) {
+      throw new HttpError(err.status, err.message, { ...err.extra, lastSnapshotAgeSeconds: lastAge });
+    }
+    throw new HttpError(503, sanitizeError(err), { upstream: "mainnet_rpc", retryAfterSeconds: 10, lastSnapshotAgeSeconds: lastAge });
+  }
+}
+
 function stripInternal(m) {
   if (!m) return null;
   const copy = { ...m };
@@ -229,46 +429,170 @@ function stripInternal(m) {
   return copy;
 }
 
-async function handleApiDecision(url, env) {
-  const sp = url.searchParams;
-  const wallet = (sp.get("wallet") || "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm").trim();
-  const subParam = sp.get("sub");
-  const marketKey = sp.get("market") === "practice" ? "practice" : "earnings";
-  const slippageBps = Math.max(10, Math.min(2000, Number(sp.get("slippageBps") || 100) || 100));
-  const minExp = Math.max(0, Math.min(1, Number(sp.get("minExp") ?? 0.6)));
-  const funding = Number(sp.get("funding") || 0) || 0;
-  const stressMode = sp.get("stressMode") === "1";
-  const stressQty = stressMode ? Math.max(0.001, Math.min(500, Number(sp.get("stressQty") || 10) || 10)) : null;
-  const stressSide = stressMode && (sp.get("stressSide") === "LONG" || sp.get("stressSide") === "SHORT") ? sp.get("stressSide") : null;
+function parseFiniteParam(sp, name, { min = -Infinity, max = Infinity, integer = false, defaultValue = null } = {}) {
+  if (!sp.has(name)) return defaultValue;
+  const raw = sp.get(name);
+  if (raw === null || raw.trim() === "") return defaultValue;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || (integer && !Number.isInteger(n)) || n < min || n > max) {
+    throw new HttpError(400, `Invalid parameter '${name}': expected ${integer ? "integer" : "finite number"} in [${min}, ${max}]`);
+  }
+  return n;
+}
 
-  const [cfgRes, obRes, traderRes, candlesRes, mktsRes] = await Promise.all([
-    fetchAvgoConfig(60),
-    fetchAvgoOrderbook(10),
-    fetchPhoenixTrader(wallet, 5),
-    fetchAvgoCandles({ timeframe: "1m", includePartial: false, ttlSec: 15 }).catch(() => null),
+/**
+ * When landing on `/` or `/api/decision` without an explicit `?wallet=`, scan the active sample
+ * wallets in parallel and pick the FIRST trader that currently has a non-zero live position on
+ * Phoenix so judges never hit a dead FLAT landing screen.
+ */
+async function resolveLandingWallet(symbol, marketConfig) {
+  const candidates = (PROOF_MANIFEST.sampleWallets || [])
+    .filter((w) => !/closed/i.test(w.label))
+    .map((w) => w.address);
+  if (!candidates.length) candidates.push("DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm");
+
+  const settled = await Promise.allSettled(candidates.map((addr) => fetchPhoenixTrader(addr, 5)));
+  let firstSuccess = null;
+  for (let i = 0; i < candidates.length; i++) {
+    if (settled[i].status !== "fulfilled") continue;
+    const traderRes = settled[i].value;
+    const parsed = parsePhoenixTrader(traderRes.rawTrader, marketConfig, null, symbol);
+    if (!firstSuccess) firstSuccess = { wallet: candidates[i], traderRes, parsed };
+    if (parsed.basePositionLots !== 0) {
+      return { wallet: candidates[i], traderRes, parsed, autoPicked: true };
+    }
+  }
+  if (firstSuccess) return { ...firstSuccess, autoPicked: true };
+  // Propagate the first upstream error (e.g. Phoenix 429) honestly
+  const firstErr = settled.find((s) => s.status === "rejected")?.reason;
+  throw firstErr || new HttpError(503, "Unable to load live Phoenix trader snapshots");
+}
+
+async function handleApiDecision(url, env, { defaultAsset = "AVGO" } = {}) {
+  const sp = url.searchParams;
+
+  // 1. Validate Asset (`SOL` Mainnet Ladder vs `AVGO` Devnet Sandbox)
+  const rawAsset = sp.has("asset") && sp.get("asset").trim() !== "" ? sp.get("asset").trim().toUpperCase() : defaultAsset;
+  if (rawAsset !== "AVGO" && rawAsset !== "SOL") {
+    throw new HttpError(400, `Invalid asset '${rawAsset}'. Supported: SOL, AVGO`);
+  }
+  const asset = rawAsset;
+
+  // 2. Validate Wallet (explicit empty `?wallet=` is 400; omitted `?wallet` auto-picks active landing trader)
+  const hasWalletParam = sp.has("wallet");
+  let explicitWallet = null;
+  if (hasWalletParam) {
+    explicitWallet = sp.get("wallet").trim();
+    if (!explicitWallet) {
+      throw new HttpError(400, "Wallet parameter cannot be empty");
+    }
+    if (!B58_PK.test(explicitWallet)) {
+      throw new HttpError(400, "Invalid Solana wallet address");
+    }
+  }
+
+  // 3. Validate Subaccount
+  let subParam = null;
+  if (sp.has("sub") && sp.get("sub").trim() !== "") {
+    const rawSub = sp.get("sub").trim();
+    if (!/^\d+$/.test(rawSub)) {
+      throw new HttpError(400, "Invalid subaccount index (must be a non-negative integer)");
+    }
+    subParam = Number(rawSub);
+  }
+
+  // 4. Validate Numeric Constraints (strict 400 on NaN / out-of-range — zero silent coercion!)
+  const slippageBps = parseFiniteParam(sp, "slippageBps", { min: 10, max: 2000, integer: true, defaultValue: 100 });
+  const minExp = parseFiniteParam(sp, "minExp", { min: 0, max: 1, defaultValue: 0.6 });
+  const maxLossOverride = parseFiniteParam(sp, "maxLoss", { min: 0.01, max: 1_000_000, defaultValue: null });
+  const funding = parseFiniteParam(sp, "funding", { min: -10_000, max: 10_000, defaultValue: 0 });
+
+  // 5. Validate Stress Mode
+  const rawStressMode = sp.has("stressMode") ? sp.get("stressMode").trim() : "0";
+  if (rawStressMode !== "" && rawStressMode !== "0" && rawStressMode !== "1") {
+    throw new HttpError(400, "Invalid stressMode (must be '0' or '1')");
+  }
+  const stressMode = rawStressMode === "1";
+  const stressQty = stressMode
+    ? parseFiniteParam(sp, "stressQty", { min: 0.001, max: 500, defaultValue: asset === "SOL" ? 0.5 : 10 })
+    : null;
+  let stressSide = null;
+  if (stressMode && sp.has("stressSide") && sp.get("stressSide").trim() !== "") {
+    const ss = sp.get("stressSide").trim().toUpperCase();
+    if (ss !== "LONG" && ss !== "SHORT") {
+      throw new HttpError(400, "Invalid stressSide (must be 'LONG' or 'SHORT')");
+    }
+    stressSide = ss;
+  }
+
+  // 6. Validate Market Selection per Asset
+  const rawMarket = sp.has("market") && sp.get("market").trim() !== "" ? sp.get("market").trim() : null;
+  if (asset === "AVGO") {
+    if (rawMarket && rawMarket !== "earnings" && rawMarket !== "practice") {
+      throw new HttpError(400, `Invalid AVGO market '${rawMarket}'. Supported: earnings, practice`);
+    }
+  } else {
+    const validSolKeys = new Set(["auto", ...MAINNET_SOL_LADDER_POOLS.map((p) => p.key), ...MAINNET_SOL_LADDER_POOLS.map((p) => p.marketPda)]);
+    if (rawMarket && !validSolKeys.has(rawMarket)) {
+      throw new HttpError(400, `Invalid SOL Mainnet ladder market '${rawMarket}'. Supported: auto, sol_50..sol_70, or official pool PDA`);
+    }
+  }
+
+  // 7. Validate Strike Override — STRICTLY LOCKED TO POOL SETTLEMENT STRIKE!
+  const strikeParam = sp.has("strike") && sp.get("strike").trim() !== "" ? Number(sp.get("strike")) : null;
+  if (sp.has("strike") && sp.get("strike").trim() !== "" && (!Number.isFinite(strikeParam) || strikeParam <= 0)) {
+    throw new HttpError(400, "Invalid strike parameter");
+  }
+
+  // 8. Fetch Live Phoenix Market + Orderbook + Candles + Chain Pools in parallel
+  const [cfgRes, obRes, candlesRes, devnetMktsRes, mainnetLadderRes] = await Promise.all([
+    fetchMarketConfig(asset, 60),
+    fetchMarketOrderbook(asset, 10),
+    fetchMarketCandles(asset, { timeframe: "1m", includePartial: false, ttlSec: 15 }).catch(() => null),
     loadLiveMarkets(env),
+    asset === "SOL" ? loadMainnetSolLadder(env) : loadMainnetSolLadder(env).catch(() => null),
   ]);
 
-  let trader = parsePhoenixAvgoTrader(traderRes.rawTrader, cfgRes.config, subParam);
+  // 9. Resolve Trader Snapshot
+  let wallet;
+  let traderRes;
+  let trader;
+  let autoPickedWallet = false;
+  if (explicitWallet) {
+    wallet = explicitWallet;
+    traderRes = await fetchPhoenixTrader(wallet, 5);
+    trader = parsePhoenixTrader(traderRes.rawTrader, cfgRes.config, subParam, asset);
+  } else {
+    const picked = await resolveLandingWallet(asset, cfgRes.config);
+    wallet = picked.wallet;
+    traderRes = picked.traderRes;
+    trader = picked.parsed;
+    autoPickedWallet = picked.autoPicked;
+  }
+
   let positionMode = "LIVE_PHOENIX_WALLET";
-  let positionModeLabel = "Live Phoenix Mainnet Wallet (side, qty, subaccount read live from /v1/trader/state)";
+  let positionModeLabel = `Live Phoenix Mainnet ${asset} Wallet (side, qty, subaccount read live from /v1/trader/state)`;
 
   if (stressMode && stressQty) {
-    const baseLotsDiv = 10 ** (cfgRes.config.baseLotsDecimals ?? 3);
-    const chosenSide = stressSide || (trader.side !== "FLAT" ? trader.side : "SHORT");
+    const baseLotsDiv = 10 ** (cfgRes.config.baseLotsDecimals ?? (asset === "SOL" ? 2 : 3));
+    const chosenSide = stressSide || (trader.side !== "FLAT" ? trader.side : asset === "SOL" ? "LONG" : "SHORT");
     const lots = Math.round(stressQty * baseLotsDiv) * (chosenSide === "SHORT" ? -1 : 1);
     positionMode = "HYPOTHETICAL_SIZE_STRESS_TEST";
-    positionModeLabel = `Hypothetical Size Stress-Test (${chosenSide} ${stressQty} AVGO on LIVE Phoenix L2 + LIVE Devnet pm-AMM pool — NOT live wallet qty)`;
+    positionModeLabel = `Hypothetical Size Stress-Test (${chosenSide} ${stressQty} ${asset} on LIVE Phoenix L2 + LIVE ${asset === "SOL" ? "Mainnet" : "Devnet"} pm-AMM pool — NOT live wallet qty)`;
     trader = {
       ...trader,
       side: chosenSide,
       basePositionLots: lots,
+      qtyBase: stressQty,
       qtyAvgo: stressQty,
       activePosition: {
         ...(trader.activePosition || {}),
+        symbol: asset,
         subaccountIndex: trader.subaccountIndex ?? 0,
         basePositionLots: lots,
+        qtyBase: stressQty,
         qtyAvgo: stressQty,
+        signedQtyBase: chosenSide === "SHORT" ? -stressQty : stressQty,
         signedQtyAvgo: chosenSide === "SHORT" ? -stressQty : stressQty,
         side: chosenSide,
         entryPriceUsd: obRes.orderbook.mid,
@@ -280,57 +604,211 @@ async function handleApiDecision(url, env) {
     };
   }
 
-  const selectedMkt = mktsRes.markets[marketKey] || mktsRes.markets.practice || mktsRes.markets.earnings;
-  const practiceMkt = mktsRes.markets.practice || null;
-  // Use selected market for decision; if selected market is closed/expired, also attach open practice market for live execution
-  const decisionPmState = selectedMkt?._state || practiceMkt?._state || null;
-  const strike = Number(sp.get("strike")) || selectedMkt?.resolutionContract?.strikeUsd || 325;
-
-  // Smart default maxLoss if omitted: calibrated to ~52% of far-adverse Hold loss so decision tradeoffs are immediately visible
-  const S0Est = trader?.activePosition?.derivedMarkUsd ?? obRes.orderbook.mid;
-  const farMoveEst = trader.side === "SHORT" ? Math.max(S0Est * 1.15, strike * 1.08) - S0Est : S0Est - Math.min(S0Est * 0.85, strike * 0.92);
-  const autoMaxLoss = trader.qtyAvgo > 0 ? Math.max(0.05, Math.round(trader.qtyAvgo * Math.max(farMoveEst, 20) * 0.52 * 10000) / 10000) : 1;
-  const maxLossParam = sp.get("maxLoss");
-  const maxAcceptableLossUsd = maxLossParam !== null && maxLossParam !== "" && Number.isFinite(Number(maxLossParam))
-    ? Math.max(0.01, Number(maxLossParam))
-    : autoMaxLoss;
-
   const latestFinalBar = (candlesRes?.candles?.bars || []).filter((b) => b.isFinal).slice(-1)[0] || null;
+  const S0Est = trader?.activePosition?.derivedMarkUsd ?? obRes.orderbook.mid;
+
+  // === MODE 1: SOL MAINNET 5-STRIKE LADDER (100% REAL USD x REAL MAINNET USDC) ===
+  if (asset === "SOL") {
+    if (!mainnetLadderRes?.pools?.length) {
+      throw new HttpError(503, "Solana Mainnet SOL ladder pools unavailable", { upstream: "mainnet_rpc", retryAfterSeconds: 10 });
+    }
+    const explicitPool =
+      rawMarket && rawMarket !== "auto"
+        ? mainnetLadderRes.pools.find((p) => p.key === rawMarket || p.marketPda === rawMarket)
+        : null;
+
+    if (strikeParam !== null) {
+      if (explicitPool && strikeParam !== explicitPool.strikeUsd) {
+        throw new HttpError(
+          400,
+          `Strike override rejected: requested $${strikeParam} does not match selected pool settlement strike ($${explicitPool.strikeUsd})`,
+        );
+      }
+      if (!explicitPool && !mainnetLadderRes.pools.some((p) => p.strikeUsd === strikeParam)) {
+        throw new HttpError(
+          400,
+          `Strike override rejected: $${strikeParam} is not one of the 5 live Mainnet SOL strikes ($50, $55, $60, $65, $70)`,
+        );
+      }
+    }
+    const preferredPda =
+      explicitPool?.marketPda ||
+      (strikeParam !== null ? mainnetLadderRes.pools.find((p) => p.strikeUsd === strikeParam)?.marketPda : null);
+
+    const farMoveEst = S0Est * 0.15;
+    const autoMaxLoss =
+      trader.qtyBase > 0
+        ? Math.max(0.05, Math.round(trader.qtyBase * Math.max(farMoveEst, 5) * 0.55 * 10000) / 10000)
+        : 1;
+    const maxAcceptableLossUsd = maxLossOverride !== null ? maxLossOverride : autoMaxLoss;
+
+    const ladderRes = evaluateLadderDecision({
+      trader,
+      orderbook: obRes.orderbook,
+      ladderMarkets: mainnetLadderRes.pools,
+      preferredMarketPda: preferredPda,
+      nowTs: mainnetLadderRes.chainNowTs,
+      maxAcceptableLossUsd,
+      minExposureRatio: minExp,
+      slippageBps,
+      fundingAssumptionUsd: funding,
+      tickSizeUsd: cfgRes.config.tickSizeUsd,
+    });
+
+    return {
+      schemaVersion: "clearline-decision-v1",
+      capturedAt: new Date().toISOString(),
+      commitSha: resolveCommitSha(env),
+      asset: "SOL",
+      cluster: "mainnet-beta",
+      autoPickedWallet,
+      positionMode,
+      positionModeLabel,
+      snapshots: {
+        phoenixConfig: {
+          symbol: "SOL",
+          fetchedAt: cfgRes.fetchedAt,
+          ageSeconds: cfgRes.ageSeconds,
+          cacheHit: cfgRes.cacheHit,
+          takerFee: cfgRes.config.takerFee,
+          baseLotsDecimals: cfgRes.config.baseLotsDecimals,
+        },
+        phoenixOrderbook: {
+          symbol: "SOL",
+          slot: obRes.orderbook.slot,
+          fetchedAt: obRes.fetchedAt,
+          ageSeconds: obRes.ageSeconds,
+          cacheHit: obRes.cacheHit,
+          topBid: obRes.orderbook.topBid,
+          topAsk: obRes.orderbook.topAsk,
+          mid: obRes.orderbook.mid,
+          bidCount: obRes.orderbook.bidCount,
+          askCount: obRes.orderbook.askCount,
+        },
+        phoenixTrader: {
+          wallet,
+          slot: traderRes.rawTrader?.slot ?? null,
+          fetchedAt: traderRes.fetchedAt,
+          ageSeconds: traderRes.ageSeconds,
+          cacheHit: traderRes.cacheHit,
+        },
+        phoenixLatestFinal1mCandle: latestFinalBar,
+        mainnetPmAmm: {
+          slot: mainnetLadderRes.mainnetSlot,
+          chainNowTs: mainnetLadderRes.chainNowTs,
+          timeSource: mainnetLadderRes.timeSource,
+          ageSeconds: mainnetLadderRes.ageSeconds ?? 0,
+          cacheHit: Boolean(mainnetLadderRes.cacheHit),
+        },
+        devnetPmAmm: { slot: devnetMktsRes.devnetSlot, chainNowTs: devnetMktsRes.chainNowTs, timeSource: devnetMktsRes.timeSource },
+      },
+      selectedMarket: stripInternal(ladderRes.selectedMarket),
+      executionMarket: stripInternal(ladderRes.selectedMarket),
+      mainnetSolLadder: mainnetLadderRes.pools.map(stripInternal),
+      earningsClosedRedirect: false,
+      decision: ladderRes.decision,
+      _devnetMarkets: devnetMktsRes.markets,
+      _mainnetLadder: mainnetLadderRes,
+    };
+  }
+
+  // === MODE 2: AVGO EARNINGS CATALYST + DEVNET ZERO-WALLET SANDBOX ===
+  const marketKey = rawMarket === "practice" ? "practice" : "earnings";
+  const selectedMkt = devnetMktsRes.markets[marketKey] || devnetMktsRes.markets.practice || devnetMktsRes.markets.earnings;
+  const practiceMkt = devnetMktsRes.markets.practice || null;
+  const decisionPmState = selectedMkt?._state || practiceMkt?._state || null;
+  const poolStrike = selectedMkt?.resolutionContract?.strikeUsd || 325;
+
+  if (strikeParam !== null && strikeParam !== poolStrike) {
+    throw new HttpError(
+      400,
+      `Strike override rejected: requested $${strikeParam} does not match selected pool settlement strike ($${poolStrike})`,
+    );
+  }
+
+  const farMoveEst =
+    trader.side === "SHORT"
+      ? Math.max(S0Est * 1.15, poolStrike * 1.08) - S0Est
+      : S0Est - Math.min(S0Est * 0.85, poolStrike * 0.92);
+  const autoMaxLoss =
+    trader.qtyBase > 0 ? Math.max(0.05, Math.round(trader.qtyBase * Math.max(farMoveEst, 20) * 0.52 * 10000) / 10000) : 1;
+  const maxAcceptableLossUsd = maxLossOverride !== null ? maxLossOverride : autoMaxLoss;
+
   const decision = evaluateDecision({
     trader,
     orderbook: obRes.orderbook,
     pmMarket: decisionPmState,
-    nowTs: mktsRes.chainNowTs,
-    strike,
+    nowTs: devnetMktsRes.chainNowTs,
+    strike: poolStrike,
+    comparison: "gte",
     maxAcceptableLossUsd,
     minExposureRatio: minExp,
     slippageBps,
     fundingAssumptionUsd: funding,
     tickSizeUsd: cfgRes.config.tickSizeUsd,
+    unitCluster: "devnet",
   });
 
-  // Compute recommended live execution target (fallback to Practice if Earnings is closed!)
-  const executionMarket = selectedMkt?.tradable ? selectedMkt : (practiceMkt?.tradable ? practiceMkt : selectedMkt);
+  const executionMarket = selectedMkt?.tradable ? selectedMkt : practiceMkt?.tradable ? practiceMkt : selectedMkt;
   const earningsClosedRedirect = Boolean(selectedMkt && !selectedMkt.tradable && practiceMkt?.tradable);
 
   return {
     schemaVersion: "clearline-decision-v1",
     capturedAt: new Date().toISOString(),
-    commitSha: PROOF_MANIFEST.commitSha,
+    commitSha: resolveCommitSha(env),
+    asset: "AVGO",
+    cluster: "devnet",
+    autoPickedWallet,
     positionMode,
     positionModeLabel,
     snapshots: {
-      phoenixConfig: { fetchedAt: cfgRes.fetchedAt, ageSeconds: cfgRes.ageSeconds, cacheHit: cfgRes.cacheHit, earningsDatesV2: cfgRes.config.earningsDatesV2, takerFee: cfgRes.config.takerFee, baseLotsDecimals: cfgRes.config.baseLotsDecimals },
-      phoenixOrderbook: { slot: obRes.orderbook.slot, fetchedAt: obRes.fetchedAt, ageSeconds: obRes.ageSeconds, cacheHit: obRes.cacheHit, topBid: obRes.orderbook.topBid, topAsk: obRes.orderbook.topAsk, mid: obRes.orderbook.mid, bidCount: obRes.orderbook.bidCount, askCount: obRes.orderbook.askCount },
-      phoenixTrader: { wallet, slot: traderRes.rawTrader?.slot ?? null, fetchedAt: traderRes.fetchedAt, ageSeconds: traderRes.ageSeconds, cacheHit: traderRes.cacheHit },
+      phoenixConfig: {
+        symbol: "AVGO",
+        fetchedAt: cfgRes.fetchedAt,
+        ageSeconds: cfgRes.ageSeconds,
+        cacheHit: cfgRes.cacheHit,
+        earningsDatesV2: cfgRes.config.earningsDatesV2,
+        takerFee: cfgRes.config.takerFee,
+        baseLotsDecimals: cfgRes.config.baseLotsDecimals,
+      },
+      phoenixOrderbook: {
+        symbol: "AVGO",
+        slot: obRes.orderbook.slot,
+        fetchedAt: obRes.fetchedAt,
+        ageSeconds: obRes.ageSeconds,
+        cacheHit: obRes.cacheHit,
+        topBid: obRes.orderbook.topBid,
+        topAsk: obRes.orderbook.topAsk,
+        mid: obRes.orderbook.mid,
+        bidCount: obRes.orderbook.bidCount,
+        askCount: obRes.orderbook.askCount,
+      },
+      phoenixTrader: {
+        wallet,
+        slot: traderRes.rawTrader?.slot ?? null,
+        fetchedAt: traderRes.fetchedAt,
+        ageSeconds: traderRes.ageSeconds,
+        cacheHit: traderRes.cacheHit,
+      },
       phoenixLatestFinal1mCandle: latestFinalBar,
-      devnetPmAmm: { slot: mktsRes.devnetSlot, chainNowTs: mktsRes.chainNowTs, timeSource: mktsRes.timeSource },
+      devnetPmAmm: { slot: devnetMktsRes.devnetSlot, chainNowTs: devnetMktsRes.chainNowTs, timeSource: devnetMktsRes.timeSource },
     },
     selectedMarket: stripInternal(selectedMkt),
     executionMarket: stripInternal(executionMarket),
+    mainnetSolLadder: mainnetLadderRes ? mainnetLadderRes.pools.map(stripInternal) : [],
     earningsClosedRedirect,
     decision,
+    _devnetMarkets: devnetMktsRes.markets,
+    _mainnetLadder: mainnetLadderRes,
   };
+}
+
+function stripDecisionInternals(payload) {
+  if (!payload || typeof payload !== "object") return payload;
+  const copy = { ...payload };
+  delete copy._devnetMarkets;
+  delete copy._mainnetLadder;
+  return copy;
 }
 
 async function handleApiFaucet(request, env) {
@@ -341,11 +819,10 @@ async function handleApiFaucet(request, env) {
     return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
   }
   const wallet = String(body?.wallet || "").trim();
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(wallet)) {
+  if (!B58_PK.test(wallet)) {
     return jsonResponse({ ok: false, error: "Invalid Solana Devnet wallet address" }, 400);
   }
 
-  // 1. Try PREDICT's official Devnet faucet first
   const faucetUrl = env?.PREDICT_FAUCET_URL || "https://pm-amm-devnet.vercel.app/api/faucet";
   let faucetStatus = 0;
   let faucetData = {};
@@ -365,7 +842,6 @@ async function handleApiFaucet(request, env) {
     faucetData = { error: sanitizeError(err) };
   }
 
-  // 2. Fail-closed Devnet balance check before deciding reserve top-up
   let balLamports = 0;
   let balMusdcRaw = 0n;
   try {
@@ -410,7 +886,6 @@ async function handleApiFaucet(request, env) {
     } else if (ipHits.length >= 6) {
       reserveDrip = { attempted: true, sent: false, reason: "ip_rate_limited", retryAfterSeconds: Math.ceil((DRIP_IP_COOLDOWN_MS - (now - ipHits[0])) / 1000) };
     } else {
-      // Reserve cooldown slot BEFORE broadcast to prevent concurrent double-drip races inside isolate
       dripWalletHistory.set(wallet, now);
       ipHits.push(now);
       dripIpHistory.set(ip, ipHits);
@@ -425,7 +900,6 @@ async function handleApiFaucet(request, env) {
           recentBlockhash: bh.value.blockhash,
         });
         const sig = await devnetRpc(env, "sendTransaction", [signed.rawBase64, { encoding: "base64", preflightCommitment: "confirmed" }]);
-        // Quick confirmation check (up to 4s) so response distinguishes confirmed vs broadcast_pending honestly
         let confirmed = false;
         for (let i = 0; i < 4; i++) {
           await new Promise((r) => setTimeout(r, 900));
@@ -447,7 +921,7 @@ async function handleApiFaucet(request, env) {
           signature: sig,
           funder: signed.funderPubkey,
           note: predictOk
-            ? "Devnet-only micro-SOL gas top-up (PREDICT faucet SOL reserve was 0)."
+            ? "Devnet-only micro-SOL gas top-up (covers fresh burner ATA rent + swaps)."
             : `Supplied from ClearLine Devnet Practice Reserve because upstream PREDICT faucet returned HTTP ${faucetStatus}.`,
         };
       } catch (err) {
@@ -457,7 +931,6 @@ async function handleApiFaucet(request, env) {
     }
   }
 
-  // If neither PREDICT faucet nor ClearLine Practice Reserve supplied mUSDC (and wallet still lacks mUSDC), return honest 429/error
   if (!predictOk && !reserveDrip.sent && balMusdcRaw < MIN_MUSDC_SKIP_DRIP) {
     return jsonResponse(
       {
@@ -484,9 +957,9 @@ async function handleApiFaucet(request, env) {
     wallet,
     source: fundingSource,
     musdc: {
-      amount: predictOk ? upstreamAmount : (reserveDrip.sent ? reserveDrip.musdcUi : 0),
+      amount: predictOk ? upstreamAmount : reserveDrip.sent ? reserveDrip.musdcUi : 0,
       existingBalanceUi: Number(balMusdcRaw) / 1e6,
-      signature: predictOk ? (faucetData.signature ?? null) : (reserveDrip.signature ?? null),
+      signature: predictOk ? faucetData.signature ?? null : reserveDrip.signature ?? null,
       upstreamStatus: faucetStatus,
     },
     gasDrip: reserveDrip,
@@ -500,43 +973,96 @@ async function handleApiSwapPrepare(request, env) {
   } catch {
     return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
   }
-  const signer = String(body?.signer || "").trim();
-  const marketKey = body?.marketKey === "earnings" ? "earnings" : "practice";
-  const direction = body?.direction === "usdcToNo" ? "usdcToNo" : "usdcToYes";
-  const amountInUsdc = Number(body?.amountInUsdc);
-  const slippageBps = Math.max(10, Math.min(2000, Number(body?.slippageBps || 100)));
-  const mode = body?.mode === "test_6007" ? "test_6007" : "normal";
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
+  }
 
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(signer)) {
+  // Strict cluster validation (default devnet only if omitted)
+  const cluster = body.cluster === undefined || body.cluster === null || body.cluster === "" ? "devnet" : String(body.cluster);
+  if (cluster !== "devnet" && cluster !== "mainnet-beta") {
+    return jsonResponse({ ok: false, error: `Invalid cluster '${cluster}'. Supported: devnet, mainnet-beta` }, 400);
+  }
+
+  const signer = String(body.signer || "").trim();
+  if (!B58_PK.test(signer)) {
     return jsonResponse({ ok: false, error: "Invalid signer pubkey" }, 400);
   }
-  if (!Number.isFinite(amountInUsdc) || amountInUsdc <= 0 || amountInUsdc > 200) {
-    return jsonResponse({ ok: false, error: "amountInUsdc must be between 0.01 and 200 mUSDC" }, 400);
+
+  // Strict direction validation — ZERO silent fallback!
+  const direction = body.direction;
+  if (direction !== "usdcToYes" && direction !== "usdcToNo") {
+    return jsonResponse({ ok: false, error: `Invalid direction '${direction}'. Must be 'usdcToYes' or 'usdcToNo'` }, 400);
   }
 
-  // Always read FRESH chain market state & blockhash right before signing
-  const [mktsRes, bhRes] = await Promise.all([
-    loadLiveMarkets(env),
-    devnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
-  ]);
+  // Strict amountInUsdc validation [0.01, 200] — fixes 0.0000001 -> HTTP 500!
+  const amountInUsdc = Number(body.amountInUsdc);
+  if (!Number.isFinite(amountInUsdc) || amountInUsdc < 0.01 || amountInUsdc > 200) {
+    return jsonResponse({ ok: false, error: "amountInUsdc must be between 0.01 and 200" }, 400);
+  }
 
-  const mkt = mktsRes.markets[marketKey];
+  // Strict slippageBps integer validation [10, 2000] — fixes "NaN" -> HTTP 500 & 5 -> client mismatch!
+  const rawSlip = body.slippageBps === undefined || body.slippageBps === null || body.slippageBps === "" ? 100 : Number(body.slippageBps);
+  if (!Number.isFinite(rawSlip) || !Number.isInteger(rawSlip) || rawSlip < 10 || rawSlip > 2000) {
+    return jsonResponse({ ok: false, error: "slippageBps must be an integer between 10 and 2000" }, 400);
+  }
+  const slippageBps = rawSlip;
+
+  // Strict mode validation
+  const mode = body.mode === undefined || body.mode === null || body.mode === "" ? "normal" : String(body.mode);
+  if (mode !== "normal" && mode !== "test_6007") {
+    return jsonResponse({ ok: false, error: `Invalid mode '${mode}'. Must be 'normal' or 'test_6007'` }, 400);
+  }
+  if (cluster === "mainnet-beta" && mode === "test_6007") {
+    return jsonResponse({ ok: false, error: "Deliberate 6007 rejection test is only allowed on Solana Devnet" }, 400);
+  }
+
+  let mkt = null;
+  let chainNowTs = 0;
+  let bhRes = null;
+
+  if (cluster === "mainnet-beta") {
+    const reqMarket = String(body.marketPda || body.marketKey || "").trim();
+    const spec = MAINNET_SOL_LADDER_POOLS.find((p) => p.marketPda === reqMarket || p.key === reqMarket);
+    if (!spec) {
+      return jsonResponse({ ok: false, error: `Invalid Mainnet market '${reqMarket}'. Must be one of the 5 official SOL Dec 15 pools.` }, 400);
+    }
+    const [ladder, bh] = await Promise.all([
+      loadMainnetSolLadder(env, { bypassCache: true }),
+      mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+    ]);
+    mkt = ladder.pools.find((p) => p.marketPda === spec.marketPda);
+    chainNowTs = ladder.chainNowTs;
+    bhRes = bh;
+  } else {
+    // Strict Devnet marketKey validation — ZERO silent fallback!
+    const marketKey = String(body.marketKey || "").trim();
+    if (marketKey !== "earnings" && marketKey !== "practice") {
+      return jsonResponse({ ok: false, error: `Invalid Devnet marketKey '${marketKey}'. Must be 'earnings' or 'practice'` }, 400);
+    }
+    const [mktsRes, bh] = await Promise.all([
+      loadLiveMarkets(env),
+      devnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+    ]);
+    mkt = mktsRes.markets[marketKey];
+    chainNowTs = mktsRes.chainNowTs;
+    bhRes = bh;
+  }
+
   if (!mkt || !mkt._state) {
-    return jsonResponse({ ok: false, error: `Market '${marketKey}' not found on Devnet` }, 404);
+    return jsonResponse({ ok: false, error: "Selected market not found on RPC" }, 404);
   }
   if (!mkt.tradable) {
     return jsonResponse(
       {
         ok: false,
-        error: `Market '${mkt.name}' is not tradable (${mkt.liveStatus}). Switch to AVGO Practice Market to execute a live Devnet swap.`,
-        practiceMarketPda: mktsRes.markets.practice?.marketPda || null,
+        error: `Market '${mkt.name}' is not tradable (${mkt.liveStatus}).`,
       },
       409,
     );
   }
 
   const amountInRaw = Math.round(amountInUsdc * 1e6);
-  const quote = quoteSwap(mkt._state, direction, amountInRaw, mktsRes.chainNowTs, slippageBps);
+  const quote = quoteSwap(mkt._state, direction, amountInRaw, chainNowTs, slippageBps);
   const effectiveMinOutRaw = mode === "test_6007" ? quote.outRaw * 2 : quote.minOutputRaw;
 
   const built = buildUnsignedSwapTx({
@@ -549,11 +1075,13 @@ async function handleApiSwapPrepare(request, env) {
     recentBlockhash: bhRes.value.blockhash,
   });
 
+  const unitLabel = cluster === "mainnet-beta" ? "USDC" : "mUSDC";
   return jsonResponse({
     ok: true,
     mode,
-    cluster: "devnet",
+    cluster,
     programId: PM_AMM_PROGRAM_ID,
+    collateralMint: mkt.collateralMint,
     messageBase64: built.messageBase64,
     accounts: built.accounts,
     blockhash: bhRes.value.blockhash,
@@ -564,16 +1092,25 @@ async function handleApiSwapPrepare(request, env) {
       effectiveMinOutputUi: effectiveMinOutRaw / 1e6,
     },
     preSignCard: {
-      cluster: "Solana Devnet (Test Tokens — NOT Mainnet Cash)",
+      cluster:
+        cluster === "mainnet-beta"
+          ? "Solana Mainnet-Beta (REAL USDC EPjFWdd5… — User Wallet Signs)"
+          : "Solana Devnet (Test mUSDC — NOT Mainnet Cash)",
+      clusterKey: cluster,
+      unitLabel,
       programId: PM_AMM_PROGRAM_ID,
       marketPda: mkt.marketPda,
       marketName: mkt.name,
       marketRole: mkt.role,
       marketEndIso: mkt.endIso,
       collateralMint: mkt.collateralMint,
+      authority: mkt.authority,
+      yesMint: mkt.yesMint,
+      noMint: mkt.noMint,
       direction,
       tokenSide: direction === "usdcToYes" ? "YES" : "NO",
       maxSpendMusdc: quote.amountInUi,
+      maxSpendUi: quote.amountInUi,
       expectedOutShares: quote.outUi,
       minOutputShares: effectiveMinOutRaw / 1e6,
       minOutputRaw: effectiveMinOutRaw,
@@ -581,14 +1118,78 @@ async function handleApiSwapPrepare(request, env) {
       pricePerShare: quote.pricePerShare,
       maxPricePerShare: effectiveMinOutRaw > 0 ? quote.amountInRaw / effectiveMinOutRaw : null,
       slippageBps: mode === "test_6007" ? "IMPOSSIBLE (200% — deliberate 6007 test)" : slippageBps,
-      quotedAtChainTs: mktsRes.chainNowTs,
-      quotedAtIso: new Date(mktsRes.chainNowTs * 1000).toISOString(),
+      quotedAtChainTs: chainNowTs,
+      quotedAtIso: new Date(chainNowTs * 1000).toISOString(),
       expiresInSeconds: 45,
     },
   });
 }
 
-async function handleApiRpcProxy(request, env) {
+/**
+ * Dry-run `simulateTransaction` (`sigVerify: false`, `replaceRecentBlockhash: true`) for an
+ * unsigned Legacy swap message. Strictly verifies all instructions before simulating and
+ * explicitly labels output as `SIMULATION_ONLY` (never an on-chain signed receipt).
+ */
+async function handleApiSwapSimulate(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+  const cluster = body?.cluster === "mainnet-beta" ? "mainnet-beta" : body?.cluster === "devnet" ? "devnet" : null;
+  if (!cluster) {
+    return jsonResponse({ ok: false, error: "cluster must be 'mainnet-beta' or 'devnet'" }, 400);
+  }
+  if (typeof body?.messageBase64 !== "string" || body.messageBase64.length === 0 || body.messageBase64.length > 4096) {
+    return jsonResponse({ ok: false, error: "Invalid messageBase64" }, 400);
+  }
+
+  let msgBytes;
+  let verified;
+  try {
+    msgBytes = decodeBase64(body.messageBase64);
+    verified = verifySwapMessageBytes(msgBytes, {
+      collateralMint: cluster === "mainnet-beta" ? MAINNET_USDC_MINT : MUSDC_MINT,
+      allowedMarkets: getAllowlistedMarketsForCluster(cluster),
+    });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: `Message rejected before simulation: ${sanitizeError(err)}` }, 400);
+  }
+
+  // Construct unsigned wire tx (1 zeroed 64-byte signature + messageBytes) for sigVerify=false simulation
+  const wire = new Uint8Array(1 + 64 + msgBytes.length);
+  wire[0] = 1;
+  wire.set(msgBytes, 65);
+  let bin = "";
+  for (let i = 0; i < wire.length; i++) bin += String.fromCharCode(wire[i]);
+  const wireBase64 = btoa(bin);
+
+  const simRes = await clusterRpc(env, cluster, "simulateTransaction", [
+    wireBase64,
+    {
+      encoding: "base64",
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+      commitment: "confirmed",
+    },
+  ]);
+
+  const val = simRes?.value || {};
+  return jsonResponse({
+    ok: true,
+    cluster,
+    simulationOnly: true,
+    disclosure: "Dry-run RPC simulateTransaction (sigVerify=false). Proves instruction/account validity on live RPC state; NOT an on-chain signed receipt.",
+    verifiedSwap: verified,
+    err: val.err ?? null,
+    unitsConsumed: val.unitsConsumed ?? null,
+    logs: Array.isArray(val.logs) ? val.logs.slice(0, 25) : [],
+    slot: simRes?.context?.slot ?? null,
+  });
+}
+
+async function handleApiRpcProxy(request, env, cluster = "devnet") {
   let rawText;
   try {
     rawText = await request.text();
@@ -604,85 +1205,114 @@ async function handleApiRpcProxy(request, env) {
   } catch {
     return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
   }
-  const method = body?.method;
-  if (typeof method !== "string" || !ALLOWED_DEVNET_RPC_METHODS.has(method)) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Batch or non-object JSON-RPC requests are blocked" } }, 403);
+  }
+
+  const method = body.method;
+  if (typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
     return jsonResponse(
-      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32601, message: "RPC method is not allowlisted on ClearLine Devnet proxy." } },
+      { jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32601, message: `RPC method is not allowlisted on ClearLine ${cluster} proxy.` } },
       403,
     );
   }
-  if (!Array.isArray(body?.params)) {
-    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "RPC params must be an array" } }, 400);
+  if (!Array.isArray(body.params)) {
+    return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "RPC params must be an array" } }, 400);
   }
   const params = body.params;
-  const B58_PK = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-  const B58_SIG = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
   const VALID_COMMIT = new Set(["processed", "confirmed", "finalized"]);
   const pickCommit = (o) => (o && VALID_COMMIT.has(o.commitment) ? o.commitment : "confirmed");
 
   let sanitizedParams;
   if (method === "sendTransaction") {
     if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || params[0].length === 0 || params[0].length > 4096) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid serialized transaction parameter" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid serialized transaction parameter" } }, 400);
+    }
+    // FULL-INSTRUCTION VERIFICATION before relaying ANY transaction!
+    try {
+      verifyWireTransactionForRelay(params[0], {
+        cluster,
+        allowedMarkets: getAllowlistedMarketsForCluster(cluster),
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          jsonrpc: "2.0",
+          id: body.id ?? 1,
+          error: { code: -32601, message: `Blocked by ClearLine relay policy: ${sanitizeError(err)}` },
+        },
+        403,
+      );
     }
     const opts = params[1] && typeof params[1] === "object" ? params[1] : {};
     sanitizedParams = [
       params[0],
       {
         encoding: "base64",
-        skipPreflight: Boolean(opts.skipPreflight),
+        skipPreflight: cluster === "devnet" ? Boolean(opts.skipPreflight) : false,
         preflightCommitment: VALID_COMMIT.has(opts.preflightCommitment) ? opts.preflightCommitment : "confirmed",
       },
     ];
   } else if (method === "getBalance") {
     if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_PK.test(params[0])) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getBalance pubkey" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getBalance pubkey" } }, 400);
     }
     sanitizedParams = [params[0], { commitment: pickCommit(params[1]) }];
   } else if (method === "getAccountInfo") {
     if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_PK.test(params[0])) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getAccountInfo pubkey" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getAccountInfo pubkey" } }, 400);
     }
     const enc = params[1]?.encoding === "jsonParsed" ? "jsonParsed" : "base64";
     sanitizedParams = [params[0], { encoding: enc, commitment: pickCommit(params[1]) }];
   } else if (method === "getTokenAccountsByOwner") {
     if (params.length < 2 || params.length > 3 || typeof params[0] !== "string" || !B58_PK.test(params[0]) || typeof params[1]?.mint !== "string" || !B58_PK.test(params[1].mint)) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getTokenAccountsByOwner params" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getTokenAccountsByOwner params" } }, 400);
     }
     sanitizedParams = [params[0], { mint: params[1].mint }, { encoding: "jsonParsed", commitment: pickCommit(params[2]) }];
   } else if (method === "getSignatureStatuses") {
     if (params.length < 1 || params.length > 2 || !Array.isArray(params[0]) || params[0].length === 0 || params[0].length > 5 || !params[0].every((s) => typeof s === "string" && B58_SIG.test(s))) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getSignatureStatuses signatures" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getSignatureStatuses signatures" } }, 400);
     }
     sanitizedParams = [params[0], { searchTransactionHistory: Boolean(params[1]?.searchTransactionHistory) }];
   } else if (method === "getTransaction") {
     if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_SIG.test(params[0])) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid getTransaction signature" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getTransaction signature" } }, 400);
     }
     sanitizedParams = [params[0], { encoding: "jsonParsed", commitment: pickCommit(params[1]), maxSupportedTransactionVersion: 0 }];
   } else if (method === "getLatestBlockhash" || method === "getSlot") {
     if (params.length > 1) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid params length" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid params length" } }, 400);
     }
     sanitizedParams = [{ commitment: pickCommit(params[0]) }];
   } else if (method === "getBlockTime") {
     if (params.length !== 1 || !Number.isInteger(params[0]) || params[0] < 0) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid slot for getBlockTime" } }, 400);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid slot for getBlockTime" } }, 400);
     }
     sanitizedParams = [params[0]];
   }
+
   try {
-    const rpcBody = await devnetRpcRaw(env, method, sanitizedParams);
+    const rpcBody = await clusterRpcRaw(env, cluster, method, sanitizedParams);
     if (rpcBody?.error) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: Number(rpcBody.error.code) || -32000, message: sanitizeError(rpcBody.error.message || "RPC error") } }, 200);
+      return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: Number(rpcBody.error.code) || -32000, message: sanitizeError(rpcBody.error.message || "RPC error") } }, 200);
     }
-    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, result: rpcBody?.result }, 200);
+    return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, result: rpcBody?.result }, 200);
   } catch (err) {
+    const status = err instanceof HttpError && err.status === 429 ? 429 : 502;
     return jsonResponse(
-      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32000, message: "Devnet RPC temporarily unavailable" } },
-      502,
+      { jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32000, message: sanitizeError(err) } },
+      status,
     );
   }
+}
+
+function errorResponse(err) {
+  if (err instanceof HttpError) {
+    const headers = {};
+    if (err.extra?.retryAfterSeconds) headers["Retry-After"] = String(err.extra.retryAfterSeconds);
+    return jsonResponse({ ok: false, error: sanitizeError(err), ...(err.extra || {}) }, err.status, headers);
+  }
+  return jsonResponse({ ok: false, error: sanitizeError(err) }, 500);
 }
 
 export default {
@@ -702,46 +1332,83 @@ export default {
     }
 
     try {
-      if (pathname === "/health") {
+      if (pathname === "/favicon.ico" && request.method === "GET") {
+        return new Response(FAVICON_SVG, {
+          status: 200,
+          headers: {
+            "Content-Type": "image/svg+xml",
+            "Cache-Control": "public, max-age=86400",
+          },
+        });
+      }
+
+      if (pathname === "/health" && request.method === "GET") {
         return jsonResponse({
           ok: true,
           service: "clearline-solana",
+          dualMode: true,
           cluster: "devnet",
+          mainnetLadderCluster: "mainnet-beta",
           phoenixCluster: "mainnet-beta (read-only)",
           programId: PM_AMM_PROGRAM_ID,
           collateralMint: MUSDC_MINT,
-          commitSha: PROOF_MANIFEST.commitSha,
+          mainnetCollateralMint: MAINNET_USDC_MINT,
+          commitSha: resolveCommitSha(env),
           markets: {
             avgoEarnings: PROOF_MANIFEST.markets?.avgoEarnings?.marketPda || null,
             avgoPractice: PROOF_MANIFEST.markets?.avgoPractice?.marketPda || null,
             shortLifecycle: PROOF_MANIFEST.shortLifecycle?.market?.marketPda || null,
             controllerLocked: PROOF_MANIFEST.timelockController?.lockedMarket?.marketPda || null,
           },
+          mainnetSolLadder: MAINNET_SOL_LADDER_POOLS.map((p) => ({ key: p.key, strikeUsd: p.strikeUsd, marketPda: p.marketPda })),
           timestamp: new Date().toISOString(),
         });
       }
 
       if (pathname === "/api/markets" && request.method === "GET") {
-        const res = await loadLiveMarkets(env);
-        const clean = {};
-        for (const [k, v] of Object.entries(res.markets)) clean[k] = stripInternal(v);
-        return jsonResponse({ ...res, markets: clean });
+        const [devnetRes, mainnetRes] = await Promise.all([
+          loadLiveMarkets(env),
+          loadMainnetSolLadder(env).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+        ]);
+        const cleanDevnet = {};
+        for (const [k, v] of Object.entries(devnetRes.markets)) cleanDevnet[k] = stripInternal(v);
+        return jsonResponse({
+          ...devnetRes,
+          markets: cleanDevnet,
+          mainnetSolLadder: {
+            ok: !mainnetRes.error,
+            error: mainnetRes.error || null,
+            mainnetSlot: mainnetRes.mainnetSlot ?? null,
+            chainNowTs: mainnetRes.chainNowTs ?? null,
+            ageSeconds: mainnetRes.ageSeconds ?? 0,
+            collateralMint: MAINNET_USDC_MINT,
+            pools: (mainnetRes.pools || []).map(stripInternal),
+          },
+        });
       }
 
       if (pathname === "/api/decision" && request.method === "GET") {
-        const payload = await handleApiDecision(url, env);
-        return jsonResponse(payload);
+        const payload = await handleApiDecision(url, env, { defaultAsset: "AVGO" });
+        return jsonResponse(stripDecisionInternals(payload));
       }
 
       if (pathname === "/api/proof.json" && request.method === "GET") {
-        const live = await loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err) }));
+        const [live, liveMainnet] = await Promise.all([
+          loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err) })),
+          loadMainnetSolLadder(env).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+        ]);
         const liveSummary = {};
         if (live.markets) {
           for (const [k, v] of Object.entries(live.markets)) liveSummary[k] = stripInternal(v);
         }
         return jsonResponse({
           ...PROOF_MANIFEST,
+          commitSha: resolveCommitSha(env),
+          mainnetSolLadderSpec: MAINNET_SOL_LADDER_POOLS,
           liveRpcCheck: live.error ? { ok: false, error: live.error } : { ok: true, devnetSlot: live.devnetSlot, chainNowTs: live.chainNowTs, markets: liveSummary },
+          liveMainnetRpcCheck: liveMainnet.error
+            ? { ok: false, error: liveMainnet.error }
+            : { ok: true, mainnetSlot: liveMainnet.mainnetSlot, chainNowTs: liveMainnet.chainNowTs, pools: (liveMainnet.pools || []).map(stripInternal) },
         });
       }
 
@@ -753,28 +1420,71 @@ export default {
         return await handleApiSwapPrepare(request, env);
       }
 
+      if (pathname === "/api/swap/simulate" && request.method === "POST") {
+        return await handleApiSwapSimulate(request, env);
+      }
+
       if (pathname === "/api/rpc/devnet" && request.method === "POST") {
-        return await handleApiRpcProxy(request, env);
+        return await handleApiRpcProxy(request, env, "devnet");
+      }
+
+      if (pathname === "/api/rpc/mainnet" && request.method === "POST") {
+        return await handleApiRpcProxy(request, env, "mainnet-beta");
       }
 
       if (pathname === "/proof" && request.method === "GET") {
-        const live = await loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err), markets: {} }));
+        const [live, liveMainnet] = await Promise.all([
+          loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err), markets: {} })),
+          loadMainnetSolLadder(env).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+        ]);
         const cleanMarkets = {};
         for (const [k, v] of Object.entries(live.markets || {})) cleanMarkets[k] = stripInternal(v);
-        return htmlResponse(renderProofPage(PROOF_MANIFEST, { ...live, markets: cleanMarkets }));
+        const cleanMainnet = {
+          ...liveMainnet,
+          pools: (liveMainnet.pools || []).map(stripInternal),
+        };
+        return htmlResponse(renderProofPage({ ...PROOF_MANIFEST, commitSha: resolveCommitSha(env) }, { ...live, markets: cleanMarkets }, cleanMainnet));
       }
 
       if (pathname === "/" && request.method === "GET") {
-        const initial = await handleApiDecision(url, env).catch((err) => ({ error: sanitizeError(err) }));
-        const liveMkts = await loadLiveMarkets(env).catch(() => ({ markets: {} }));
-        const cleanMarkets = {};
-        for (const [k, v] of Object.entries(liveMkts.markets || {})) cleanMarkets[k] = stripInternal(v);
-        return htmlResponse(renderDeskPage(PROOF_MANIFEST, initial, cleanMarkets));
+        // Default landing on `/` is Mode 1 (`SOL` Mainnet 5-Strike Real USDC Ladder) unless `?asset=AVGO` or legacy AVGO params
+        const sp = url.searchParams;
+        const impliedAvgo =
+          !sp.has("asset") &&
+          (sp.get("market") === "earnings" || sp.get("market") === "practice");
+        const landingDefaultAsset = impliedAvgo ? "AVGO" : "SOL";
+
+        let initial;
+        let cleanDevnetMarkets = {};
+        let cleanMainnetPools = [];
+        try {
+          const full = await handleApiDecision(url, env, { defaultAsset: landingDefaultAsset });
+          for (const [k, v] of Object.entries(full._devnetMarkets || {})) cleanDevnetMarkets[k] = stripInternal(v);
+          cleanMainnetPools = (full._mainnetLadder?.pools || []).map(stripInternal);
+          initial = stripDecisionInternals(full);
+        } catch (err) {
+          initial = {
+            error: sanitizeError(err),
+            status: err instanceof HttpError ? err.status : 500,
+            ...(err instanceof HttpError ? err.extra : {}),
+          };
+          const [devFallback, mainFallback] = await Promise.all([
+            loadLiveMarkets(env).catch(() => ({ markets: {} })),
+            loadMainnetSolLadder(env).catch(() => ({ pools: [] })),
+          ]);
+          for (const [k, v] of Object.entries(devFallback.markets || {})) cleanDevnetMarkets[k] = stripInternal(v);
+          cleanMainnetPools = (mainFallback.pools || []).map(stripInternal);
+        }
+        return htmlResponse(renderDeskPage({ ...PROOF_MANIFEST, commitSha: resolveCommitSha(env) }, initial, cleanDevnetMarkets, cleanMainnetPools));
       }
 
+      const accept = request.headers.get("Accept") || "";
+      if (request.method === "GET" && !pathname.startsWith("/api/") && accept.includes("text/html")) {
+        return htmlResponse(renderNotFoundPage(pathname), 404);
+      }
       return jsonResponse({ ok: false, error: "Not found" }, 404);
     } catch (err) {
-      return jsonResponse({ ok: false, error: sanitizeError(err) }, 500);
+      return errorResponse(err);
     }
   },
 };

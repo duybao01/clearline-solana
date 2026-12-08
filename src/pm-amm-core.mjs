@@ -6,11 +6,79 @@
 
 export const PM_AMM_PROGRAM_ID = "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y";
 export const MUSDC_MINT = "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ";
+export const MAINNET_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const PROTOCOL_DAO = "4qXyczAr5DuBVaHUwmZT5Xt6hgQ6RwqBYcFGtrv8QEph";
 export const FEE_BPS = 200; // 2% on USDC leg; YES<->NO is 0%
 export const Z_CLAMP = 5.9;
 export const MARKET_DISCRIMINATOR = [219, 190, 213, 55, 0, 227, 198, 154];
 export const SWAP_DISCRIMINATOR = [248, 198, 158, 145, 225, 117, 135, 200];
+
+/**
+ * Official PREDICT Solana Mainnet 5-Strike SOL Dec 15 2026 USDC Ladder (`GV1FMGHR...`).
+ * Pre-seeded by PREDICT with real Mainnet USDC (`EPjFWdd5...`), open through Dec 15 20:00 UTC.
+ */
+export const MAINNET_SOL_LADDER_POOLS = [
+  {
+    key: "sol_50",
+    symbol: "SOL",
+    strikeUsd: 50,
+    comparison: "gt", // "SOL above $50 at 20:00 UTC on 15 Dec 2026?"
+    marketPda: "BVqzEraKMua8pgZd6N5GyaKEfu7cYPmM3hZ3Y9rpgWrf",
+    expectedAuthority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    endIso: "2026-12-15T20:00:00.000Z",
+    settlementNote:
+      "PREDICT Mainnet pool ('SOL above $50 at 20:00 UTC on 15 Dec 2026?'). Modeled as strict > ($50). Settled by PREDICT authority 5tiDSgjj… off-chain (no integrated on-chain oracle; basis risk vs Phoenix SOL mark).",
+  },
+  {
+    key: "sol_55",
+    symbol: "SOL",
+    strikeUsd: 55,
+    comparison: "gt",
+    marketPda: "Dvjv35BJP9eW7yiP9jpUstHkBkmXguAkos2tPkWbua1M",
+    expectedAuthority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    endIso: "2026-12-15T20:00:00.000Z",
+    settlementNote:
+      "PREDICT Mainnet pool ('SOL above $55 at 20:00 UTC on 15 Dec 2026?'). Modeled as strict > ($55). Settled by PREDICT authority 5tiDSgjj… off-chain (no integrated on-chain oracle; basis risk vs Phoenix SOL mark).",
+  },
+  {
+    key: "sol_60",
+    symbol: "SOL",
+    strikeUsd: 60,
+    comparison: "gt",
+    marketPda: "BcAXYCYHEFfCDRkgSEXcSCvuD63bgMhgH9r1CC1fDgeq",
+    expectedAuthority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    endIso: "2026-12-15T20:00:00.000Z",
+    settlementNote:
+      "PREDICT Mainnet pool ('SOL above $60 at 20:00 UTC on 15 Dec 2026?'). Modeled as strict > ($60). Settled by PREDICT authority 5tiDSgjj… off-chain (no integrated on-chain oracle; basis risk vs Phoenix SOL mark).",
+  },
+  {
+    key: "sol_65",
+    symbol: "SOL",
+    strikeUsd: 65,
+    comparison: "gt",
+    marketPda: "6nDYnfjqiLCUYXxrK1Cd8qX2Ed9aFurV9zWw6NkjTP7j",
+    expectedAuthority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    endIso: "2026-12-15T20:00:00.000Z",
+    settlementNote:
+      "PREDICT Mainnet pool ('SOL above $65 at 20:00 UTC on 15 Dec 2026?'). Modeled as strict > ($65). Settled by PREDICT authority 5tiDSgjj… off-chain (no integrated on-chain oracle; basis risk vs Phoenix SOL mark).",
+  },
+  {
+    key: "sol_70",
+    symbol: "SOL",
+    strikeUsd: 70,
+    comparison: "gt",
+    marketPda: "2hfWx3uYkDnPuWjwNuk4vG38ggoS2HzanS8YnPRqiKZj",
+    expectedAuthority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    endIso: "2026-12-15T20:00:00.000Z",
+    settlementNote:
+      "PREDICT Mainnet pool ('SOL above $70 at 20:00 UTC on 15 Dec 2026?'). Modeled as strict > ($70). Settled by PREDICT authority 5tiDSgjj… off-chain (no integrated on-chain oracle; basis risk vs Phoenix SOL mark).",
+  },
+];
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE58_MAP = (() => {
