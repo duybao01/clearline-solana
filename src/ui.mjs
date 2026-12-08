@@ -2391,18 +2391,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         bumpExecForm("generated new burner keypair");
       }
       const task = (async () => {
-        const storedRaw = preStoredRaw;
-        if (!forceNew && storedRaw) {
-          try {
-            const saved = JSON.parse(storedRaw);
-            const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
-            if (mySeq !== burnerSeq) return burner;
-            const pubBytes = b64ToBytes(saved.pubB64);
-            burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
-            $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
-            $("burnerPub").title = burner.pubkey;
-            return burner;
-          } catch {}
+        if (!forceNew) {
+          let curRaw = preStoredRaw;
+          for (let attempt = 0; attempt < 4 && curRaw; attempt++) {
+            try {
+              const saved = JSON.parse(curRaw);
+              const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
+              if (mySeq !== burnerSeq) return burner;
+              // Re-read localStorage AFTER await importKey so overlapping cross-tab rotations NEVER commit a superseded key!
+              let latestRaw = null;
+              try { latestRaw = localStorage.getItem(KEY); } catch {}
+              if (latestRaw && latestRaw !== curRaw) {
+                curRaw = latestRaw;
+                continue;
+              }
+              const pubBytes = b64ToBytes(saved.pubB64);
+              burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
+              $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
+              $("burnerPub").title = burner.pubkey;
+              return burner;
+            } catch {
+              break;
+            }
+          }
         }
         try {
           const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
@@ -2439,7 +2450,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     }
 
     async function refreshBalances() {
-      if (!burner) await loadOrCreateBurner();
+      await loadOrCreateBurner(false);
       if (!burner) return;
       const mySeq = burnerSeq;
       const targetPub = burner.pubkey;
