@@ -461,7 +461,9 @@ async function main() {
       const postLam = recipIdx >= 0 ? txFund?.meta?.postBalances?.[recipIdx] : -1;
       const fDeltas = txTokenDeltasForOwner(txFreshSwap, fresh.signer);
       const fMusdc = fDeltas[MUSDC_MINT] ?? 0n;
-      const fNo = fDeltas[manifest.markets.avgoPractice.noMint] ?? 0n;
+      const outMint = fresh.direction === "usdcToYes" ? manifest.markets.avgoPractice.yesMint : manifest.markets.avgoPractice.noMint;
+      const outSide = fresh.direction === "usdcToYes" ? "YES" : "NO";
+      const fOut = fDeltas[outMint] ?? 0n;
       record(
         "RPC Proof: Fresh 0-SOL Browser Burner 0.007 SOL Top-Up + Swap",
         txFund?.meta?.err === null &&
@@ -472,8 +474,8 @@ async function main() {
           txTouchesAccounts(txFreshSwap, [PM_AMM_PROGRAM_ID, b.practiceMarketPda]) &&
           txSigners(txFreshSwap).includes(fresh.signer) &&
           fMusdc === -BigInt(fresh.amountInRaw) &&
-          fNo === BigInt(fresh.actualNoOutRaw),
-        `fund=${fresh.fundingSignature.slice(0, 10)}… (${preLam}->${postLam} lamports), swap=${fresh.signature.slice(0, 10)}… (slot=${txFreshSwap?.slot}, mUSDC=${fMusdc}, NO=+${fNo})`,
+          fOut === BigInt(fresh.actualOutRaw ?? fresh.actualNoOutRaw),
+        `fund=${fresh.fundingSignature.slice(0, 10)}… (${preLam}->${postLam} lamports), swap=${fresh.signature.slice(0, 10)}… (slot=${txFreshSwap?.slot}, mUSDC=${fMusdc}, ${outSide}=+${fOut})`,
       );
     }
   }

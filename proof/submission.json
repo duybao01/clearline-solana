@@ -1,11 +1,11 @@
 {
   "schemaVersion": "clearline-proof-v1",
-  "generatedAt": "2026-12-08T10:25:44.970Z",
+  "generatedAt": "2026-12-08T10:29:39.441Z",
   "project": "ClearLine",
   "repoUrl": "https://github.com/duybao01/clearline-solana",
   "deploymentUrl": "https://clearline-solana.tranduybaocloud2026.workers.dev",
-  "proofCapturedCommit": "8cc1c8aca263ca4265cf408e2b3509d18c2db0f0",
-  "commitSha": "8cc1c8aca263ca4265cf408e2b3509d18c2db0f0",
+  "proofCapturedCommit": "e41640d5bc334a988259b9ae6dbef5bfdb6fc3a2",
+  "commitSha": "e41640d5bc334a988259b9ae6dbef5bfdb6fc3a2",
   "cluster": "devnet",
   "phoenixSourceCluster": "mainnet-beta (read-only REST)",
   "programId": "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y",
@@ -347,13 +347,14 @@
         "fundingSlot": 530784136,
         "fundingPreLamports": 0,
         "fundingPostLamports": 7000000,
-        "direction": "usdcToNo",
+        "direction": "usdcToYes",
         "amountInRaw": 2000000,
-        "actualNoOutRaw": 5098142,
-        "actualNoOutUi": 5.098142,
+        "actualOutRaw": 5098142,
+        "actualOutUi": 5.098142,
+        "outcomeSide": "YES",
         "slot": 530784333,
         "signature": "MG8yvRCTGPAenMfcqPeM4fULFSaHsn8UyxPb5LMSjUiHA2jRd2c7gK2j29N2fB9XZZA8f3vjR8b6F5LWkcpXjQh",
-        "note": "Brand-new 0-SOL WebCrypto Ed25519 burner funded 0 -> 0.007 SOL + 15 mUSDC via /api/faucet and swapped on AVGO Practice with zero ATA rent error (labeled internal QA)."
+        "note": "Brand-new 0-SOL WebCrypto Ed25519 burner funded 0 -> 0.007 SOL + 15 mUSDC via /api/faucet and swapped 2 mUSDC -> +5.098142 YES on AVGO Practice with zero ATA rent error (labeled internal QA)."
       }
     }
   },

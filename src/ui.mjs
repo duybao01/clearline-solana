@@ -2370,12 +2370,13 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     });
     if (b.freshZeroSolBurnerSwap) {
       const f = b.freshZeroSolBurnerSwap;
+      const side = f.outcomeSide || (f.direction === "usdcToYes" ? "YES" : "NO");
       receiptRows.push({
-        step: "Fresh 0-SOL Browser Burner — 0.007 SOL Top-Up + Live Swap (2 mUSDC → NO)",
+        step: `Fresh 0-SOL Browser Burner — 0.007 SOL Top-Up + Live Swap (2 mUSDC → ${side})`,
         label: f.label,
         signer: f.signer,
         sig: f.signature,
-        proof: `Slot ${f.slot} · 0→7,000,000 lamports funding (${shortAddr(f.fundingSignature)}) · Actual −2.000000 mUSDC / +${f.actualNoOutUi} NO`,
+        proof: `Slot ${f.slot} · 0→7,000,000 lamports funding (${shortAddr(f.fundingSignature)}) · Actual −2.000000 mUSDC / +${f.actualOutUi ?? f.actualNoOutUi} ${side}`,
       });
     }
   }
