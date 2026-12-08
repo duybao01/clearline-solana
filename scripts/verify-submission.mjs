@@ -255,12 +255,39 @@ async function main() {
   // 5. Optional Gate 2 Timelock Controller verification if present
   if (manifest.timelockController?.programId) {
     const ctrl = manifest.timelockController;
-    const ctrlAcct = await rpc("getAccountInfo", [ctrl.lockedMarket.marketPda, { encoding: "base64", commitment: "confirmed" }]);
+    const lm = ctrl.lockedMarket;
+    const ctrlAcct = await rpc("getAccountInfo", [lm.marketPda, { encoding: "base64", commitment: "confirmed" }]);
     const ctrlMkt = ctrlAcct?.value?.data?.[0] ? decodeMarketAccount(ctrlAcct.value.data[0]) : null;
     record(
       "RPC Proof (Gate 2): Timelock Controller Authority PDA",
-      Boolean(ctrlMkt && ctrlMkt.authority === ctrl.lockedMarket.marketAuthorityPda && ctrlMkt.resolved === true),
-      `controller=${ctrl.programId.slice(0, 10)}…, market.authority=${ctrlMkt?.authority?.slice(0, 10)}…`,
+      Boolean(ctrlMkt && ctrlMkt.authority === lm.marketAuthorityPda && ctrlMkt.resolved === true),
+      `controller=${ctrl.programId.slice(0, 10)}…, market.authority=${ctrlMkt?.authority?.slice(0, 10)}…, resolved=${ctrlMkt?.resolved}`,
+    );
+
+    const byLabel = Object.fromEntries((ctrl.receipts || []).map((r) => [r.label, r]));
+    const [tx6102, tx6008, tx6103, txValid, txClaim2] = await Promise.all([
+      rpc("getTransaction", [byLabel.controller_6102_resolution_too_early.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+      rpc("getTransaction", [byLabel.controller_6008_direct_eoa_unauthorized.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+      rpc("getTransaction", [byLabel.controller_6103_wrong_candle_window.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+      rpc("getTransaction", [byLabel.controller_valid_cpi_resolve.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+      rpc("getTransaction", [byLabel.controller_internal_qa_positive_claim.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+    ]);
+    const c2Deltas = txTokenDeltasForOwner(txClaim2, byLabel.controller_internal_qa_positive_claim.signer);
+    const c2Gain = c2Deltas[MUSDC_MINT] ?? 0n;
+    record(
+      "RPC Proof (Gate 2): 6102 Early, 6008 Direct EOA, 6103 Wrong Candle",
+      JSON.stringify(tx6102?.meta?.err || "").includes("6102") &&
+        JSON.stringify(tx6008?.meta?.err || "").includes("6008") &&
+        JSON.stringify(tx6103?.meta?.err || "").includes("6103"),
+      `6102=${byLabel.controller_6102_resolution_too_early.signature.slice(0, 8)}…, 6008=${byLabel.controller_6008_direct_eoa_unauthorized.signature.slice(0, 8)}…, 6103=${byLabel.controller_6103_wrong_candle_window.signature.slice(0, 8)}…`,
+    );
+    record(
+      "RPC Proof (Gate 2): Valid CPI Resolve + Positive mUSDC Claim",
+      txValid?.meta?.err === null &&
+        txTouchesAccounts(txValid, [ctrl.programId, PM_AMM_PROGRAM_ID, lm.marketPda]) &&
+        txClaim2?.meta?.err === null &&
+        c2Gain > 0n,
+      `resolve=${byLabel.controller_valid_cpi_resolve.signature.slice(0, 10)}…, claim=${byLabel.controller_internal_qa_positive_claim.signature.slice(0, 10)}… (+${Number(c2Gain) / 1e6} mUSDC)`,
     );
   }
 

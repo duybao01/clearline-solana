@@ -42,5 +42,5 @@ jobs:
             --commitment confirmed \
             programs/clearline-timelock/target/deploy/clearline_timelock.so
           PROGRAM_ID=$(solana-keygen pubkey /tmp/program.json)
-          solana program show "$PROGRAM_ID" --url https://api.devnet.solana.com
+          solana program show "$PROGRAM_ID" --url https://api.devnet.solana.com --keypair /tmp/deployer.json
           rm -f /tmp/deployer.json /tmp/program.json

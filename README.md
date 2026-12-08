@@ -8,6 +8,7 @@ ClearLine helps perpetual futures traders evaluate catalyst risk on **Broadcom (
 - **Live Proof & Receipts Page:** https://clearline-solana.tranduybaocloud2026.workers.dev/proof
 - **Machine-Readable Proof Manifest:** https://clearline-solana.tranduybaocloud2026.workers.dev/api/proof.json
 - **PREDICT `pm-AMM` Program (Devnet):** `GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y`
+- **ClearLine 2-PDA Timelock Controller (Devnet):** `F6CdihiiNohTXCND5sP7EAtygYBiHzxG621A569VZcGs`
 - **Devnet Collateral Mint (`mUSDC`):** `3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ`
 
 ---
@@ -31,8 +32,19 @@ ClearLine helps perpetual futures traders evaluate catalyst risk on **Broadcom (
 
 4. **Local WebCrypto `Ed25519` Devnet Burner (`src/ui.mjs`, `src/solana-tx.mjs`)**
    - Generates a browser-local `Ed25519` Devnet keypair (private key never leaves browser).
-   - Verifies raw compiled Solana Legacy Message bytes locally before signing (program allowlist, `GV1FMGHR::swap` discriminator, exact market PDA, mint, `amount_in`, `min_output`).
-   - Supports 1-click Devnet funding (`POST /api/faucet`) and 1-click deliberate on-chain `6007` rejection testing.
+   - Verifies raw compiled Solana Legacy Message bytes locally before signing (program allowlist, exactly 1 `GV1FMGHR::swap` instruction, validated ComputeBudget & idempotent ATA instructions, exact market PDA, mint, direction, `amount_in`, `min_output`).
+   - Supports 1-click Devnet funding (`POST /api/faucet` with automatic fallback to ClearLine's Devnet Practice Reserve when PREDICT's faucet hits its 24h `429` cap) and 1-click deliberate on-chain `6007` rejection testing.
+
+5. **On-Chain 2-PDA Timelock & Exact-Candle Resolution Controller (`programs/clearline-timelock/src/lib.rs`)**
+   - Solves native `pm-AMM`'s shared `end_ts` limitation where trading cutoff and earliest resolution share one timestamp under a human EOA authority.
+   - Splits each locked market into a program-owned `controller_state` PDA (locking `trading_cutoff_ts`, `resolve_after_ts > trading_cutoff_ts`, `expected_candle_open_ms`, `strike_e6`, and `resolver`) and a 0-byte System-Program-owned `market_authority` PDA that funds & CPIs `GV1FMGHR::initialize_market` (sweeping unused lamports back to payer) so **`Market.authority == market_authority` PDA**.
+   - Verified on Solana Devnet (`proof/controller.json`, Program ID `F6CdihiiNohTXCND5sP7EAtygYBiHzxG621A569VZcGs`):
+     1. `create_locked_market` (`29xYyyZZ…`): `Market.authority == PDA`, measured net rent `28,561,725` lamports + liquidity + swaps.
+     2. `ResolutionTooEarly (6102)` (`2VwfGQXa…`): blocked inside `end_ts < Clock.now < resolve_after_ts`.
+     3. Direct Human EOA Bypass Blocked (`5imJS1D7…`): native `GV1FMGHR` rejects direct EOA with `Unauthorized (6008)`.
+     4. `WrongCandleWindow (6103)` (`47RsLugZ…`): rejects wrong `candle_open_ms`.
+     5. Valid `resolve_locked_market` CPI (`5euiRpBy…`) + QA `claimWinnings` (`3JPZJMxf…`, `+9.983588 mUSDC`).
+   - **Trust Disclosure:** Devnet prototype upgrade authority is held by deployer `34juMm…FeWs`; resolver reports Phoenix REST `markClose` off-chain, while timelock, exact candle-open timestamp equality, PDA ownership, authorized resolver, and `mark_close_e6 >= strike_e6` strike math are enforced on-chain by BPF bytecode.
 
 ---
 

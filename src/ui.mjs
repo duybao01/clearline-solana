@@ -1306,6 +1306,22 @@ export function renderProofPage(manifest, liveCheck) {
       <pre class="log-box" style="max-height:320px;">${esc(JSON.stringify(earningsRule || {}, null, 2))}</pre>
     </section>
 
+    ${ctrl?.programId ? `
+    <section class="card" style="border-color:rgba(16,185,129,0.45);">
+      <h2>Gate 2 — On-Chain 2-PDA Timelock & Exact-Candle Controller (<span class="mono">clearline_timelock</span>)</h2>
+      <div class="kpi-row" style="margin-bottom:10px;">
+        <div class="kpi"><div class="k">Controller Program ID</div><div class="v xs"><a href="${solscanAddr(ctrl.programId)}" target="_blank">${esc(shortAddr(ctrl.programId))}</a></div></div>
+        <div class="kpi"><div class="k">Locked Market PDA</div><div class="v xs"><a href="${solscanAddr(ctrl.lockedMarket.marketPda)}" target="_blank">${esc(shortAddr(ctrl.lockedMarket.marketPda))}</a></div></div>
+        <div class="kpi"><div class="k">0-Byte Authority PDA</div><div class="v xs"><a href="${solscanAddr(ctrl.lockedMarket.marketAuthorityPda)}" target="_blank">${esc(shortAddr(ctrl.lockedMarket.marketAuthorityPda))}</a></div></div>
+        <div class="kpi"><div class="k">Timelock Gap</div><div class="v">${esc(ctrl.lockedMarket.gapSeconds)}s</div></div>
+        <div class="kpi"><div class="k">Measured Init Rent</div><div class="v">${esc((ctrl.lockedMarket.measuredInitNetLamports / 1e9).toFixed(5))} SOL</div></div>
+      </div>
+      <div class="notice ok small" style="margin-bottom:0;">
+        <strong>Trust & Upgrade Authority Disclosure:</strong> ${esc(ctrl.upgradeAuthorityDisclosure)}
+      </div>
+    </section>
+    ` : ""}
+
     <section class="card">
       <h2>Honest Disclosures & Verification Command</h2>
       <div class="notice">
