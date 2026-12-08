@@ -94,9 +94,7 @@ const dripIpHistory = new Map();
 const MAINNET_LADDER_CACHE_TTL_MS = 10_000;
 const BLOCKHASH_CACHE_TTL_MS = 3_000;
 let mainnetLadderCache = null;
-let mainnetLadderInFlight = null;
 const blockhashCache = new Map();
-const blockhashInFlight = new Map();
 
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" rx="4" fill="#101216" stroke="#323846" stroke-width="2"/><rect x="1" y="1" width="4" height="34" fill="#71D6AF"/><text x="20" y="23.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace" font-weight="800" font-size="14" fill="#EEF0F4">CL</text></svg>`;
 
@@ -299,14 +297,16 @@ async function clusterRpcRaw(env, cluster, method, params) {
   let lastErr = null;
   let saw429 = false;
   let sawTransient = false;
+  let minRetryAfterMs = null;
   for (let pass = 0; pass < retryDelaysMs.length; pass++) {
     if (pass > 0) {
       if (!saw429 && !sawTransient) break;
-      const delay = retryDelaysMs[pass];
+      const delay = minRetryAfterMs !== null ? Math.max(retryDelaysMs[pass], minRetryAfterMs) : retryDelaysMs[pass];
       if (deadlineMs - Date.now() < delay + 800) break;
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
     sawTransient = false;
+    minRetryAfterMs = null;
     for (const url of candidates) {
       const remainingMs = deadlineMs - Date.now();
       if (remainingMs < 500) break;
@@ -321,9 +321,15 @@ async function clusterRpcRaw(env, cluster, method, params) {
         if (res.status === 429) {
           saw429 = true;
           sawTransient = true;
+          const rawRa = res.headers.get("Retry-After");
+          const parsedRaSec = rawRa !== null && /^\d+(\.\d+)?$/.test(rawRa.trim()) ? Number(rawRa.trim()) : null;
+          if (parsedRaSec !== null && Number.isFinite(parsedRaSec) && parsedRaSec > 0) {
+            const raMs = Math.round(parsedRaSec * 1000);
+            minRetryAfterMs = minRetryAfterMs === null ? raMs : Math.min(minRetryAfterMs, raMs);
+          }
           lastErr = new HttpError(429, `${cluster} RPC rate-limited (HTTP 429)`, {
             upstream: `${cluster}_rpc`,
-            retryAfterSeconds: Number(res.headers.get("Retry-After")) || 10,
+            retryAfterSeconds: parsedRaSec || 10,
           });
           continue;
         }
@@ -400,18 +406,9 @@ async function getFreshBlockhash(env, cluster) {
   if (cached && nowMs - cached.fetchedAtMs < BLOCKHASH_CACHE_TTL_MS) {
     return cached.value;
   }
-  const existing = blockhashInFlight.get(cacheKey);
-  if (existing) return existing;
-  const p = clusterRpc(env, cluster, "getLatestBlockhash", [{ commitment: "confirmed" }])
-    .then((res) => {
-      blockhashCache.set(cacheKey, { value: res, fetchedAtMs: Date.now() });
-      return res;
-    })
-    .finally(() => {
-      blockhashInFlight.delete(cacheKey);
-    });
-  blockhashInFlight.set(cacheKey, p);
-  return p;
+  const res = await clusterRpc(env, cluster, "getLatestBlockhash", [{ commitment: "confirmed" }]);
+  blockhashCache.set(cacheKey, { value: res, fetchedAtMs: Date.now() });
+  return res;
 }
 
 async function fetchLiveChainClock(env, cluster = "devnet") {
@@ -550,166 +547,154 @@ async function loadMainnetSolLadder(env, { bypassCache = false, maxAgeMs = MAINN
       ageSeconds: Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000),
     };
   }
-  if (mainnetLadderInFlight && mainnetLadderInFlight.rpcKey === rpcKey) {
-    return mainnetLadderInFlight.promise;
-  }
 
-  const run = (async () => {
-    try {
-      const pdas = ALL_MAINNET_SOL_POOLS.map((p) => p.marketPda);
-      const [clock, acctsRes] = await Promise.all([
-        fetchLiveChainClock(env, "mainnet-beta"),
-        mainnetRpc(env, "getMultipleAccounts", [pdas, { encoding: "base64", commitment: "confirmed" }]),
-      ]);
+  try {
+    const pdas = ALL_MAINNET_SOL_POOLS.map((p) => p.marketPda);
+    const [clock, acctsRes] = await Promise.all([
+      fetchLiveChainClock(env, "mainnet-beta"),
+      mainnetRpc(env, "getMultipleAccounts", [pdas, { encoding: "base64", commitment: "confirmed" }]),
+    ]);
 
-      const decodedList = [];
-      const vaultAddrs = [];
-      for (let i = 0; i < ALL_MAINNET_SOL_POOLS.length; i++) {
-        const spec = ALL_MAINNET_SOL_POOLS[i];
-        const acct = acctsRes?.value?.[i];
-        if (!acct?.data?.[0]) {
-          decodedList.push({ spec, decoded: null, invalidReason: "NOT_FOUND_ON_RPC" });
-          continue;
-        }
-        if (acct.owner !== PM_AMM_PROGRAM_ID) {
-          decodedList.push({ spec, decoded: null, invalidReason: "INVALID_PROGRAM_OWNER" });
-          continue;
-        }
-        const decoded = decodeMarketAccount(acct.data[0]);
-        if (decoded.collateralMint !== MAINNET_USDC_MINT) {
-          decodedList.push({ spec, decoded: null, invalidReason: "INVALID_COLLATERAL_MINT" });
-          continue;
-        }
-        if (spec.expectedAuthority && decoded.authority !== spec.expectedAuthority) {
-          decodedList.push({ spec, decoded: null, invalidReason: "UNEXPECTED_POOL_AUTHORITY" });
-          continue;
-        }
-        decodedList.push({ spec, decoded, invalidReason: null });
-        vaultAddrs.push(decoded.vault);
+    const decodedList = [];
+    const vaultAddrs = [];
+    for (let i = 0; i < ALL_MAINNET_SOL_POOLS.length; i++) {
+      const spec = ALL_MAINNET_SOL_POOLS[i];
+      const acct = acctsRes?.value?.[i];
+      if (!acct?.data?.[0]) {
+        decodedList.push({ spec, decoded: null, invalidReason: "NOT_FOUND_ON_RPC" });
+        continue;
       }
-
-      const vaultsRes = vaultAddrs.length
-        ? await mainnetRpc(env, "getMultipleAccounts", [vaultAddrs, { encoding: "jsonParsed", commitment: "confirmed" }]).catch(() => null)
-        : null;
-
-      const vaultMap = new Map();
-      if (vaultsRes?.value) {
-        for (let i = 0; i < vaultAddrs.length; i++) {
-          const ui = vaultsRes.value[i]?.data?.parsed?.info?.tokenAmount?.uiAmount;
-          vaultMap.set(vaultAddrs[i], Number.isFinite(Number(ui)) ? Math.round(Number(ui) * 1e6) / 1e6 : null);
-        }
+      if (acct.owner !== PM_AMM_PROGRAM_ID) {
+        decodedList.push({ spec, decoded: null, invalidReason: "INVALID_PROGRAM_OWNER" });
+        continue;
       }
+      const decoded = decodeMarketAccount(acct.data[0]);
+      if (decoded.collateralMint !== MAINNET_USDC_MINT) {
+        decodedList.push({ spec, decoded: null, invalidReason: "INVALID_COLLATERAL_MINT" });
+        continue;
+      }
+      if (spec.expectedAuthority && decoded.authority !== spec.expectedAuthority) {
+        decodedList.push({ spec, decoded: null, invalidReason: "UNEXPECTED_POOL_AUTHORITY" });
+        continue;
+      }
+      decodedList.push({ spec, decoded, invalidReason: null });
+      vaultAddrs.push(decoded.vault);
+    }
 
-      const allBuiltPools = [];
-      for (const { spec, decoded, invalidReason } of decodedList) {
-        if (!decoded) {
-          allBuiltPools.push({
-            ...spec,
-            cluster: "mainnet-beta",
-            role: spec.isContinuityPool ? "mainnet_sol_continuity" : "mainnet_sol_ladder",
-            liveStatus: invalidReason || "NOT_FOUND_ON_RPC",
-            tradable: false,
-            vaultUsdcUi: null,
-            _state: null,
-            _decoded: null,
-          });
-          continue;
-        }
-        const st = marketState(decoded, clock.nowTs);
-        const tradable = !st.resolved && !st.expired && st.lEff > 0;
-        const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [0.25, 1, 5], clock.nowTs, 100);
-        const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [0.25, 1, 5], clock.nowTs, 100);
-        const endIso = new Date(decoded.endTs * 1000).toISOString();
+    const vaultsRes = vaultAddrs.length
+      ? await mainnetRpc(env, "getMultipleAccounts", [vaultAddrs, { encoding: "jsonParsed", commitment: "confirmed" }]).catch(() => null)
+      : null;
+
+    const vaultMap = new Map();
+    if (vaultsRes?.value) {
+      for (let i = 0; i < vaultAddrs.length; i++) {
+        const ui = vaultsRes.value[i]?.data?.parsed?.info?.tokenAmount?.uiAmount;
+        vaultMap.set(vaultAddrs[i], Number.isFinite(Number(ui)) ? Math.round(Number(ui) * 1e6) / 1e6 : null);
+      }
+    }
+
+    const allBuiltPools = [];
+    for (const { spec, decoded, invalidReason } of decodedList) {
+      if (!decoded) {
         allBuiltPools.push({
-          key: spec.key,
+          ...spec,
           cluster: "mainnet-beta",
           role: spec.isContinuityPool ? "mainnet_sol_continuity" : "mainnet_sol_ladder",
-          isContinuityPool: Boolean(spec.isContinuityPool),
-          symbol: "SOL",
+          liveStatus: invalidReason || "NOT_FOUND_ON_RPC",
+          tradable: false,
+          vaultUsdcUi: null,
+          _state: null,
+          _decoded: null,
+        });
+        continue;
+      }
+      const st = marketState(decoded, clock.nowTs);
+      const tradable = !st.resolved && !st.expired && st.lEff > 0;
+      const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [0.25, 1, 5], clock.nowTs, 100);
+      const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [0.25, 1, 5], clock.nowTs, 100);
+      const endIso = new Date(decoded.endTs * 1000).toISOString();
+      allBuiltPools.push({
+        key: spec.key,
+        cluster: "mainnet-beta",
+        role: spec.isContinuityPool ? "mainnet_sol_continuity" : "mainnet_sol_ladder",
+        isContinuityPool: Boolean(spec.isContinuityPool),
+        symbol: "SOL",
+        strikeUsd: spec.strikeUsd,
+        comparison: spec.comparison,
+        name: decoded.name,
+        marketPda: spec.marketPda,
+        authority: decoded.authority,
+        authorityType: "PREDICT Mainnet Resolver (Off-Chain)",
+        collateralMint: decoded.collateralMint,
+        yesMint: decoded.yesMint,
+        noMint: decoded.noMint,
+        vault: decoded.vault,
+        vaultUsdcUi: vaultMap.get(decoded.vault) ?? null,
+        startTs: decoded.startTs,
+        endTs: decoded.endTs,
+        endIso,
+        initialPriceBps: decoded.initialPriceBps,
+        resolved: st.resolved,
+        expired: st.expired,
+        winner: st.winner,
+        tradable,
+        secondsLeft: st.secondsLeft,
+        spotPriceYes: Math.round(st.priceYes * 1e6) / 1e6,
+        spotPriceNo: Math.round(st.priceNo * 1e6) / 1e6,
+        lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
+        liveStatus: st.resolved ? `RESOLVED_${(st.winner || "").toUpperCase()}` : st.expired ? "PENDING_RESOLUTION_TRADING_CLOSED" : "OPEN_TRADABLE",
+        settlementNote: spec.settlementNote,
+        resolutionContract: {
+          underlying: "SOL",
           strikeUsd: spec.strikeUsd,
-          comparison: spec.comparison,
-          name: decoded.name,
-          marketPda: spec.marketPda,
+          comparison: `YES iff SOL > $${spec.strikeUsd} at ${endIso}, else NO`,
+          resolverAuthority: decoded.authority,
+          oracleNote: spec.settlementNote,
+        },
+        curveYes,
+        curveNo,
+        _state: st,
+        _decoded: {
           authority: decoded.authority,
-          authorityType: "PREDICT Mainnet Resolver (Off-Chain)",
           collateralMint: decoded.collateralMint,
           yesMint: decoded.yesMint,
           noMint: decoded.noMint,
           vault: decoded.vault,
-          vaultUsdcUi: vaultMap.get(decoded.vault) ?? null,
-          startTs: decoded.startTs,
+          name: decoded.name,
           endTs: decoded.endTs,
-          endIso,
-          initialPriceBps: decoded.initialPriceBps,
-          resolved: st.resolved,
-          expired: st.expired,
-          winner: st.winner,
-          tradable,
-          secondsLeft: st.secondsLeft,
-          spotPriceYes: Math.round(st.priceYes * 1e6) / 1e6,
-          spotPriceNo: Math.round(st.priceNo * 1e6) / 1e6,
-          lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
-          liveStatus: st.resolved ? `RESOLVED_${(st.winner || "").toUpperCase()}` : st.expired ? "PENDING_RESOLUTION_TRADING_CLOSED" : "OPEN_TRADABLE",
-          settlementNote: spec.settlementNote,
-          resolutionContract: {
-            underlying: "SOL",
-            strikeUsd: spec.strikeUsd,
-            comparison: `YES iff SOL > $${spec.strikeUsd} at ${endIso}, else NO`,
-            resolverAuthority: decoded.authority,
-            oracleNote: spec.settlementNote,
-          },
-          curveYes,
-          curveNo,
-          _state: st,
-          _decoded: {
-            authority: decoded.authority,
-            collateralMint: decoded.collateralMint,
-            yesMint: decoded.yesMint,
-            noMint: decoded.noMint,
-            vault: decoded.vault,
-            name: decoded.name,
-            endTs: decoded.endTs,
-          },
-        });
-      }
-
-      const dec15Pools = allBuiltPools.filter((p) => !p.isContinuityPool);
-      const continuityPool = allBuiltPools.find((p) => p.isContinuityPool) || null;
-      const dec15HasOpen = dec15Pools.some((p) => p.tradable);
-      const continuityFallbackActive = Boolean(!dec15HasOpen && continuityPool?.tradable);
-      const pools = continuityFallbackActive ? [continuityPool] : dec15Pools;
-
-      const payload = {
-        capturedAt: new Date().toISOString(),
-        mainnetSlot: acctsRes?.context?.slot ?? clock.slot,
-        chainNowTs: clock.nowTs,
-        timeSource: clock.timeSource,
-        programId: PM_AMM_PROGRAM_ID,
-        collateralMint: MAINNET_USDC_MINT,
-        continuityFallbackActive,
-        continuityNotice: continuityFallbackActive
-          ? "All 5 official PREDICT SOL Dec 15 20:00 UTC ladder pools have reached cutoff; automatically shifted to the open official PREDICT SOL > $67 Dec 31 continuity pool (H6Ga4Zh1…)."
-          : null,
-        pools,
-        allPools: allBuiltPools,
-      };
-      mainnetLadderCache = { rpcKey, data: payload, fetchedAtMs: Date.now() };
-      return { ...payload, cacheHit: false, ageSeconds: 0 };
-    } catch (err) {
-      const lastAge = mainnetLadderCache ? Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000) : null;
-      if (err instanceof HttpError) {
-        throw new HttpError(err.status, err.message, { ...err.extra, lastSnapshotAgeSeconds: lastAge });
-      }
-      throw new HttpError(503, sanitizeError(err), { upstream: "mainnet_rpc", retryAfterSeconds: 10, lastSnapshotAgeSeconds: lastAge });
-    } finally {
-      if (mainnetLadderInFlight?.promise === run) {
-        mainnetLadderInFlight = null;
-      }
+        },
+      });
     }
-  })();
 
-  mainnetLadderInFlight = { rpcKey, promise: run };
-  return run;
+    const dec15Pools = allBuiltPools.filter((p) => !p.isContinuityPool);
+    const continuityPool = allBuiltPools.find((p) => p.isContinuityPool) || null;
+    const dec15HasOpen = dec15Pools.some((p) => p.tradable);
+    const continuityFallbackActive = Boolean(!dec15HasOpen && continuityPool?.tradable);
+    const pools = continuityFallbackActive ? [continuityPool] : dec15Pools;
+
+    const payload = {
+      capturedAt: new Date().toISOString(),
+      mainnetSlot: acctsRes?.context?.slot ?? clock.slot,
+      chainNowTs: clock.nowTs,
+      timeSource: clock.timeSource,
+      programId: PM_AMM_PROGRAM_ID,
+      collateralMint: MAINNET_USDC_MINT,
+      continuityFallbackActive,
+      continuityNotice: continuityFallbackActive
+        ? "All 5 official PREDICT SOL Dec 15 20:00 UTC ladder pools have reached cutoff; automatically shifted to the open official PREDICT SOL > $67 Dec 31 continuity pool (H6Ga4Zh1…)."
+        : null,
+      pools,
+      allPools: allBuiltPools,
+    };
+    mainnetLadderCache = { rpcKey, data: payload, fetchedAtMs: Date.now() };
+    return { ...payload, cacheHit: false, ageSeconds: 0 };
+  } catch (err) {
+    const lastAge = mainnetLadderCache ? Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000) : null;
+    if (err instanceof HttpError) {
+      throw new HttpError(err.status, err.message, { ...err.extra, lastSnapshotAgeSeconds: lastAge });
+    }
+    throw new HttpError(503, sanitizeError(err), { upstream: "mainnet_rpc", retryAfterSeconds: 10, lastSnapshotAgeSeconds: lastAge });
+  }
 }
 
 function stripInternal(m) {
