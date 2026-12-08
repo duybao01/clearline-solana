@@ -345,4 +345,9 @@ test("Codex Audit #1 regressions: 429-byte Market decode, 32-char zero pubkey, s
   assert.match(thinDec.strategies.trim.blockingReason, /lacks depth/i);
   assert.match(thinDec.disclosures.scenarioBoundNote, /scenario-bounded/i);
   assert.ok(typeof thinDec.coverQuoteDiagnostics.quotedCount === "number");
+
+  // 6. marketState is idempotent when passed an already-computed MarketState
+  const st1 = marketState(pool, nowTs);
+  const st2 = marketState(st1, nowTs);
+  assert.deepEqual(st2, st1);
 });

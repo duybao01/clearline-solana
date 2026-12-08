@@ -22,7 +22,7 @@ import {
   quoteSwap,
 } from "./pm-amm-core.mjs";
 import { evaluateDecision, parsePhoenixAvgoTrader } from "./decision-engine.mjs";
-import { buildSignedGasDripTx, buildUnsignedSwapTx } from "./solana-tx.mjs";
+import { buildSignedPracticeFaucetTx, buildUnsignedSwapTx } from "./solana-tx.mjs";
 import { PROOF_MANIFEST } from "./proof-data.mjs";
 import { renderDeskPage, renderProofPage } from "./ui.mjs";
 
@@ -38,8 +38,10 @@ const ALLOWED_DEVNET_RPC_METHODS = new Set([
   "getAccountInfo",
 ]);
 
-const GAS_DRIP_LAMPORTS = 4_000_000; // 0.004 SOL (enough for ATA init + several swaps)
-const MIN_SOL_SKIP_DRIP = 3_000_000; // skip drip if wallet already >= 0.003 SOL
+const GAS_DRIP_LAMPORTS = 4_000_000; // 0.004 SOL (ATA rent + several swaps)
+const MIN_SOL_SKIP_DRIP = 3_000_000; // skip SOL top-up if wallet already >= 0.003 SOL
+const RESERVE_MUSDC_DRIP_RAW = 15_000_000n; // 15 Devnet test mUSDC when PREDICT faucet hits 24h cap
+const MIN_MUSDC_SKIP_DRIP = 10_000_000n; // skip mUSDC top-up if wallet already >= 10 mUSDC
 const DRIP_WALLET_COOLDOWN_MS = 60 * 60 * 1000;
 const DRIP_IP_COOLDOWN_MS = 10 * 60 * 1000;
 const dripWalletHistory = new Map();
@@ -74,22 +76,39 @@ function htmlResponse(html, status = 200) {
   });
 }
 
-function getDevnetRpcUrl(env) {
-  return env?.HELIUS_DEVNET_RPC || env?.SOLANA_DEVNET_FALLBACK_RPC || "https://api.devnet.solana.com";
+function getDevnetRpcCandidates(env) {
+  const urls = [];
+  if (env?.HELIUS_DEVNET_RPC) urls.push(env.HELIUS_DEVNET_RPC);
+  urls.push(env?.SOLANA_DEVNET_FALLBACK_RPC || "https://api.devnet.solana.com");
+  return [...new Set(urls)];
+}
+
+async function devnetRpcRaw(env, method, params) {
+  const candidates = getDevnetRpcCandidates(env);
+  let lastErr = null;
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`Devnet RPC HTTP ${res.status}`);
+        continue;
+      }
+      const body = await res.json();
+      return body;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("All Devnet RPC endpoints unavailable");
 }
 
 async function devnetRpc(env, method, params) {
-  const url = getDevnetRpcUrl(env);
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(12_000),
-  });
-  if (!res.ok) {
-    throw new Error(`Devnet RPC HTTP ${res.status}`);
-  }
-  const body = await res.json();
+  const body = await devnetRpcRaw(env, method, params);
   if (body.error) {
     throw new Error(`Devnet RPC error ${body.error.code ?? ""}: ${body.error.message ?? JSON.stringify(body.error)}`);
   }
@@ -326,112 +345,114 @@ async function handleApiFaucet(request, env) {
     return jsonResponse({ ok: false, error: "Invalid Solana Devnet wallet address" }, 400);
   }
 
+  // 1. Try PREDICT's official Devnet faucet first
   const faucetUrl = env?.PREDICT_FAUCET_URL || "https://pm-amm-devnet.vercel.app/api/faucet";
-  let faucetStatus = 500;
+  let faucetStatus = 0;
   let faucetData = {};
+  let predictOk = false;
   try {
     const fRes = await fetch(faucetUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ wallet }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(12_000),
     });
     faucetStatus = fRes.status;
     faucetData = await fRes.json().catch(() => ({}));
+    predictOk = fRes.ok && Boolean(faucetData?.ok);
   } catch (err) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: `PREDICT Devnet faucet unreachable: ${sanitizeError(err)}`,
-        retryAfterSeconds: 30,
-        historicalReceiptsUrl: "/proof",
-      },
-      502,
-    );
+    faucetStatus = 502;
+    faucetData = { error: sanitizeError(err) };
   }
 
-  if (faucetStatus === 429) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: faucetData?.error || "PREDICT Devnet faucet rate-limited (HTTP 429). Wait and retry, or inspect verified historical receipts on /proof.",
-        upstreamStatus: 429,
-        retryAfterSeconds: Number(faucetData?.retryAfterSeconds || 60),
-        historicalReceiptsUrl: "/proof",
-      },
-      429,
-    );
-  }
-
-  if (faucetStatus >= 400 || !faucetData?.ok) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: faucetData?.error || `PREDICT Devnet faucet returned HTTP ${faucetStatus}`,
-        upstreamStatus: faucetStatus,
-        historicalReceiptsUrl: "/proof",
-      },
-      faucetStatus >= 400 ? faucetStatus : 502,
-    );
-  }
-
-  // Check if wallet needs Devnet micro-SOL gas drip (when PREDICT faucet sol reserve is dry)
-  let gasDrip = { attempted: false, sent: false, reason: "faucet_supplied_sol" };
+  // 2. Check wallet balances and top up missing Devnet micro-SOL and/or fallback Devnet test mUSDC from ClearLine Practice Reserve
+  let balLamports = 0;
+  let balMusdcRaw = 0n;
   try {
-    const balRes = await devnetRpc(env, "getBalance", [wallet, { commitment: "confirmed" }]);
-    const balLamports = Number(balRes?.value || 0);
-    if (balLamports >= MIN_SOL_SKIP_DRIP) {
-      gasDrip = { attempted: false, sent: false, reason: "wallet_already_has_gas", balanceSol: balLamports / 1e9 };
-    } else if (!env?.DEVNET_GAS_FUNDER_SECRET) {
-      gasDrip = { attempted: false, sent: false, reason: "gas_drip_not_configured" };
+    const [balRes, tokRes] = await Promise.all([
+      devnetRpc(env, "getBalance", [wallet, { commitment: "confirmed" }]),
+      devnetRpc(env, "getTokenAccountsByOwner", [wallet, { mint: MUSDC_MINT }, { encoding: "jsonParsed", commitment: "confirmed" }]),
+    ]);
+    balLamports = Number(balRes?.value || 0);
+    for (const t of tokRes?.value || []) {
+      balMusdcRaw += BigInt(t.account?.data?.parsed?.info?.tokenAmount?.amount || "0");
+    }
+  } catch {
+    // proceed cautiously
+  }
+
+  const needSol = balLamports < MIN_SOL_SKIP_DRIP ? GAS_DRIP_LAMPORTS : 0;
+  const needMusdc = !predictOk && balMusdcRaw < MIN_MUSDC_SKIP_DRIP ? RESERVE_MUSDC_DRIP_RAW : 0n;
+
+  let reserveDrip = { attempted: false, sent: false, reason: "not_needed" };
+  if ((needSol > 0 || needMusdc > 0n) && env?.DEVNET_GAS_FUNDER_SECRET) {
+    const now = Date.now();
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const lastW = dripWalletHistory.get(wallet) || 0;
+    const ipHits = (dripIpHistory.get(ip) || []).filter((t) => now - t < DRIP_IP_COOLDOWN_MS);
+    if (now - lastW < DRIP_WALLET_COOLDOWN_MS) {
+      reserveDrip = { attempted: true, sent: false, reason: "wallet_cooldown", retryAfterSeconds: Math.ceil((DRIP_WALLET_COOLDOWN_MS - (now - lastW)) / 1000) };
+    } else if (ipHits.length >= 6) {
+      reserveDrip = { attempted: true, sent: false, reason: "ip_rate_limited", retryAfterSeconds: Math.ceil((DRIP_IP_COOLDOWN_MS - (now - ipHits[0])) / 1000) };
     } else {
-      const now = Date.now();
-      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-      const lastW = dripWalletHistory.get(wallet) || 0;
-      const ipHits = (dripIpHistory.get(ip) || []).filter((t) => now - t < DRIP_IP_COOLDOWN_MS);
-      if (now - lastW < DRIP_WALLET_COOLDOWN_MS) {
-        gasDrip = { attempted: true, sent: false, reason: "wallet_cooldown", retryAfterSeconds: Math.ceil((DRIP_WALLET_COOLDOWN_MS - (now - lastW)) / 1000) };
-      } else if (ipHits.length >= 4) {
-        gasDrip = { attempted: true, sent: false, reason: "ip_rate_limited", retryAfterSeconds: Math.ceil((DRIP_IP_COOLDOWN_MS - (now - ipHits[0])) / 1000) };
-      } else {
+      try {
         const secretArr = JSON.parse(env.DEVNET_GAS_FUNDER_SECRET);
         const bh = await devnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]);
-        const signed = buildSignedGasDripTx({
+        const signed = buildSignedPracticeFaucetTx({
           funderSecretArray: secretArr,
           recipientPubkeyStr: wallet,
-          lamports: GAS_DRIP_LAMPORTS,
+          lamports: needSol,
+          musdcRaw: needMusdc,
           recentBlockhash: bh.value.blockhash,
         });
         const sig = await devnetRpc(env, "sendTransaction", [signed.rawBase64, { encoding: "base64", preflightCommitment: "confirmed" }]);
         dripWalletHistory.set(wallet, now);
         ipHits.push(now);
         dripIpHistory.set(ip, ipHits);
-        gasDrip = {
+        reserveDrip = {
           attempted: true,
           sent: true,
-          lamports: GAS_DRIP_LAMPORTS,
-          sol: GAS_DRIP_LAMPORTS / 1e9,
+          lamports: needSol,
+          sol: needSol / 1e9,
+          musdcUi: Number(needMusdc) / 1e6,
           signature: sig,
           funder: signed.funderPubkey,
-          note: "Devnet-only micro-SOL gas top-up (PREDICT faucet SOL reserve was 0).",
+          note: predictOk
+            ? "Devnet-only micro-SOL gas top-up (PREDICT faucet SOL reserve was 0)."
+            : `Supplied from ClearLine Devnet Practice Reserve because upstream PREDICT faucet returned HTTP ${faucetStatus} (${faucetData?.error || "daily cap"}).`,
         };
+      } catch (err) {
+        reserveDrip = { attempted: true, sent: false, reason: sanitizeError(err) };
       }
     }
-  } catch (err) {
-    gasDrip = { attempted: true, sent: false, reason: sanitizeError(err) };
+  }
+
+  // If neither PREDICT faucet nor ClearLine Practice Reserve supplied mUSDC (and wallet still lacks mUSDC), return honest 429/error
+  if (!predictOk && !reserveDrip.sent && balMusdcRaw < MIN_MUSDC_SKIP_DRIP) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: faucetData?.error || `PREDICT Devnet faucet returned HTTP ${faucetStatus} and ClearLine reserve was unavailable (${reserveDrip.reason}).`,
+        upstreamStatus: faucetStatus,
+        retryAfterSeconds: reserveDrip.retryAfterSeconds || Number(faucetData?.retryAfterSeconds || 60),
+        historicalReceiptsUrl: "/proof",
+      },
+      faucetStatus === 429 ? 429 : 502,
+    );
   }
 
   return jsonResponse({
     ok: true,
     cluster: "devnet",
     wallet,
+    source: predictOk ? "predict_faucet_plus_gas_drip" : "clearline_devnet_practice_reserve",
     musdc: {
-      amount: faucetData.amount ?? 1000,
-      signature: faucetData.signature ?? null,
-      upstreamSol: faucetData.sol ?? 0,
-      upstreamSolSkipped: faucetData.solSkipped ?? null,
+      amount: predictOk ? (faucetData.amount ?? 1000) : (reserveDrip.sent ? reserveDrip.musdcUi : Number(balMusdcRaw) / 1e6),
+      signature: predictOk ? (faucetData.signature ?? null) : (reserveDrip.signature ?? null),
+      upstreamStatus: faucetStatus,
+      upstreamError: predictOk ? null : (faucetData?.error || `HTTP ${faucetStatus}`),
     },
-    gasDrip,
+    gasDrip: reserveDrip,
   });
 }
 
@@ -546,8 +567,11 @@ async function handleApiRpcProxy(request, env) {
   }
   const params = Array.isArray(body?.params) ? body.params : [];
   try {
-    const result = await devnetRpc(env, method, params);
-    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, result }, 200);
+    const rpcBody = await devnetRpcRaw(env, method, params);
+    if (rpcBody?.error) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: rpcBody.error.code ?? -32000, message: sanitizeError(rpcBody.error.message || JSON.stringify(rpcBody.error)), data: rpcBody.error.data ?? undefined } }, 200);
+    }
+    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, result: rpcBody?.result }, 200);
   } catch (err) {
     return jsonResponse(
       { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32000, message: sanitizeError(err) } },

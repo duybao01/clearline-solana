@@ -113,7 +113,7 @@ nav.tabs a.active, .btn.primary {
   padding: 8px 12px; min-width: 125px; flex: 1;
 }
 .kpi .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.kpi .v { font-size: 15px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+.kpi .v { font-size: 13.5px; font-weight: 700; font-family: var(--mono); margin-top: 2px; word-break: break-word; }
 input, select {
   background: #080f1d; color: var(--text); border: 1px solid var(--border);
   border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: var(--mono);
@@ -635,7 +635,14 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
 
       const legend = strats.map((st, i) => '<g transform="translate(' + (PL + i * 155) + ',12)"><line x1="0" y1="0" x2="18" y2="0" stroke="' + st.color + '" stroke-width="2.5" stroke-dasharray="' + st.dash + '"/><text x="24" y="4" fill="#cbd5e1" font-size="11" font-family="monospace">' + st.label + '</text></g>').join("");
 
-      const xTicks = pts.map((p) => '<text x="' + sx(p.price).toFixed(1) + '" y="' + (H - 12) + '" text-anchor="middle" fill="#8ea1c2" font-size="10" font-family="monospace">$' + p.price.toFixed(2) + '</text>').join("");
+      let lastTickX = -999;
+      const xTicks = pts.map((p, idx) => {
+        const x = sx(p.price);
+        const stagger = (x - lastTickX) < 54;
+        if (!stagger) lastTickX = x;
+        const y = stagger ? (H - 3) : (H - 15);
+        return '<text x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="middle" fill="' + (p.id === "pin_risk" ? "#f87171" : "#8ea1c2") + '" font-size="10" font-family="monospace">$' + p.price.toFixed(2) + '</text>';
+      }).join("");
 
       return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:860px;background:#080f1d;border:1px solid #1e2d4a;border-radius:10px;">'
         + legend
@@ -876,9 +883,12 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
           $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Faucet Notice (HTTP ' + r.status + '):</strong> ' + (j.error || "Rate-limited") + ' — You can retry shortly or inspect verified historical receipts on <a href="/proof">/proof</a>.</div>';
           return;
         }
-        logExec("Faucet OK: +" + j.musdc.amount + " mUSDC (sig: " + (j.musdc.signature || "ok") + "). Gas drip: " + JSON.stringify(j.gasDrip));
-        $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>Burner Funded on Solana Devnet:</strong> +' + j.musdc.amount + ' mUSDC' + (j.gasDrip?.sent ? ' + ' + j.gasDrip.sol + ' SOL micro-gas drip' : '') + '. Wait ~2s for finality, then click Preview & Verify.</div>';
-        setTimeout(refreshBalances, 2200);
+        const srcNote = j.source === "clearline_devnet_practice_reserve"
+          ? " (ClearLine Devnet Practice Reserve — upstream PREDICT faucet hit 24h cap)"
+          : " (PREDICT Devnet Faucet)";
+        logExec("Faucet OK" + srcNote + ": +" + j.musdc.amount + " mUSDC (sig: " + (j.musdc.signature || "ok") + "). Reserve/Gas: " + JSON.stringify(j.gasDrip));
+        $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>Burner Funded on Solana Devnet' + srcNote + ':</strong> +' + j.musdc.amount + ' mUSDC' + (j.gasDrip?.sent && j.gasDrip.sol > 0 ? ' + ' + j.gasDrip.sol + ' SOL micro-gas' : '') + '. Wait ~2s for finality, then click Preview & Verify.</div>';
+        setTimeout(refreshBalances, 2500);
       } catch (err) {
         logExec("Faucet error: " + (err.message || err));
       } finally {
@@ -962,6 +972,7 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
         return;
       }
       const btn = $("btnConfirmSign");
+      const origLabel = btn.textContent;
       btn.disabled = true;
       btn.textContent = "Signing & Broadcasting...";
       try {
@@ -1015,6 +1026,7 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
         $("execReceiptWrap").innerHTML = '<div class="notice err">Broadcast error: ' + (err.message || err) + '</div>';
       } finally {
         btn.disabled = false;
+        btn.textContent = origLabel;
       }
     }
 

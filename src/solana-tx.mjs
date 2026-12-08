@@ -14,6 +14,7 @@ import {
 import {
   TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
+  createTransferInstruction,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import {
@@ -147,24 +148,56 @@ export function buildUnsignedSwapTx({
 }
 
 /**
- * Build and sign a small Devnet SOL gas drip transfer using Worker secret keypair.
+ * Build and sign an atomic Devnet practice top-up TX (optional micro-SOL + optional test mUSDC)
+ * from ClearLine's dedicated Devnet Practice Reserve (`DEVNET_GAS_FUNDER_SECRET`).
  */
-export function buildSignedGasDripTx({ funderSecretArray, recipientPubkeyStr, lamports, recentBlockhash }) {
+export function buildSignedPracticeFaucetTx({
+  funderSecretArray,
+  recipientPubkeyStr,
+  lamports = 0,
+  musdcRaw = 0n,
+  recentBlockhash,
+}) {
   const funder = Keypair.fromSecretKey(Uint8Array.from(funderSecretArray));
   const recipient = new PublicKey(recipientPubkeyStr);
-  const tx = new Transaction({ feePayer: funder.publicKey, recentBlockhash }).add(
-    SystemProgram.transfer({
-      fromPubkey: funder.publicKey,
-      toPubkey: recipient,
-      lamports,
-    }),
-  );
+  const mint = new PublicKey(MUSDC_MINT);
+  const tx = new Transaction({ feePayer: funder.publicKey, recentBlockhash });
+
+  if (lamports > 0) {
+    tx.add(
+      SystemProgram.transfer({
+        fromPubkey: funder.publicKey,
+        toPubkey: recipient,
+        lamports,
+      }),
+    );
+  }
+  const amtMusdc = BigInt(musdcRaw || 0);
+  if (amtMusdc > 0n) {
+    const srcAta = getAssociatedTokenAddressSync(mint, funder.publicKey);
+    const dstAta = getAssociatedTokenAddressSync(mint, recipient);
+    tx.add(
+      createAssociatedTokenAccountIdempotentInstruction(funder.publicKey, dstAta, recipient, mint),
+      createTransferInstruction(srcAta, dstAta, funder.publicKey, amtMusdc),
+    );
+  }
+  if (tx.instructions.length === 0) throw new Error("No transfer instructions to build");
   tx.sign(funder);
   const raw = tx.serialize();
   return {
     funderPubkey: funder.publicKey.toBase58(),
     rawBase64: btoa(String.fromCharCode(...raw)),
   };
+}
+
+export function buildSignedGasDripTx({ funderSecretArray, recipientPubkeyStr, lamports, recentBlockhash }) {
+  return buildSignedPracticeFaucetTx({
+    funderSecretArray,
+    recipientPubkeyStr,
+    lamports,
+    musdcRaw: 0n,
+    recentBlockhash,
+  });
 }
 
 function readCompactU16(bytes, pos) {

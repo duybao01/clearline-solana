@@ -231,6 +231,9 @@ function toNum(v) {
  * Accepts either a decoded `decodeMarketAccount()` object or an Anchor SDK `MarketAccount`.
  */
 export function marketState(m, now = Math.floor(Date.now() / 1000)) {
+  if (m && m.lEff !== undefined && m.x !== undefined && m.y !== undefined && m.reserveYes === undefined) {
+    return m;
+  }
   const endTs = toNum(m.endTs);
   const lastAccrualTs = toNum(m.lastAccrualTs);
   const lZero = typeof m.lZero === "number" ? m.lZero : i80f48ToNumber(m.lZero);
