@@ -92,7 +92,11 @@ const dripWalletHistory = new Map();
 const dripIpHistory = new Map();
 
 const MAINNET_LADDER_CACHE_TTL_MS = 10_000;
+const BLOCKHASH_CACHE_TTL_MS = 3_000;
 let mainnetLadderCache = null;
+let mainnetLadderInFlight = null;
+const blockhashCache = new Map();
+const blockhashInFlight = new Map();
 
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" rx="4" fill="#101216" stroke="#323846" stroke-width="2"/><rect x="1" y="1" width="4" height="34" fill="#71D6AF"/><text x="20" y="23.5" text-anchor="middle" font-family="ui-monospace,Consolas,monospace" font-weight="800" font-size="14" fill="#EEF0F4">CL</text></svg>`;
 
@@ -291,68 +295,87 @@ function getRpcCandidates(env, cluster = "devnet") {
 async function clusterRpcRaw(env, cluster, method, params) {
   const candidates = getRpcCandidates(env, cluster);
   const deadlineMs = Date.now() + 14_000;
+  const retryDelaysMs = [0, 450, 1100];
   let lastErr = null;
   let saw429 = false;
-  for (const url of candidates) {
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs < 500) break;
-    const attemptTimeoutMs = Math.min(6_500, remainingMs);
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-        signal: AbortSignal.timeout(attemptTimeoutMs),
-      });
-      if (res.status === 429) {
-        saw429 = true;
-        lastErr = new HttpError(429, `${cluster} RPC rate-limited (HTTP 429)`, {
-          upstream: `${cluster}_rpc`,
-          retryAfterSeconds: Number(res.headers.get("Retry-After")) || 10,
+  let sawTransient = false;
+  for (let pass = 0; pass < retryDelaysMs.length; pass++) {
+    if (pass > 0) {
+      if (!saw429 && !sawTransient) break;
+      const delay = retryDelaysMs[pass];
+      if (deadlineMs - Date.now() < delay + 800) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    sawTransient = false;
+    for (const url of candidates) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs < 500) break;
+      const attemptTimeoutMs = Math.min(6_500, remainingMs);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          signal: AbortSignal.timeout(attemptTimeoutMs),
         });
-        continue;
-      }
-      if (res.status === 401 || res.status === 403 || res.status >= 500) {
-        lastErr = new HttpError(502, `${cluster} RPC HTTP ${res.status}`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
-        continue;
-      }
-      const body = await res.json();
-      // Validate strict JSON-RPC envelope (empty {} or malformed response MUST fail over!)
-      const hasResult = body && typeof body === "object" && !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, "result");
-      const hasError = body && typeof body === "object" && !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, "error") && body.error !== null && body.error !== undefined;
-      if (!hasResult && !hasError) {
-        lastErr = new HttpError(502, `${cluster} RPC returned malformed JSON-RPC envelope`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
-        continue;
-      }
-      if (hasError) {
-        if (typeof body.error !== "object" || Array.isArray(body.error)) {
-          lastErr = new HttpError(502, `${cluster} RPC returned malformed JSON-RPC error`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
-          continue;
-        }
-        const hasValidCode = typeof body.error.code === "number" && Number.isFinite(body.error.code);
-        const errMsg = typeof body.error.message === "string" ? body.error.message.trim() : "";
-        // Empty error: {} (neither numeric code nor non-empty message) is malformed/unhealthy -> fail over!
-        if (!hasValidCode && !errMsg) {
-          lastErr = new HttpError(502, `${cluster} RPC returned empty JSON-RPC error object`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
-          continue;
-        }
-        const errCode = hasValidCode ? body.error.code : NaN;
-        if (errCode === 429 || /too many requests|rate limit/i.test(errMsg)) {
+        if (res.status === 429) {
           saw429 = true;
-          lastErr = new HttpError(429, `${cluster} RPC rate-limited`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 10 });
-          continue;
-        }
-        if (TRANSIENT_RPC_ERROR_CODES.has(errCode) || TRANSIENT_RPC_MSG_RE.test(errMsg)) {
-          lastErr = new HttpError(503, `${cluster} RPC transient node error (${hasValidCode ? errCode : "unknown"}): ${errMsg || "unhealthy"}`, {
+          sawTransient = true;
+          lastErr = new HttpError(429, `${cluster} RPC rate-limited (HTTP 429)`, {
             upstream: `${cluster}_rpc`,
-            retryAfterSeconds: 5,
+            retryAfterSeconds: Number(res.headers.get("Retry-After")) || 10,
           });
           continue;
         }
+        if (res.status === 401 || res.status === 403 || res.status >= 500) {
+          sawTransient = true;
+          lastErr = new HttpError(502, `${cluster} RPC HTTP ${res.status}`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
+          continue;
+        }
+        const body = await res.json();
+        // Validate strict JSON-RPC envelope (empty {} or malformed response MUST fail over!)
+        const hasResult = body && typeof body === "object" && !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, "result");
+        const hasError = body && typeof body === "object" && !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, "error") && body.error !== null && body.error !== undefined;
+        if (!hasResult && !hasError) {
+          sawTransient = true;
+          lastErr = new HttpError(502, `${cluster} RPC returned malformed JSON-RPC envelope`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
+          continue;
+        }
+        if (hasError) {
+          if (typeof body.error !== "object" || Array.isArray(body.error)) {
+            sawTransient = true;
+            lastErr = new HttpError(502, `${cluster} RPC returned malformed JSON-RPC error`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
+            continue;
+          }
+          const hasValidCode = typeof body.error.code === "number" && Number.isFinite(body.error.code);
+          const errMsg = typeof body.error.message === "string" ? body.error.message.trim() : "";
+          // Empty error: {} (neither numeric code nor non-empty message) is malformed/unhealthy -> fail over!
+          if (!hasValidCode && !errMsg) {
+            sawTransient = true;
+            lastErr = new HttpError(502, `${cluster} RPC returned empty JSON-RPC error object`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 5 });
+            continue;
+          }
+          const errCode = hasValidCode ? body.error.code : NaN;
+          if (errCode === 429 || /too many requests|rate limit/i.test(errMsg)) {
+            saw429 = true;
+            sawTransient = true;
+            lastErr = new HttpError(429, `${cluster} RPC rate-limited`, { upstream: `${cluster}_rpc`, retryAfterSeconds: 10 });
+            continue;
+          }
+          if (TRANSIENT_RPC_ERROR_CODES.has(errCode) || TRANSIENT_RPC_MSG_RE.test(errMsg)) {
+            sawTransient = true;
+            lastErr = new HttpError(503, `${cluster} RPC transient node error (${hasValidCode ? errCode : "unknown"}): ${errMsg || "unhealthy"}`, {
+              upstream: `${cluster}_rpc`,
+              retryAfterSeconds: 5,
+            });
+            continue;
+          }
+        }
+        return body;
+      } catch (err) {
+        sawTransient = true;
+        lastErr = err;
       }
-      return body;
-    } catch (err) {
-      lastErr = err;
     }
   }
   if (saw429 && lastErr instanceof HttpError) throw lastErr;
@@ -369,6 +392,27 @@ async function clusterRpc(env, cluster, method, params) {
 
 const devnetRpc = (env, method, params) => clusterRpc(env, "devnet", method, params);
 const mainnetRpc = (env, method, params) => clusterRpc(env, "mainnet-beta", method, params);
+
+async function getFreshBlockhash(env, cluster) {
+  const cacheKey = `${cluster}:${getRpcCandidates(env, cluster)[0] || "default"}`;
+  const nowMs = Date.now();
+  const cached = blockhashCache.get(cacheKey);
+  if (cached && nowMs - cached.fetchedAtMs < BLOCKHASH_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const existing = blockhashInFlight.get(cacheKey);
+  if (existing) return existing;
+  const p = clusterRpc(env, cluster, "getLatestBlockhash", [{ commitment: "confirmed" }])
+    .then((res) => {
+      blockhashCache.set(cacheKey, { value: res, fetchedAtMs: Date.now() });
+      return res;
+    })
+    .finally(() => {
+      blockhashInFlight.delete(cacheKey);
+    });
+  blockhashInFlight.set(cacheKey, p);
+  return p;
+}
 
 async function fetchLiveChainClock(env, cluster = "devnet") {
   const slot = await clusterRpc(env, cluster, "getSlot", [{ commitment: "confirmed" }]);
@@ -495,163 +539,177 @@ async function loadLiveMarkets(env) {
  * Batch-read all 5 official Solana Mainnet PREDICT SOL Dec 15 pools + their USDC vaults.
  * Uses a 10s edge cache to prevent Mainnet 429 storms; throws typed 429/503 with snapshot age if upstream fails.
  */
-async function loadMainnetSolLadder(env, { bypassCache = false } = {}) {
+async function loadMainnetSolLadder(env, { bypassCache = false, maxAgeMs = MAINNET_LADDER_CACHE_TTL_MS } = {}) {
+  const rpcKey = getRpcCandidates(env, "mainnet-beta")[0] || "default";
   const nowMs = Date.now();
-  if (!bypassCache && mainnetLadderCache && nowMs - mainnetLadderCache.fetchedAtMs < MAINNET_LADDER_CACHE_TTL_MS) {
+  const effectiveTtl = bypassCache ? 0 : maxAgeMs;
+  if (effectiveTtl > 0 && mainnetLadderCache && mainnetLadderCache.rpcKey === rpcKey && nowMs - mainnetLadderCache.fetchedAtMs < effectiveTtl) {
     return {
       ...mainnetLadderCache.data,
       cacheHit: true,
       ageSeconds: Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000),
     };
   }
+  if (mainnetLadderInFlight && mainnetLadderInFlight.rpcKey === rpcKey) {
+    return mainnetLadderInFlight.promise;
+  }
 
-  try {
-    const pdas = ALL_MAINNET_SOL_POOLS.map((p) => p.marketPda);
-    const [clock, acctsRes] = await Promise.all([
-      fetchLiveChainClock(env, "mainnet-beta"),
-      mainnetRpc(env, "getMultipleAccounts", [pdas, { encoding: "base64", commitment: "confirmed" }]),
-    ]);
+  const run = (async () => {
+    try {
+      const pdas = ALL_MAINNET_SOL_POOLS.map((p) => p.marketPda);
+      const [clock, acctsRes] = await Promise.all([
+        fetchLiveChainClock(env, "mainnet-beta"),
+        mainnetRpc(env, "getMultipleAccounts", [pdas, { encoding: "base64", commitment: "confirmed" }]),
+      ]);
 
-    const decodedList = [];
-    const vaultAddrs = [];
-    for (let i = 0; i < ALL_MAINNET_SOL_POOLS.length; i++) {
-      const spec = ALL_MAINNET_SOL_POOLS[i];
-      const acct = acctsRes?.value?.[i];
-      if (!acct?.data?.[0]) {
-        decodedList.push({ spec, decoded: null, invalidReason: "NOT_FOUND_ON_RPC" });
-        continue;
+      const decodedList = [];
+      const vaultAddrs = [];
+      for (let i = 0; i < ALL_MAINNET_SOL_POOLS.length; i++) {
+        const spec = ALL_MAINNET_SOL_POOLS[i];
+        const acct = acctsRes?.value?.[i];
+        if (!acct?.data?.[0]) {
+          decodedList.push({ spec, decoded: null, invalidReason: "NOT_FOUND_ON_RPC" });
+          continue;
+        }
+        if (acct.owner !== PM_AMM_PROGRAM_ID) {
+          decodedList.push({ spec, decoded: null, invalidReason: "INVALID_PROGRAM_OWNER" });
+          continue;
+        }
+        const decoded = decodeMarketAccount(acct.data[0]);
+        if (decoded.collateralMint !== MAINNET_USDC_MINT) {
+          decodedList.push({ spec, decoded: null, invalidReason: "INVALID_COLLATERAL_MINT" });
+          continue;
+        }
+        if (spec.expectedAuthority && decoded.authority !== spec.expectedAuthority) {
+          decodedList.push({ spec, decoded: null, invalidReason: "UNEXPECTED_POOL_AUTHORITY" });
+          continue;
+        }
+        decodedList.push({ spec, decoded, invalidReason: null });
+        vaultAddrs.push(decoded.vault);
       }
-      if (acct.owner !== PM_AMM_PROGRAM_ID) {
-        decodedList.push({ spec, decoded: null, invalidReason: "INVALID_PROGRAM_OWNER" });
-        continue;
-      }
-      const decoded = decodeMarketAccount(acct.data[0]);
-      if (decoded.collateralMint !== MAINNET_USDC_MINT) {
-        decodedList.push({ spec, decoded: null, invalidReason: "INVALID_COLLATERAL_MINT" });
-        continue;
-      }
-      if (spec.expectedAuthority && decoded.authority !== spec.expectedAuthority) {
-        decodedList.push({ spec, decoded: null, invalidReason: "UNEXPECTED_POOL_AUTHORITY" });
-        continue;
-      }
-      decodedList.push({ spec, decoded, invalidReason: null });
-      vaultAddrs.push(decoded.vault);
-    }
 
-    const vaultsRes = vaultAddrs.length
-      ? await mainnetRpc(env, "getMultipleAccounts", [vaultAddrs, { encoding: "jsonParsed", commitment: "confirmed" }]).catch(() => null)
-      : null;
+      const vaultsRes = vaultAddrs.length
+        ? await mainnetRpc(env, "getMultipleAccounts", [vaultAddrs, { encoding: "jsonParsed", commitment: "confirmed" }]).catch(() => null)
+        : null;
 
-    const vaultMap = new Map();
-    if (vaultsRes?.value) {
-      for (let i = 0; i < vaultAddrs.length; i++) {
-        const ui = vaultsRes.value[i]?.data?.parsed?.info?.tokenAmount?.uiAmount;
-        vaultMap.set(vaultAddrs[i], Number.isFinite(Number(ui)) ? Math.round(Number(ui) * 1e6) / 1e6 : null);
+      const vaultMap = new Map();
+      if (vaultsRes?.value) {
+        for (let i = 0; i < vaultAddrs.length; i++) {
+          const ui = vaultsRes.value[i]?.data?.parsed?.info?.tokenAmount?.uiAmount;
+          vaultMap.set(vaultAddrs[i], Number.isFinite(Number(ui)) ? Math.round(Number(ui) * 1e6) / 1e6 : null);
+        }
       }
-    }
 
-    const allBuiltPools = [];
-    for (const { spec, decoded, invalidReason } of decodedList) {
-      if (!decoded) {
+      const allBuiltPools = [];
+      for (const { spec, decoded, invalidReason } of decodedList) {
+        if (!decoded) {
+          allBuiltPools.push({
+            ...spec,
+            cluster: "mainnet-beta",
+            role: spec.isContinuityPool ? "mainnet_sol_continuity" : "mainnet_sol_ladder",
+            liveStatus: invalidReason || "NOT_FOUND_ON_RPC",
+            tradable: false,
+            vaultUsdcUi: null,
+            _state: null,
+            _decoded: null,
+          });
+          continue;
+        }
+        const st = marketState(decoded, clock.nowTs);
+        const tradable = !st.resolved && !st.expired && st.lEff > 0;
+        const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [0.25, 1, 5], clock.nowTs, 100);
+        const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [0.25, 1, 5], clock.nowTs, 100);
+        const endIso = new Date(decoded.endTs * 1000).toISOString();
         allBuiltPools.push({
-          ...spec,
+          key: spec.key,
           cluster: "mainnet-beta",
           role: spec.isContinuityPool ? "mainnet_sol_continuity" : "mainnet_sol_ladder",
-          liveStatus: invalidReason || "NOT_FOUND_ON_RPC",
-          tradable: false,
-          vaultUsdcUi: null,
-          _state: null,
-          _decoded: null,
-        });
-        continue;
-      }
-      const st = marketState(decoded, clock.nowTs);
-      const tradable = !st.resolved && !st.expired && st.lEff > 0;
-      const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [0.25, 1, 5], clock.nowTs, 100);
-      const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [0.25, 1, 5], clock.nowTs, 100);
-      const endIso = new Date(decoded.endTs * 1000).toISOString();
-      allBuiltPools.push({
-        key: spec.key,
-        cluster: "mainnet-beta",
-        role: spec.isContinuityPool ? "mainnet_sol_continuity" : "mainnet_sol_ladder",
-        isContinuityPool: Boolean(spec.isContinuityPool),
-        symbol: "SOL",
-        strikeUsd: spec.strikeUsd,
-        comparison: spec.comparison,
-        name: decoded.name,
-        marketPda: spec.marketPda,
-        authority: decoded.authority,
-        authorityType: "PREDICT Mainnet Resolver (Off-Chain)",
-        collateralMint: decoded.collateralMint,
-        yesMint: decoded.yesMint,
-        noMint: decoded.noMint,
-        vault: decoded.vault,
-        vaultUsdcUi: vaultMap.get(decoded.vault) ?? null,
-        startTs: decoded.startTs,
-        endTs: decoded.endTs,
-        endIso,
-        initialPriceBps: decoded.initialPriceBps,
-        resolved: st.resolved,
-        expired: st.expired,
-        winner: st.winner,
-        tradable,
-        secondsLeft: st.secondsLeft,
-        spotPriceYes: Math.round(st.priceYes * 1e6) / 1e6,
-        spotPriceNo: Math.round(st.priceNo * 1e6) / 1e6,
-        lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
-        liveStatus: st.resolved ? `RESOLVED_${(st.winner || "").toUpperCase()}` : st.expired ? "PENDING_RESOLUTION_TRADING_CLOSED" : "OPEN_TRADABLE",
-        settlementNote: spec.settlementNote,
-        resolutionContract: {
-          underlying: "SOL",
+          isContinuityPool: Boolean(spec.isContinuityPool),
+          symbol: "SOL",
           strikeUsd: spec.strikeUsd,
-          comparison: `YES iff SOL > $${spec.strikeUsd} at ${endIso}, else NO`,
-          resolverAuthority: decoded.authority,
-          oracleNote: spec.settlementNote,
-        },
-        curveYes,
-        curveNo,
-        _state: st,
-        _decoded: {
+          comparison: spec.comparison,
+          name: decoded.name,
+          marketPda: spec.marketPda,
           authority: decoded.authority,
+          authorityType: "PREDICT Mainnet Resolver (Off-Chain)",
           collateralMint: decoded.collateralMint,
           yesMint: decoded.yesMint,
           noMint: decoded.noMint,
           vault: decoded.vault,
-          name: decoded.name,
+          vaultUsdcUi: vaultMap.get(decoded.vault) ?? null,
+          startTs: decoded.startTs,
           endTs: decoded.endTs,
-        },
-      });
-    }
+          endIso,
+          initialPriceBps: decoded.initialPriceBps,
+          resolved: st.resolved,
+          expired: st.expired,
+          winner: st.winner,
+          tradable,
+          secondsLeft: st.secondsLeft,
+          spotPriceYes: Math.round(st.priceYes * 1e6) / 1e6,
+          spotPriceNo: Math.round(st.priceNo * 1e6) / 1e6,
+          lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
+          liveStatus: st.resolved ? `RESOLVED_${(st.winner || "").toUpperCase()}` : st.expired ? "PENDING_RESOLUTION_TRADING_CLOSED" : "OPEN_TRADABLE",
+          settlementNote: spec.settlementNote,
+          resolutionContract: {
+            underlying: "SOL",
+            strikeUsd: spec.strikeUsd,
+            comparison: `YES iff SOL > $${spec.strikeUsd} at ${endIso}, else NO`,
+            resolverAuthority: decoded.authority,
+            oracleNote: spec.settlementNote,
+          },
+          curveYes,
+          curveNo,
+          _state: st,
+          _decoded: {
+            authority: decoded.authority,
+            collateralMint: decoded.collateralMint,
+            yesMint: decoded.yesMint,
+            noMint: decoded.noMint,
+            vault: decoded.vault,
+            name: decoded.name,
+            endTs: decoded.endTs,
+          },
+        });
+      }
 
-    const dec15Pools = allBuiltPools.filter((p) => !p.isContinuityPool);
-    const continuityPool = allBuiltPools.find((p) => p.isContinuityPool) || null;
-    const dec15HasOpen = dec15Pools.some((p) => p.tradable);
-    const continuityFallbackActive = Boolean(!dec15HasOpen && continuityPool?.tradable);
-    const pools = continuityFallbackActive ? [continuityPool] : dec15Pools;
+      const dec15Pools = allBuiltPools.filter((p) => !p.isContinuityPool);
+      const continuityPool = allBuiltPools.find((p) => p.isContinuityPool) || null;
+      const dec15HasOpen = dec15Pools.some((p) => p.tradable);
+      const continuityFallbackActive = Boolean(!dec15HasOpen && continuityPool?.tradable);
+      const pools = continuityFallbackActive ? [continuityPool] : dec15Pools;
 
-    const payload = {
-      capturedAt: new Date().toISOString(),
-      mainnetSlot: acctsRes?.context?.slot ?? clock.slot,
-      chainNowTs: clock.nowTs,
-      timeSource: clock.timeSource,
-      programId: PM_AMM_PROGRAM_ID,
-      collateralMint: MAINNET_USDC_MINT,
-      continuityFallbackActive,
-      continuityNotice: continuityFallbackActive
-        ? "All 5 official PREDICT SOL Dec 15 20:00 UTC ladder pools have reached cutoff; automatically shifted to the open official PREDICT SOL > $67 Dec 31 continuity pool (H6Ga4Zh1…)."
-        : null,
-      pools,
-      allPools: allBuiltPools,
-    };
-    mainnetLadderCache = { data: payload, fetchedAtMs: nowMs };
-    return { ...payload, cacheHit: false, ageSeconds: 0 };
-  } catch (err) {
-    const lastAge = mainnetLadderCache ? Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000) : null;
-    if (err instanceof HttpError) {
-      throw new HttpError(err.status, err.message, { ...err.extra, lastSnapshotAgeSeconds: lastAge });
+      const payload = {
+        capturedAt: new Date().toISOString(),
+        mainnetSlot: acctsRes?.context?.slot ?? clock.slot,
+        chainNowTs: clock.nowTs,
+        timeSource: clock.timeSource,
+        programId: PM_AMM_PROGRAM_ID,
+        collateralMint: MAINNET_USDC_MINT,
+        continuityFallbackActive,
+        continuityNotice: continuityFallbackActive
+          ? "All 5 official PREDICT SOL Dec 15 20:00 UTC ladder pools have reached cutoff; automatically shifted to the open official PREDICT SOL > $67 Dec 31 continuity pool (H6Ga4Zh1…)."
+          : null,
+        pools,
+        allPools: allBuiltPools,
+      };
+      mainnetLadderCache = { rpcKey, data: payload, fetchedAtMs: Date.now() };
+      return { ...payload, cacheHit: false, ageSeconds: 0 };
+    } catch (err) {
+      const lastAge = mainnetLadderCache ? Math.round((nowMs - mainnetLadderCache.fetchedAtMs) / 1000) : null;
+      if (err instanceof HttpError) {
+        throw new HttpError(err.status, err.message, { ...err.extra, lastSnapshotAgeSeconds: lastAge });
+      }
+      throw new HttpError(503, sanitizeError(err), { upstream: "mainnet_rpc", retryAfterSeconds: 10, lastSnapshotAgeSeconds: lastAge });
+    } finally {
+      if (mainnetLadderInFlight?.promise === run) {
+        mainnetLadderInFlight = null;
+      }
     }
-    throw new HttpError(503, sanitizeError(err), { upstream: "mainnet_rpc", retryAfterSeconds: 10, lastSnapshotAgeSeconds: lastAge });
-  }
+  })();
+
+  mainnetLadderInFlight = { rpcKey, promise: run };
+  return run;
 }
 
 function stripInternal(m) {
@@ -1418,8 +1476,8 @@ async function handleApiSwapPrepare(request, env) {
       return jsonResponse({ ok: false, error: "Invalid Mainnet market. Must be an official PREDICT SOL pool key or PDA." }, 400);
     }
     const [ladder, bh] = await Promise.all([
-      loadMainnetSolLadder(env, { bypassCache: true }),
-      mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+      loadMainnetSolLadder(env, { maxAgeMs: 3_000 }),
+      getFreshBlockhash(env, "mainnet-beta"),
     ]);
     mkt = (ladder.allPools || ladder.pools).find((p) => p.marketPda === spec.marketPda);
     chainNowTs = ladder.chainNowTs;
@@ -1695,8 +1753,8 @@ async function handleApiAtomicBlendPrepare(request, env) {
     fetchPhoenixExchange(60),
     fetchMarketOrderbook("SOL", 10),
     fetchPhoenixTrader(signer, 0).catch(() => null),
-    loadMainnetSolLadder(env, { bypassCache: true }),
-    mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+    loadMainnetSolLadder(env, { maxAgeMs: 3_000 }),
+    getFreshBlockhash(env, "mainnet-beta"),
   ]);
 
   const solMeta = exRes.exchange.marketsBySymbol?.SOL;
@@ -1872,8 +1930,8 @@ async function handleApiTwoStrikePrepare(request, env) {
   }
 
   const [ladder, bhRes] = await Promise.all([
-    loadMainnetSolLadder(env, { bypassCache: true }),
-    mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+    loadMainnetSolLadder(env, { maxAgeMs: 3_000 }),
+    getFreshBlockhash(env, "mainnet-beta"),
   ]);
 
   const txLegs = [];
@@ -1961,7 +2019,7 @@ async function handleApiAccrueProbe(request, env) {
     return jsonResponse({ ok: false, error: `Invalid Mainnet SOL pool '${reqMkt}'` }, 400);
   }
   const payerStr = DRY_RUN_MAINNET_CANDIDATES[0].pubkey;
-  const bhRes = await mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]);
+  const bhRes = await getFreshBlockhash(env, "mainnet-beta");
   const built = buildUnsignedAccrueTx({
     signerPubkeyStr: payerStr,
     marketPdaStr: spec.marketPda,
@@ -2575,7 +2633,7 @@ export default {
       if (pathname === "/api/proof.json" && request.method === "GET") {
         const [live, liveMainnet] = await Promise.all([
           loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err) })),
-          loadMainnetSolLadder(env, { bypassCache: true }).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+          loadMainnetSolLadder(env, { maxAgeMs: 3_000 }).catch((err) => ({ error: sanitizeError(err), pools: [] })),
         ]);
         const liveSummary = {};
         if (live.markets) {
@@ -2666,7 +2724,7 @@ export default {
       if (pathname === "/proof" && request.method === "GET") {
         const [live, liveMainnet] = await Promise.all([
           loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err), markets: {} })),
-          loadMainnetSolLadder(env, { bypassCache: true }).catch((err) => ({ error: sanitizeError(err), pools: [] })),
+          loadMainnetSolLadder(env, { maxAgeMs: 3_000 }).catch((err) => ({ error: sanitizeError(err), pools: [] })),
         ]);
         const cleanMarkets = {};
         for (const [k, v] of Object.entries(live.markets || {})) cleanMarkets[k] = stripInternal(v);
