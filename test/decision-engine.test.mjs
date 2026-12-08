@@ -718,4 +718,51 @@ test("V2 Module B & C: 2-Strike Convex Ladder search (10 pairs), live pm-AMM vs 
   assert.equal(flatLadder.decision.status, "SUBACCOUNT_NOT_FOUND");
   assert.equal(flatLadder.decision.pmAmmQuantEdge.impliedDistributionBins.length, 6);
   assert.equal(flatLadder.decision.pmAmmQuantEdge.poolComparisons.length, 5);
+
+  // 4. Codex Audit Round 2 P1 regression: exact one-sided right-hand limit K+ prevents sub-cent ($60.000001) cap breach!
+  assert.equal(doesCoverTrigger({ ST: 60, strike: 60, coverSide: "NO", comparison: "gt", limitSide: 0 }), true);
+  assert.equal(doesCoverTrigger({ ST: 60, strike: 60, coverSide: "NO", comparison: "gt", limitSide: 1 }), false);
+  assert.equal(doesCoverTrigger({ ST: 60, strike: 60, coverSide: "YES", comparison: "gt", limitSide: 1 }), true);
+  assert.equal(doesCoverTrigger({ ST: 60, strike: 60, coverSide: "YES", comparison: "gte", limitSide: 0 }), true);
+  assert.equal(doesCoverTrigger({ ST: 60, strike: 60, coverSide: "YES", comparison: "gte", limitSide: -1 }), false);
+
+  // Verify the 2-strike candidate's worstCaseLossUsd covers sub-cent ST = K + 1e-6 on every strike K
+  const epsRes = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 10,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  const epsCand = epsRes.decision.twoStrikeLadder.bestCandidate;
+  let manualSubCentWorst = 0;
+  for (const k of [50, 55, 60, 65, 70]) {
+    const pSub = k + 1e-6;
+    const pay = epsCand.legs.reduce((acc, l) => acc + (pSub <= l.strikeUsd ? l.minOutputShares : 0), 0);
+    const loss = Math.max(0, -((pSub - 60.31) * solTrader.qtyBase - epsCand.totalSpendUsdc + pay));
+    if (loss > manualSubCentWorst) manualSubCentWorst = loss;
+  }
+  assert.ok(
+    epsCand.worstCaseLossUsd + 1e-5 >= manualSubCentWorst,
+    `Exact K+ limit worstCaseLossUsd (${epsCand.worstCaseLossUsd}) must dominate sub-cent ST=K+1e-6 loss (${manualSubCentWorst})`,
+  );
+  // Setting maxLoss strictly below exact K+ limit loss MUST mark ineligible
+  const tightCap = Number((epsCand.worstCaseLossUsd - 0.002).toFixed(6));
+  const tightRes = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: tightCap,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  if (tightRes.decision.twoStrikeLadder.recommended) {
+    assert.ok(
+      tightRes.decision.twoStrikeLadder.bestCandidate.worstCaseLossUsd <= tightCap + 1e-9,
+      "No sub-cent loophole may mark an over-cap 2-strike candidate eligible",
+    );
+  }
 });

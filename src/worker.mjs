@@ -1876,27 +1876,53 @@ async function handleApiSwapSimulate(request, env) {
     );
   }
 
-  // Compute exact before/after SPL token & Phoenix position diff
-  const preVals = preAccsRes?.value || [];
-  const postVals = parsedSim.accounts || [];
-  const preCol = decodeSplTokenAmount(preVals[0]?.data?.[0], 6);
-  const postCol = parsedSim.err === null ? decodeSplTokenAmount(postVals[0]?.data?.[0], 6) : preCol;
-  const usdcBeforeUi = preCol ? preCol.ui : 0;
-  const usdcAfterUi = postCol ? postCol.ui : usdcBeforeUi;
-  const usdcDeltaUi = Math.round((usdcAfterUi - usdcBeforeUi) * 1e6) / 1e6;
+  // Compute exact before/after SPL token & Phoenix position diff (fail-honest if pre-state fetch failed)
+  const preAccsOk = Boolean(preAccsRes && Array.isArray(preAccsRes.value) && preAccsRes.value.length === watchAddrs.length);
+  const preStateSlot = preAccsRes?.context?.slot ?? null;
+  const preTraderOk = !verified.phoenix || Boolean(preTraderRes?.rawTrader);
+  const rpcPostAccountsReturned = Boolean(
+    Array.isArray(parsedSim.accounts) && parsedSim.accounts.length === watchAddrs.length && parsedSim.accounts.some(Boolean),
+  );
+  const preVals = preAccsOk ? preAccsRes.value : [];
+  const postVals = rpcPostAccountsReturned ? parsedSim.accounts : [];
+  const preCol = preAccsOk ? decodeSplTokenAmount(preVals[0]?.data?.[0], 6) : null;
+  const postCol = parsedSim.err === null ? (rpcPostAccountsReturned ? decodeSplTokenAmount(postVals[0]?.data?.[0], 6) : null) : preCol;
+  const usdcBeforeUi = preAccsOk ? (preCol ? preCol.ui : 0) : null;
+  const usdcAfterUi =
+    parsedSim.err === null
+      ? (rpcPostAccountsReturned ? (postCol ? postCol.ui : 0) : null)
+      : usdcBeforeUi;
+  const usdcDeltaUi =
+    parsedSim.err !== null
+      ? 0
+      : usdcBeforeUi !== null && usdcAfterUi !== null
+        ? Math.round((usdcAfterUi - usdcBeforeUi) * 1e6) / 1e6
+        : null;
 
   const legDiffs = legOutWatchIdx.map(({ leg, outAta, watchIdx }) => {
-    const preTok = decodeSplTokenAmount(preVals[watchIdx]?.data?.[0], 6);
-    const postTok = parsedSim.err === null ? decodeSplTokenAmount(postVals[watchIdx]?.data?.[0], 6) : preTok;
-    const beforeUi = preTok ? preTok.ui : 0;
-    const afterUi = postTok ? postTok.ui : beforeUi;
+    const preTok = preAccsOk ? decodeSplTokenAmount(preVals[watchIdx]?.data?.[0], 6) : null;
+    const postTok =
+      parsedSim.err === null
+        ? (rpcPostAccountsReturned ? decodeSplTokenAmount(postVals[watchIdx]?.data?.[0], 6) : null)
+        : preTok;
+    const beforeUi = preAccsOk ? (preTok ? preTok.ui : 0) : null;
+    const afterUi =
+      parsedSim.err === null
+        ? (rpcPostAccountsReturned ? (postTok ? postTok.ui : 0) : null)
+        : beforeUi;
+    const deltaUi =
+      parsedSim.err !== null
+        ? 0
+        : beforeUi !== null && afterUi !== null
+          ? Math.round((afterUi - beforeUi) * 1e6) / 1e6
+          : null;
     return {
       market: leg.market,
       side: leg.dirByte === 0 ? "YES" : "NO",
       outputAta: outAta,
       sharesBeforeUi: beforeUi,
       sharesAfterUi: afterUi,
-      sharesDeltaUi: Math.round((afterUi - beforeUi) * 1e6) / 1e6,
+      sharesDeltaUi: deltaUi,
       minOutputExpectedUi: Number(leg.minOutputRaw) / 1e6,
     };
   });
@@ -1964,10 +1990,15 @@ async function handleApiSwapSimulate(request, env) {
     verifiedSwap: verified,
     postStateDiff: {
       stateObservationMode:
-        parsedSim.err === null
-          ? "MEASURED_SIM_ACCOUNTS_AND_PROGRAM_RETURN"
-          : "SVM_TX_REVERTED_INFERRED_UNCHANGED",
-      rpcPostAccountsReturned: Boolean(Array.isArray(parsedSim.accounts) && parsedSim.accounts.some(Boolean)),
+        parsedSim.err !== null
+          ? "SVM_TX_REVERTED_INFERRED_UNCHANGED"
+          : preAccsOk && preTraderOk && rpcPostAccountsReturned
+            ? "MEASURED_SIM_ACCOUNTS_AND_PROGRAM_RETURN"
+            : "PARTIAL_PRE_STATE_UNAVAILABLE",
+      preStateComplete: preAccsOk && preTraderOk,
+      preStateSlot,
+      simSlot: parsedSim.slot,
+      rpcPostAccountsReturned,
       usdcBeforeUi,
       usdcAfterUi,
       usdcDeltaUi,

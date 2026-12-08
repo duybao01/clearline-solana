@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   PHOENIX_GLOBAL_CONFIG,
   PHOENIX_LOG_AUTHORITY,
@@ -697,4 +697,308 @@ test("V2 Module B + Browser V2 Verifier: Atomic 2-Strike Bundle fits 1232B, dedu
       }),
     /traderPda account mismatch/i,
   );
+
+  // Codex Audit Round 2 P0 regression: served browser localPriceUsdToTicks regex must NOT be mangled by template literal escaping!
+  const helperStart = src.indexOf("function localPriceUsdToTicks(");
+  const helperEnd = src.indexOf("async function runAtomicBlendAction(", helperStart);
+  assert.ok(helperStart > 0 && helperEnd > helperStart, "localPriceUsdToTicks must exist in served HTML");
+  const { localPriceUsdToTicks } = new Function(`${src.slice(helperStart, helperEnd)}; return { localPriceUsdToTicks };`)();
+  assert.equal(localPriceUsdToTicks(48.176, 100, 2, 1), 4818n);
+  assert.equal(localPriceUsdToTicks(48.176, 100, 2, 0), 4817n);
+  assert.equal(localPriceUsdToTicks(65, 100, 2, 1), priceUsdToPhoenixTicks(65, { tickSize: 100, baseLotsDecimals: 2, side: 1 }));
+  assert.equal(localPriceUsdToTicks(123.456789, 100, 2, 0), priceUsdToPhoenixTicks(123.456789, { tickSize: 100, baseLotsDecimals: 2, side: 0 }));
+
+  // Codex Audit Round 2 P1 regression: browser verifier MUST fail closed when phoenixExchange metadata is missing
+  assert.throws(
+    () =>
+      verifyV2BundleMessageLocal(blend.messageBytes, {
+        kind: "ATOMIC_PHOENIX_BLEND",
+        signer,
+        phoenixExchange: null,
+        phoenixTraderPda: blend.phoenix.traderPda,
+        phoenixSide: 1,
+        trimBaseLots: 10,
+        legs: [{ marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 2_400_000 }],
+      }),
+    /Missing trusted Phoenix exchange metadata/i,
+  );
+
+  // Codex Audit Round 2 P1 regression: browser verifier MUST verify PREDICT tokenProgram identity (keys[aIdx[11]] === TOKEN_PROG_ID)
+  const swapMsgBytes = new Uint8Array(bundle.messageBytes);
+  // Swap the TOKEN_PROGRAM_ID key inside the serialized Legacy message with SYSTEM_PROGRAM_ID (32 zero bytes)
+  const tokenProgBytes = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").toBytes();
+  let tokOff = -1;
+  for (let i = 0; i <= swapMsgBytes.length - 32; i++) {
+    let ok = true;
+    for (let j = 0; j < 32; j++) {
+      if (swapMsgBytes[i + j] !== tokenProgBytes[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      tokOff = i;
+      break;
+    }
+  }
+  assert.ok(tokOff > 0, "must locate TOKEN_PROGRAM_ID in serialized 2-strike message");
+  // Test direct swap tokenProgram check by building a 1-swap message whose tokenProgram key is replaced with a different readonly pubkey
+  const spoofMsg = new Uint8Array(swapMsgBytes);
+  spoofMsg.set(new PublicKey("11111111111111111111111111111111").toBytes(), tokOff);
+  assert.throws(
+    () =>
+      verifyV2BundleMessageLocal(spoofMsg, {
+        kind: "TWO_STRIKE_BUNDLE",
+        signer,
+        legs: [
+          { marketPda: pdaA, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 2_400_000 },
+          { marketPda: pdaB, dirByte: 1, amountInRaw: 2_000_000, minOutputRaw: 3_100_000 },
+        ],
+      }),
+    /Invalid ATA programs|Swap tokenProgram account must equal SPL Token Program/i,
+  );
+});
+
+test("Codex Audit Round 2 P1/P2 regressions: worker /api/rpc/mainnet fails closed on Phoenix outage & /api/swap/simulate marks missing pre-state PARTIAL", async () => {
+  const { default: worker } = await import("../src/worker.mjs");
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const signer = encodeBase58(new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey)));
+  const pdaA = MAINNET_SOL_LADDER_POOLS[3].marketPda;
+  const decA = {
+    authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: "So11111111111111111111111111111111111111112",
+    noMint: MUSDC_MINT,
+    vault: PROTOCOL_DAO,
+  };
+  const blend = buildUnsignedAtomicBlendTx({
+    signerPubkeyStr: signer,
+    subaccountIndex: 0,
+    phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+    phoenixSymbol: "SOL",
+    phoenixSide: 1,
+    numBaseLots: 10,
+    priceInTicks: 5917n,
+    marketPdaStr: pdaA,
+    marketDecoded: decA,
+    direction: "usdcToNo",
+    amountInRaw: 2_000_000,
+    minOutputRaw: 2_400_000,
+    recentBlockhash: "11111111111111111111111111111111",
+  });
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, blend.messageBytes));
+  const wire = new Uint8Array(1 + 64 + blend.messageBytes.length);
+  wire[0] = 1;
+  wire.set(sig, 1);
+  wire.set(blend.messageBytes, 65);
+  const wireB64 = Buffer.from(wire).toString("base64");
+
+  // Encode a valid 443-byte mock Market account matching decA so cluster market metadata decodes cleanly
+  const mktRaw = new Uint8Array(443);
+  mktRaw.set([219, 190, 213, 55, 0, 227, 198, 154], 0);
+  mktRaw.set(new PublicKey(decA.authority).toBytes(), 8);
+  mktRaw.set(new PublicKey(decA.collateralMint).toBytes(), 48);
+  mktRaw.set(new PublicKey(decA.yesMint).toBytes(), 80);
+  mktRaw.set(new PublicKey(decA.noMint).toBytes(), 112);
+  mktRaw.set(new PublicKey(decA.vault).toBytes(), 144);
+  const mktB64 = Buffer.from(mktRaw).toString("base64");
+
+  const origFetch = globalThis.fetch;
+  let sendTxHitUpstream = false;
+  let rpcGetMultiShouldFail = false;
+  let orderbookMode = "outage503";
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("perp-api.phoenix.trade") && u.includes("orderbook")) {
+        if (orderbookMode === "outage503") {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        if (orderbookMode === "emptyBook") {
+          return new Response(JSON.stringify({ slot: 2, bids: [], asks: [] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ slot: 3, bids: [[60.0, 10]], asks: [[60.04, 10]] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("perp-api.phoenix.trade") && u.includes("exchange")) {
+        return new Response(JSON.stringify({
+          slot: 1,
+          keys: {
+            globalConfig: MOCK_PHOENIX_EXCHANGE.globalConfig,
+            perpAssetMap: MOCK_PHOENIX_EXCHANGE.perpAssetMap,
+            globalTraderIndex: MOCK_PHOENIX_EXCHANGE.globalTraderIndex,
+            activeTraderBuffer: MOCK_PHOENIX_EXCHANGE.activeTraderBuffer,
+          },
+          markets: [{ symbol: "SOL", marketPubkey: MOCK_PHOENIX_EXCHANGE.marketsBySymbol.SOL.marketPubkey, splinePubkey: MOCK_PHOENIX_EXCHANGE.marketsBySymbol.SOL.splinePubkey, tickSize: 100, baseLotsDecimals: 2 }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (body.method === "sendTransaction") {
+        sendTxHitUpstream = true;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "SHOULD_NEVER_BROADCAST" }), { status: 200 });
+      }
+      if (body.method === "getSlot") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 999 }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (body.method === "getBlockTime") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 1796706000 }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (body.method === "getMultipleAccounts") {
+        const addrs = body.params?.[0] || [];
+        if (rpcGetMultiShouldFail && addrs.length <= 3) {
+          return new Response("RPC pre-state down", { status: 503 });
+        }
+        return new Response(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            context: { slot: 999 },
+            value: addrs.map((a) =>
+              a === pdaA ? { owner: PM_AMM_PROGRAM_ID, data: [mktB64, "base64"] } : null,
+            ),
+          },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (body.method === "simulateTransaction") {
+        // Return a clean passing simulateTransaction with 2 dummy SPL token accounts (amount=0)
+        const splAcc = new Uint8Array(165);
+        const splB64 = Buffer.from(splAcc).toString("base64");
+        return new Response(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            context: { slot: 1000 },
+            value: {
+              err: null,
+              unitsConsumed: 500000,
+              logs: [
+                `Program ${PM_AMM_PROGRAM_ID} invoke [1]`,
+                `Program ${PM_AMM_PROGRAM_ID} success`,
+              ],
+              accounts: [{ data: [splB64, "base64"] }, { data: [splB64, "base64"] }],
+            },
+          },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const mockEnv = {
+      SOLANA_MAINNET_FALLBACK_RPC: "https://mock-mainnet.invalid",
+      SOLANA_DEVNET_FALLBACK_RPC: "https://mock-devnet.invalid",
+      PHOENIX_API_BASE: "https://perp-api.phoenix.trade",
+    };
+
+    // 1a. /api/rpc/mainnet MUST fail closed (HTTP 403) when Phoenix live orderbook returns HTTP 503!
+    const relayRes = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [wireB64, { encoding: "base64" }] }),
+      }),
+      mockEnv,
+    );
+    const relayJson = await relayRes.json();
+    assert.equal(relayRes.status, 403, `Expected 403 on Phoenix outage, got ${relayRes.status}: ${JSON.stringify(relayJson)}`);
+    assert.match(relayJson.error?.message || "", /Phoenix API HTTP 503|failing closed/i);
+    assert.equal(sendTxHitUpstream, false, "Upstream sendTransaction MUST NEVER be called when Phoenix is down!");
+
+    // 1b. Signed OOB price ticks (999999999), non-ReduceOnly, and partial-fill IOC MUST ALL be blocked with HTTP 403 by live relay!
+    orderbookMode = "live60";
+    const signWire = async (msgBytes) => {
+      const s = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, msgBytes));
+      const w = new Uint8Array(1 + 64 + msgBytes.length);
+      w[0] = 1;
+      w.set(s, 1);
+      w.set(msgBytes, 65);
+      return Buffer.from(w).toString("base64");
+    };
+    const oobBlend = buildUnsignedAtomicBlendTx({
+      signerPubkeyStr: signer,
+      subaccountIndex: 0,
+      phoenixExchange: MOCK_PHOENIX_EXCHANGE,
+      phoenixSymbol: "SOL",
+      phoenixSide: 1,
+      numBaseLots: 10,
+      priceInTicks: 999999999n,
+      marketPdaStr: pdaA,
+      marketDecoded: decA,
+      direction: "usdcToNo",
+      amountInRaw: 2_000_000,
+      minOutputRaw: 2_400_000,
+      recentBlockhash: "11111111111111111111111111111111",
+    });
+    const oobRelayRes = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [await signWire(oobBlend.messageBytes), { encoding: "base64" }] }),
+      }),
+      mockEnv,
+    );
+    const oobRelayJson = await oobRelayRes.json();
+    assert.equal(oobRelayRes.status, 403);
+    assert.match(oobRelayJson.error?.message || "", /above allowed ceiling|below allowed floor/i);
+
+    let phxOff = -1;
+    for (let i = 0; i <= blend.messageBytes.length - 65; i++) {
+      if (blend.messageBytes[i] === 90 && blend.messageBytes[i + 1] === 118 && blend.messageBytes[i + 2] === 192 && blend.messageBytes[i + 3] === 252) {
+        phxOff = i;
+        break;
+      }
+    }
+    assert.ok(phxOff > 0);
+    const noRedMsg = new Uint8Array(blend.messageBytes);
+    noRedMsg[phxOff + 63] = 0;
+    const noRedRes = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [await signWire(noRedMsg), { encoding: "base64" }] }),
+      }),
+      mockEnv,
+    );
+    assert.equal(noRedRes.status, 403);
+    const partMsg = new Uint8Array(blend.messageBytes);
+    partMsg[phxOff + 28] = 1;
+    const partRes = await worker.fetch(
+      new Request("https://clearline.test/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [await signWire(partMsg), { encoding: "base64" }] }),
+      }),
+      mockEnv,
+    );
+    assert.equal(partRes.status, 403);
+    assert.equal(sendTxHitUpstream, false);
+
+    // 2. /api/swap/simulate MUST mark PARTIAL_PRE_STATE_UNAVAILABLE and usdcDeltaUi=null when pre-state getMultipleAccounts fails!
+    const swapOnly = buildUnsignedSwapTx({
+      signerPubkeyStr: signer,
+      marketPdaStr: pdaA,
+      marketDecoded: decA,
+      direction: "usdcToNo",
+      amountInRaw: 2_000_000,
+      minOutputRaw: 2_400_000,
+      recentBlockhash: "11111111111111111111111111111111",
+    });
+    rpcGetMultiShouldFail = true;
+    const simRes = await worker.fetch(
+      new Request("https://clearline.test/api/swap/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: swapOnly.messageBase64 }),
+      }),
+      mockEnv,
+    );
+    const simJson = await simRes.json();
+    assert.equal(simRes.status, 200);
+    assert.equal(simJson.postStateDiff.stateObservationMode, "PARTIAL_PRE_STATE_UNAVAILABLE");
+    assert.equal(simJson.postStateDiff.preStateComplete, false);
+    assert.equal(simJson.postStateDiff.preStateSlot, null);
+    assert.equal(simJson.postStateDiff.simSlot, 1000);
+    assert.equal(simJson.postStateDiff.usdcDeltaUi, null);
+    assert.equal(simJson.postStateDiff.legs[0].sharesDeltaUi, null);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

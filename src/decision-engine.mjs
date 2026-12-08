@@ -207,11 +207,12 @@ export function coverSwapDirection(coverSide) {
   return coverSide === "YES" ? "usdcToYes" : "usdcToNo";
 }
 
-export function doesCoverTrigger({ ST, strike, coverSide, comparison = "gte" }) {
-  if (comparison === "gt") {
-    return coverSide === "YES" ? ST > strike : ST <= strike;
-  }
-  return coverSide === "YES" ? ST >= strike : ST < strike;
+export function doesCoverTrigger({ ST, strike, coverSide, comparison = "gte", limitSide = 0 }) {
+  const yesWins =
+    comparison === "gt"
+      ? ST > strike || (ST === strike && limitSide > 0)
+      : ST > strike || (ST === strike && limitSide >= 0);
+  return coverSide === "YES" ? yesWins : !yesWins;
 }
 
 /**
@@ -245,14 +246,28 @@ export function buildSharedLadderBounds({
       : round6(roundTick(Math.min(S0 * (1 - moveFarPct), minStrike * 0.92), tickSizeUsd));
 
   const boundarySet = new Set([round6(S0), favPrice, farAdversePrice]);
+  const exactMap = new Map();
+  const addExactPt = (price, limitSide = 0) => {
+    const p = round6(price);
+    exactMap.set(`${p}|${limitSide}`, { price: p, limitSide });
+  };
+  addExactPt(S0, 0);
+  addExactPt(favPrice, 0);
+  addExactPt(farAdversePrice, 0);
   for (const k of validStrikes) {
     const exactK = round6(k);
     if (comparison === "gt") {
       boundarySet.add(exactK);
       boundarySet.add(round6(exactK + tickSizeUsd));
+      addExactPt(exactK, 0);
+      addExactPt(exactK, 1); // Exact right-hand limit K+ (ST -> K+, strict > triggers YES / drops NO)
+      addExactPt(exactK + tickSizeUsd, 0);
     } else {
       boundarySet.add(exactK);
       boundarySet.add(round6(exactK - tickSizeUsd));
+      addExactPt(exactK, 0);
+      addExactPt(exactK, -1); // Exact left-hand limit K- (ST -> K-, >= drops YES / triggers NO)
+      addExactPt(exactK - tickSizeUsd, 0);
     }
   }
 
@@ -265,6 +280,7 @@ export function buildSharedLadderBounds({
     favPrice,
     farAdversePrice,
     unionPrices: [...boundarySet].sort((a, b) => a - b),
+    exactBoundaryPoints: [...exactMap.values()].sort((a, b) => a.price - b.price || a.limitSide - b.limitSide),
   };
 }
 
@@ -417,10 +433,10 @@ export function evaluateStrategy({
   const conservativeShares = coverQuote ? (useConservativeMinOutput ? coverQuote.minOutputUi : coverQuote.outUi) : 0;
   const expectedShares = coverQuote ? coverQuote.outUi : 0;
 
-  const calcAtPrice = (ST) => {
+  const calcAtPrice = (ST, limitSide = 0) => {
     const perpOpenPnlUsd = sign * remainingQty * (ST - S0);
     const perpNetUsd = trimRealizedPnlUsd + perpOpenPnlUsd - trimFeeUsd - fundingAssumptionUsd;
-    const coverTriggers = doesCoverTrigger({ ST, strike, coverSide, comparison });
+    const coverTriggers = doesCoverTrigger({ ST, strike, coverSide, comparison, limitSide });
     const coverPayoutMusdc = coverTriggers ? conservativeShares : 0;
     const coverNetMusdc = coverPayoutMusdc - premiumMusdc;
     const combinedPnl = perpNetUsd + coverNetMusdc;
@@ -435,7 +451,7 @@ export function evaluateStrategy({
 
   const rows = scenarios.map((sc) => {
     const ST = sc.price;
-    const calc = calcAtPrice(ST);
+    const calc = calcAtPrice(ST, 0);
     return {
       id: sc.id,
       label: sc.label,
@@ -450,12 +466,31 @@ export function evaluateStrategy({
   for (const r of rows) {
     if (r.combinedPnl < worstRow.combinedPnl) worstRow = r;
   }
+  // Always evaluate exact mathematical one-sided limit at the option strike K (K+ for strict >, K- for >=)
+  // so sub-cent settlement precision (e.g. $60.000001) can NEVER breach maxAcceptableLossUsd!
+  const strikeLimitSide = comparison === "gt" ? 1 : -1;
+  const exactStrikeLimit = calcAtPrice(round6(strike), strikeLimitSide);
+  if (exactStrikeLimit.combinedPnl < worstRow.combinedPnl - 1e-9) {
+    worstRow = {
+      id: `pin_limit_${round6(strike).toFixed(2)}${strikeLimitSide > 0 ? "+" : "-"}`,
+      price: round6(strike),
+      limitSide: strikeLimitSide,
+      combinedPnl: exactStrikeLimit.combinedPnl,
+    };
+  }
   if (Array.isArray(extraCheckPrices)) {
-    for (const p of extraCheckPrices) {
+    for (const item of extraCheckPrices) {
+      const p = typeof item === "object" && item !== null ? Number(item.price) : Number(item);
+      const ls = typeof item === "object" && item !== null ? Number(item.limitSide || 0) : 0;
       if (!Number.isFinite(p)) continue;
-      const calc = calcAtPrice(p);
+      const calc = calcAtPrice(p, ls);
       if (calc.combinedPnl < worstRow.combinedPnl - 1e-9) {
-        worstRow = { id: `ladder_grid_${p.toFixed(2)}`, price: p, combinedPnl: calc.combinedPnl };
+        worstRow = {
+          id: `ladder_grid_${p.toFixed(2)}${ls > 0 ? "+" : ls < 0 ? "-" : ""}`,
+          price: p,
+          limitSide: ls,
+          combinedPnl: calc.combinedPnl,
+        };
       }
     }
   }
@@ -657,7 +692,7 @@ export function evaluateDecision({
     favPriceOverride: sharedBounds?.favPrice ?? null,
     farAdversePriceOverride: sharedBounds?.farAdversePrice ?? null,
   });
-  const extraCheckPrices = sharedBounds?.unionPrices || null;
+  const extraCheckPrices = sharedBounds?.exactBoundaryPoints || sharedBounds?.unionPrices || null;
   const pmState = pmMarket ? marketState(pmMarket, nowTs) : null;
   const pmTradable = Boolean(pmState && !pmState.resolved && !pmState.expired && pmState.lEff > 0);
   const zeroTrimResult =
@@ -799,8 +834,12 @@ export function evaluateDecision({
       let reason;
       if (pinLossHold >= maxAcceptableLossUsd - 1e-9) {
         reason = `Pin-Risk Cliff at $${scenarios.find((s) => s.id === "pin_risk").price.toFixed(2)}: unhedged perp loss ($${pinLossHold.toFixed(4)}) already exceeds max loss $${maxAcceptableLossUsd.toFixed(4)}, and ${coverSide} pays $0 at pin risk — so any positive Cover premium makes pin-risk loss worse ($${Math.max(0, -rep.pinRiskPnl).toFixed(4)}).`;
-      } else if (rep.worstScenarioId === "pin_risk" || rep.worstScenarioId === "touch_and_revert") {
-        reason = `Pin-Risk Cliff: buying enough ${coverSide} shares to cap far-tail loss pushes pin-risk loss (perp + premium, $0 payout) to $${Math.max(0, -rep.pinRiskPnl).toFixed(4)} > $${maxAcceptableLossUsd.toFixed(4)}.`;
+      } else if (
+        rep.worstScenarioId === "pin_risk" ||
+        rep.worstScenarioId === "touch_and_revert" ||
+        String(rep.worstScenarioId || "").startsWith("pin_limit_")
+      ) {
+        reason = `Pin-Risk Cliff: buying enough ${coverSide} shares to cap far-tail loss pushes pin-risk loss (perp + premium, $0 payout) to $${rep.worstCaseLossUsd.toFixed(4)} > $${maxAcceptableLossUsd.toFixed(4)}.`;
       } else {
         reason = `Pool depth / price cap (${(rep.coverMaxPricePerShare ?? 0).toFixed(4)} ${coverUnit}/share, L_eff ${(pmState.lEff / 1e6).toFixed(2)}) cannot bring worst-case loss ($${rep.worstCaseLossUsd.toFixed(4)}) under $${maxAcceptableLossUsd.toFixed(4)}.`;
       }
@@ -1325,20 +1364,28 @@ export function evaluateTwoStrikeConvexLadder({
   const coverSide = side === "LONG" ? "NO" : "YES";
   const direction = coverSide === "YES" ? "usdcToYes" : "usdcToNo";
   const comparison = tradable[0].mkt.comparison || "gt";
-  const isCoverWinner = (price, strike) => {
-    const yesWins = comparison === "gt" ? price > strike : price >= strike;
-    return coverSide === "YES" ? yesWins : !yesWins;
-  };
+  const isCoverWinner = (price, strike, limitSide = 0) =>
+    doesCoverTrigger({ ST: price, strike, coverSide, comparison, limitSide });
   const perpPnl = (price) => (side === "LONG" ? (price - S0) * qtyBase : (S0 - price) * qtyBase);
 
-  const checkPrices = Array.from(
-    new Set([
-      round6(S0),
-      round6(sharedBounds.favPrice),
-      round6(sharedBounds.farAdversePrice),
-      ...(sharedBounds.unionPrices || []).map(round6),
-    ]),
-  ).sort((a, b) => a - b);
+  // Build exact mathematical boundary set including one-sided limits (K+ for strict >, K- for >=)
+  // so sub-cent settlement precision (e.g. $60.000001) can never bypass maxAcceptableLossUsd!
+  const exactCheckMap = new Map();
+  const addCheckPt = (price, limitSide = 0) => {
+    const p = round6(price);
+    exactCheckMap.set(`${p}|${limitSide}`, { price: p, limitSide });
+  };
+  addCheckPt(S0, 0);
+  addCheckPt(sharedBounds.favPrice, 0);
+  addCheckPt(sharedBounds.farAdversePrice, 0);
+  for (const p of sharedBounds.unionPrices || []) addCheckPt(p, 0);
+  for (const pt of sharedBounds.exactBoundaryPoints || []) addCheckPt(pt.price, pt.limitSide || 0);
+  for (const e of tradable) {
+    const k = round6(e.mkt.strikeUsd);
+    addCheckPt(k, 0);
+    addCheckPt(k, comparison === "gt" ? 1 : -1);
+  }
+  const exactCheckPoints = [...exactCheckMap.values()].sort((a, b) => a.price - b.price || a.limitSide - b.limitSide);
 
   // Best single-strike pure Cover benchmark across all 5 pools on the EXACT same grid
   const singleCoverBenchmarks = tradable
@@ -1410,13 +1457,15 @@ export function evaluateTwoStrikeConvexLadder({
     const totalSpend = round6(qA.amountInUi + qB.amountInUi);
     let minPnl = Infinity;
     let worstPrice = S0;
-    for (const price of checkPrices) {
-      const payA = isCoverWinner(price, entryA.mkt.strikeUsd) ? qA.minOutputUi : 0;
-      const payB = isCoverWinner(price, entryB.mkt.strikeUsd) ? qB.minOutputUi : 0;
-      const pnl = perpPnl(price) - fundingAssumptionUsd - totalSpend + payA + payB;
+    let worstLimitSide = 0;
+    for (const pt of exactCheckPoints) {
+      const payA = isCoverWinner(pt.price, entryA.mkt.strikeUsd, pt.limitSide) ? qA.minOutputUi : 0;
+      const payB = isCoverWinner(pt.price, entryB.mkt.strikeUsd, pt.limitSide) ? qB.minOutputUi : 0;
+      const pnl = perpPnl(pt.price) - fundingAssumptionUsd - totalSpend + payA + payB;
       if (pnl < minPnl) {
         minPnl = pnl;
-        worstPrice = price;
+        worstPrice = pt.price;
+        worstLimitSide = pt.limitSide;
       }
     }
 
@@ -1467,6 +1516,7 @@ export function evaluateTwoStrikeConvexLadder({
       totalExpectedOutShares: round6(qA.outUi + qB.outUi),
       worstCaseLossUsd,
       worstCasePriceUsd: worstPrice,
+      worstCaseLimitSide: worstLimitSide > 0 ? "+" : worstLimitSide < 0 ? "-" : "",
       favorablePnl,
       remainingExposureRatio: 1,
       eligible,
@@ -1519,9 +1569,9 @@ export function evaluateTwoStrikeConvexLadder({
       const q = safeQuote(entry.mkt, spendUsdc);
       if (!q) continue;
       let minPnl = Infinity;
-      for (const price of checkPrices) {
-        const pay = isCoverWinner(price, entry.mkt.strikeUsd) ? q.minOutputUi : 0;
-        const pnl = perpPnl(price) - fundingAssumptionUsd - q.amountInUi + pay;
+      for (const pt of exactCheckPoints) {
+        const pay = isCoverWinner(pt.price, entry.mkt.strikeUsd, pt.limitSide) ? q.minOutputUi : 0;
+        const pnl = perpPnl(pt.price) - fundingAssumptionUsd - q.amountInUi + pay;
         if (pnl < minPnl) minPnl = pnl;
       }
       const favPay = isCoverWinner(sharedBounds.favPrice, entry.mkt.strikeUsd) ? q.minOutputUi : 0;

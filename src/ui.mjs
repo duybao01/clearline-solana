@@ -933,25 +933,26 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           }
           const phxEx = expected.phoenixExchange;
           const solMeta = phxEx?.marketsBySymbol?.SOL;
-          if (phxEx && solMeta) {
-            const expLen = 6 + phxEx.globalTraderIndex.length + phxEx.activeTraderBuffer.length + 2;
-            if (aIdx.length !== expLen) throw new Error("Phoenix account count mismatch: " + aIdx.length + " vs " + expLen);
-            if (keys[aIdx[2]] !== phxEx.globalConfig) throw new Error("Phoenix globalConfig account mismatch");
-            if (expected.phoenixTraderPda && keys[aIdx[4]] !== expected.phoenixTraderPda) throw new Error("Phoenix traderPda account mismatch");
-            if (keys[aIdx[5]] !== phxEx.perpAssetMap) throw new Error("Phoenix perpAssetMap account mismatch");
-            let cur = 6;
-            for (const gti of phxEx.globalTraderIndex) {
-              if (keys[aIdx[cur]] !== gti || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix globalTraderIndex mismatch");
-              cur++;
-            }
-            for (const atb of phxEx.activeTraderBuffer) {
-              if (keys[aIdx[cur]] !== atb || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix activeTraderBuffer mismatch");
-              cur++;
-            }
-            if (keys[aIdx[cur]] !== solMeta.marketPubkey || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix SOL orderbook mismatch");
-            cur++;
-            if (keys[aIdx[cur]] !== solMeta.splinePubkey || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix SOL spline mismatch");
+          if (!phxEx || !solMeta || !expected.phoenixTraderPda) {
+            throw new Error("BLOCKED: Missing trusted Phoenix exchange metadata or traderPda — failing closed");
           }
+          const expLen = 6 + phxEx.globalTraderIndex.length + phxEx.activeTraderBuffer.length + 2;
+          if (aIdx.length !== expLen) throw new Error("Phoenix account count mismatch: " + aIdx.length + " vs " + expLen);
+          if (keys[aIdx[2]] !== phxEx.globalConfig) throw new Error("Phoenix globalConfig account mismatch");
+          if (keys[aIdx[4]] !== expected.phoenixTraderPda) throw new Error("Phoenix traderPda account mismatch");
+          if (keys[aIdx[5]] !== phxEx.perpAssetMap) throw new Error("Phoenix perpAssetMap account mismatch");
+          let cur = 6;
+          for (const gti of phxEx.globalTraderIndex) {
+            if (keys[aIdx[cur]] !== gti || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix globalTraderIndex mismatch");
+            cur++;
+          }
+          for (const atb of phxEx.activeTraderBuffer) {
+            if (keys[aIdx[cur]] !== atb || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix activeTraderBuffer mismatch");
+            cur++;
+          }
+          if (keys[aIdx[cur]] !== solMeta.marketPubkey || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix SOL orderbook mismatch");
+          cur++;
+          if (keys[aIdx[cur]] !== solMeta.splinePubkey || !isWritableIndex(aIdx[cur])) throw new Error("Phoenix SOL spline mismatch");
           if (expected.phoenixSide != null && side !== Number(expected.phoenixSide)) throw new Error("Phoenix side mismatch");
           if (expected.trimBaseLots != null && Number(numBaseLots) !== Number(expected.trimBaseLots)) throw new Error("Phoenix trimBaseLots mismatch");
           if (expected.phoenixPriceInTicks != null && priceInTicks.toString() !== String(expected.phoenixPriceInTicks)) throw new Error("Phoenix priceInTicks mismatch");
@@ -973,6 +974,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           if (amt < 10000n || amt > 200000000n || minO <= 0n) throw new Error("Swap bounds invalid");
           for (const slot of [0, 1, 3, 4, 5, 6, 7, 8, 9]) if (!isWritableIndex(aIdx[slot])) throw new Error("Swap slot must be writable");
           if (isWritableIndex(aIdx[2]) || isWritableIndex(aIdx[11])) throw new Error("Mint/tokenProgram must be readonly");
+          if (keys[aIdx[11]] !== TOKEN_PROG_ID) throw new Error("Swap tokenProgram account must equal SPL Token Program");
           swaps.push({
             ixOrder: i,
             market: keys[aIdx[1]],
@@ -1437,6 +1439,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     async function runEvaluate({ allowAutoWallet = false } = {}) {
       const reqId = ++evalRequestSeq;
+      atomicSimSeq++;
+      twoStrikeSimSeq++;
       if (evalAbortController) {
         try { evalAbortController.abort(); } catch {}
       }
@@ -1753,7 +1757,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             $("inAtomicLots").max = String(ap.currentBaseLots);
             if ($("inAtomicPool") && ap.coverMarketPda) $("inAtomicPool").value = ap.coverMarketPda;
             $("inAtomicSpend").value = String(ap.coverSpendUsdc);
-            $("inAtomicSlip").value = String(Math.max(100, Number(ap.slippageBps || 200)));
+            $("inAtomicSlip").value = String(Math.max(10, Math.min(2000, Number(ap.slippageBps || 200))));
             $("btnSimAtomicPass").disabled = false;
             $("btnSimAtomic24578").disabled = false;
             $("btnSimAtomic6007").disabled = false;
@@ -2693,8 +2697,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     function updateV2SignButtons() {
       const hasWallet = Boolean(connectedMainnetWallet?.pubkey);
-      if ($("btnSignAtomicBlend")) $("btnSignAtomicBlend").style.display = hasWallet ? "inline-flex" : "none";
-      if ($("btnSignTwoStrike")) $("btnSignTwoStrike").style.display = hasWallet ? "inline-flex" : "none";
+      const isLiveWalletMode = currentAsset === "SOL" && currentData?.positionMode === "LIVE_PHOENIX_WALLET";
+      const apAvail = Boolean(currentData?.decision?.atomicBlendPlan?.available);
+      const tsEligible = Boolean(currentData?.decision?.twoStrikeLadder?.bestCandidate?.eligible);
+      const btnAb = $("btnSignAtomicBlend");
+      if (btnAb) {
+        btnAb.style.display = hasWallet ? "inline-flex" : "none";
+        btnAb.disabled = !(hasWallet && isLiveWalletMode && apAvail);
+        btnAb.title = !isLiveWalletMode ? "Live signing disabled in What-If Stress Test mode" : (!apAvail ? "No active live Phoenix SOL position" : "");
+      }
+      const btnTs = $("btnSignTwoStrike");
+      if (btnTs) {
+        btnTs.style.display = hasWallet ? "inline-flex" : "none";
+        btnTs.disabled = !(hasWallet && isLiveWalletMode && tsEligible);
+        btnTs.title = !isLiveWalletMode
+          ? "Live signing disabled in What-If Stress Test mode"
+          : (!tsEligible ? "Live signing blocked: 2-strike candidate exceeds maxAcceptableLossUsd cap" : "");
+      }
     }
 
     async function signAndBroadcastMainnetBundle(msgBytes, blockhash, label, guardCheck) {
@@ -2738,7 +2757,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     function localPriceUsdToTicks(priceUsd, tickSize, baseLotsDecimals, side) {
       const str = Number(priceUsd).toFixed(8);
-      const m = /^(\d+)(?:\.(\d+))?$/.exec(str);
+      const m = /^(\\d+)(?:\\.(\\d+))?$/.exec(str);
       if (!m) throw new Error("Invalid local limit price");
       const scale = 10n ** BigInt((m[2] || "").length);
       const num = BigInt(m[1] + (m[2] || ""));
@@ -2882,7 +2901,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
               throw new Error("Broadcast aborted: evaluated Phoenix wallet changed.");
             }
-            if (Number($("inAtomicLots").value) !== trimBaseLots || $("inAtomicPool").value !== marketPda || Number($("inAtomicSpend").value) !== amountInUsdc) {
+            if (
+              Number($("inAtomicLots").value) !== trimBaseLots
+              || $("inAtomicPool").value !== marketPda
+              || Number($("inAtomicSpend").value) !== amountInUsdc
+              || Number($("inAtomicSlip").value) !== slippageBps
+            ) {
               throw new Error("Broadcast aborted: Atomic Blend inputs were edited while signing.");
             }
           };
@@ -2915,7 +2939,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             : "ATOMIC SIMULATION RETURNED ERROR";
         const diffSourceTag = d.stateObservationMode === "SVM_TX_REVERTED_INFERRED_UNCHANGED"
           ? "SVM-reverted (RPC accounts: null → state unchanged)"
-          : "Measured from sim accounts & Phoenix Program return";
+          : d.stateObservationMode === "PARTIAL_PRE_STATE_UNAVAILABLE"
+            ? "Partial pre-state RPC unavailable (deltas omitted where unmeasured)"
+            : "Measured from sim accounts & Phoenix Program return";
+        const fmtMaybeDelta = (v) => v == null ? "N/A" : ((Number(v) >= 0 ? "+" : "") + Number(v).toFixed(6));
 
         logExec("V2 Atomic Blend [" + fault + "]: wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " err=" + JSON.stringify(sim.err) + " phxLots=" + phx.beforeBaseLots + "->" + phx.afterBaseLots + " usdc=" + d.usdcDeltaUi);
         outEl.innerHTML =
@@ -2929,8 +2956,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + 'State Mode: ' + escHtml(diffSourceTag) + '<br/>'
           + 'Leg 1 (Phoenix ' + escHtml(phx.side || "") + '): Lots <strong>' + escHtml(phx.beforeBaseLots ?? "—") + ' → ' + escHtml(phx.afterBaseLots ?? "—") + '</strong>'
           + (sim.simulationPassed ? (' · Filled ' + escHtml(phx.effectiveFilledBaseLots) + ' lots ($' + escHtml(Number(phx.filledQuoteUsd || 0).toFixed(4)) + ' @ $' + escHtml(Number(phx.avgFillPriceUsd || 0).toFixed(2)) + ')') : (' · Reverted by SVM (' + escHtml(phx.filledBaseLotsInLog || 0) + ' pre-revert lots undone)'))
-          + '<br/>Leg 2 (PREDICT): Canonical USDC <strong>' + (Number(d.usdcDeltaUi || 0) >= 0 ? '+' : '') + escHtml(Number(d.usdcDeltaUi || 0).toFixed(6)) + '</strong> · '
-          + escHtml(leg0?.side || "OUT") + ' Shares <strong>' + (Number(leg0?.sharesDeltaUi || 0) >= 0 ? '+' : '') + escHtml(Number(leg0?.sharesDeltaUi || 0).toFixed(6)) + '</strong>'
+          + '<br/>Leg 2 (PREDICT): Canonical USDC <strong>' + escHtml(fmtMaybeDelta(d.usdcDeltaUi)) + '</strong> · '
+          + escHtml(leg0?.side || "OUT") + ' Shares <strong>' + escHtml(fmtMaybeDelta(leg0?.sharesDeltaUi)) + '</strong>'
           + '</div>'
           + (rb ? '<div style="margin-top:4px;"><strong>Rollback Proof:</strong> ' + escHtml(rb.summary) + '</div>' : '')
           + '</div>';
@@ -2941,7 +2968,51 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
       } finally {
         btns.forEach((b) => (b.disabled = false));
+        updateV2SignButtons();
       }
+    }
+
+    function computePreparedTwoStrikeWorstLoss(verifiedSwaps, payload) {
+      const decision = payload?.decision;
+      const tr = decision?.trader;
+      const base = decision?.baseline;
+      const bounds = decision?.sharedLadderBounds;
+      if (!tr || !base || !bounds || !Array.isArray(verifiedSwaps) || verifiedSwaps.length !== 2) return null;
+      const S0 = Number(base.S0);
+      const qtyBase = Number(tr.qtyBase);
+      const side = tr.side;
+      const fundingUsd = Number(decision?.constraints?.fundingAssumptionUsd || 0);
+      const comparison = payload?.selectedMarket?.comparison || "gt";
+      const coverSide = side === "LONG" ? "NO" : "YES";
+      const pts = Array.isArray(bounds.exactBoundaryPoints) && bounds.exactBoundaryPoints.length
+        ? bounds.exactBoundaryPoints
+        : (bounds.unionPrices || [S0, bounds.favPrice, bounds.farAdversePrice]).flatMap((p) => [{ price: p, limitSide: 0 }, { price: p, limitSide: comparison === "gt" ? 1 : -1 }]);
+      const legData = verifiedSwaps.map((sw) => {
+        const mkt = (MAINNET_POOLS || []).find((p) => p.marketPda === sw.market);
+        if (!mkt || !Number.isFinite(Number(mkt.strikeUsd))) return null;
+        return {
+          strikeUsd: Number(mkt.strikeUsd),
+          spendUi: Number(sw.amountInRaw) / 1e6,
+          minOutUi: Number(sw.minOutputRaw) / 1e6,
+        };
+      });
+      if (legData.some((x) => !x)) return null;
+      const totalSpend = legData[0].spendUi + legData[1].spendUi;
+      let minPnl = Infinity;
+      for (const pt of pts) {
+        const p = Number(pt.price);
+        const ls = Number(pt.limitSide || 0);
+        const perp = side === "LONG" ? (p - S0) * qtyBase : (S0 - p) * qtyBase;
+        let pay = 0;
+        for (const l of legData) {
+          const yesWins = comparison === "gt" ? (p > l.strikeUsd || (p === l.strikeUsd && ls > 0)) : (p > l.strikeUsd || (p === l.strikeUsd && ls >= 0));
+          const wins = coverSide === "YES" ? yesWins : !yesWins;
+          if (wins) pay += l.minOutUi;
+        }
+        const pnl = perp - fundingUsd - totalSpend + pay;
+        if (pnl < minPnl) minPnl = pnl;
+      }
+      return Math.max(0, -minPnl);
     }
 
     async function runTwoStrikeAction({ signLive = false, scaledBudgetUsdc = null } = {}) {
@@ -2961,10 +3032,45 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }));
       const totalSpend = Math.round((legs[0].spendUsdc + legs[1].spendUsdc) * 1e4) / 1e4;
       const slippageBps = Number(currentData?.decision?.constraints?.slippageBps || 200);
+      const evaluatedMaxLoss = Number(currentData?.decision?.constraints?.maxAcceptableLossUsd);
+      const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
       const btns = [$("btnSimTwoStrike"), $("btnSignTwoStrike")].filter(Boolean);
       btns.forEach((b) => (b.disabled = true));
       outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying 2-Strike Atomic Bundle (2× PREDICT swaps in 1 Legacy TX)…</div>';
       try {
+        if (signLive) {
+          if (currentAsset !== "SOL" || currentData?.positionMode !== "LIVE_PHOENIX_WALLET") {
+            throw new Error("Live 2-Strike signing is disabled in What-If Stress Test mode. Evaluate a real on-chain Phoenix SOL wallet first.");
+          }
+          if (!ts.bestCandidate.eligible) {
+            throw new Error(
+              "Live 2-Strike signing BLOCKED: modeled worst-case loss ($"
+              + Number(ts.bestCandidate.worstCaseLossUsd || 0).toFixed(4)
+              + ") exceeds maxAcceptableLossUsd ($"
+              + (Number.isFinite(evaluatedMaxLoss) ? evaluatedMaxLoss.toFixed(4) : "?")
+              + ")."
+            );
+          }
+          if (!connectedMainnetWallet?.pubkey) throw new Error("Connect Phantom / Solflare (Mainnet) first to sign live.");
+          if (connectedMainnetWallet.pubkey !== evalWallet) {
+            outEl.innerHTML =
+              '<div class="notice warn xs" style="margin-bottom:0;">'
+              + '<strong>Wallet Mismatch — Live Signing Blocked:</strong> Connected wallet <span class="mono">' + escHtml(connectedMainnetWallet.pubkey.slice(0, 8)) + '…</span> does not match evaluated Phoenix trader <span class="mono">' + escHtml(evalWallet.slice(0, 8)) + '…</span>. Evaluate your connected wallet first: '
+              + '<button type="button" class="btn primary tiny" id="btnEvalConnectedWalletTs" style="margin-top:4px;">Evaluate Connected Wallet</button>'
+              + '</div>';
+            if ($("btnEvalConnectedWalletTs")) {
+              $("btnEvalConnectedWalletTs").onclick = () => {
+                $("inWallet").value = connectedMainnetWallet.pubkey;
+                $("inSub").value = "";
+                $("chkStress").checked = false;
+                $("stressInputs").style.display = "none";
+                $("inMaxLoss").value = "";
+                runEvaluate();
+              };
+            }
+            return;
+          }
+        }
         let signer = signLive ? connectedMainnetWallet?.pubkey : null;
         let dryNote = scaledBudgetUsdc ? " (explicit $" + totalSpend.toFixed(2) + " dry-run size)" : "";
         if (!signLive) {
@@ -3011,10 +3117,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         });
 
         if (signLive) {
+          // Recalculate exact worst-case loss from verified Solana message bytes (actual amountInRaw & minOutputRaw) before signing!
+          const freshWorstLoss = computePreparedTwoStrikeWorstLoss(localVerified.swaps, currentData);
+          if (freshWorstLoss == null || !Number.isFinite(evaluatedMaxLoss) || freshWorstLoss > evaluatedMaxLoss + 1e-9) {
+            throw new Error(
+              "Live 2-Strike signing BLOCKED: fresh prepared pm-AMM quotes yield worst-case loss $"
+              + (freshWorstLoss != null ? freshWorstLoss.toFixed(4) : "?")
+              + " > maxAcceptableLossUsd $"
+              + (Number.isFinite(evaluatedMaxLoss) ? evaluatedMaxLoss.toFixed(4) : "?")
+              + ". Re-evaluate before signing."
+            );
+          }
           const guardCheck = (expectedSigner) => {
             if (mySeq !== twoStrikeSimSeq) throw new Error("Broadcast aborted: 2-Strike state changed while signing.");
             if (currentAsset !== "SOL") throw new Error("Broadcast aborted: switched away from SOL Mainnet mode.");
             if (connectedMainnetWallet?.pubkey !== expectedSigner) throw new Error("Broadcast aborted: wallet disconnected or switched.");
+            if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
+              throw new Error("Broadcast aborted: evaluated Phoenix wallet or stress mode changed while signing.");
+            }
+            if (Number($("inSlip").value || 200) !== slippageBps || Number($("inMaxLoss").value) !== evaluatedMaxLoss) {
+              throw new Error("Broadcast aborted: decision constraints (maxLoss/slippage) changed while signing.");
+            }
           };
           const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "2-Strike Bundle", guardCheck);
           outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE 2-STRIKE BUNDLE!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
@@ -3033,8 +3156,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (!simRes.ok || !sim.ok) throw new Error(sim.error || ("2-strike simulate HTTP " + simRes.status));
 
         const d = sim.postStateDiff || {};
+        const fmtMaybeDelta = (v) => v == null ? "N/A" : ((Number(v) >= 0 ? "+" : "") + Number(v).toFixed(6));
         const legLines = (d.legs || []).map((ld, idx) =>
-          "Leg " + (idx + 1) + " ($" + legs[idx].strikeUsd + " " + ld.side + "): +" + Number(ld.sharesDeltaUi || 0).toFixed(6) + " sh (min " + Number(ld.minOutputExpectedUi || 0).toFixed(4) + ")"
+          "Leg " + (idx + 1) + " ($" + legs[idx].strikeUsd + " " + ld.side + "): " + fmtMaybeDelta(ld.sharesDeltaUi) + " sh (min " + Number(ld.minOutputExpectedUi || 0).toFixed(4) + ")"
         ).join(" · ");
         logExec("V2 2-Strike Bundle: passed=" + sim.simulationPassed + " wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " pmSucc=" + sim.pmAmmSuccessCount + " usdc=" + d.usdcDeltaUi);
         outEl.innerHTML =
@@ -3044,7 +3168,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + '<span class="badge pass">✓ 24 SWAP ACCOUNTS VERIFIED</span>'
           + '</div>'
           + '<div class="mono" style="margin-top:4px;">Slot ' + escHtml(sim.slot) + ' · Wire ' + escHtml(localVerified.wireBytesLength) + '/1232 B · CU ' + escHtml(sim.unitsConsumed ?? "null") + '/1,400,000 · pmAmmSuccessCount=' + escHtml(sim.pmAmmSuccessCount) + ' · err=' + escHtml(JSON.stringify(sim.err)) + escHtml(dryNote) + '</div>'
-          + '<div class="mono" style="margin-top:4px;color:#93c5fd;">USDC Delta: <strong>' + escHtml(Number(d.usdcDeltaUi || 0).toFixed(6)) + '</strong> · ' + escHtml(legLines) + '</div>'
+          + '<div class="mono" style="margin-top:4px;color:#93c5fd;">USDC Delta: <strong>' + escHtml(fmtMaybeDelta(d.usdcDeltaUi)) + '</strong> · ' + escHtml(legLines) + '</div>'
           + '</div>';
       } catch (err) {
         if (mySeq === twoStrikeSimSeq) {
@@ -3053,6 +3177,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
       } finally {
         btns.forEach((b) => (b.disabled = false));
+        updateV2SignButtons();
       }
     }
 
