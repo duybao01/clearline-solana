@@ -52,6 +52,10 @@ const SHARED_CSS = `
   --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
 }
 * { box-sizing: border-box; }
+html, body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
 body {
   margin: 0;
   background: radial-gradient(circle at top right, #0f1d38 0%, var(--bg) 52%);
@@ -62,7 +66,7 @@ body {
 }
 a { color: var(--blue); text-decoration: none; }
 a:hover { text-decoration: underline; }
-.wrap { max-width: 1280px; margin: 0 auto; padding: 18px 20px 60px; }
+.wrap { max-width: 1280px; width: 100%; margin: 0 auto; padding: 18px 20px 60px; overflow-x: hidden; }
 header.top {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
@@ -132,18 +136,24 @@ nav.tabs a.active, .btn.primary {
 .kpi-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; }
 .kpi {
   background: var(--panel2); border: 1px solid var(--border); border-radius: 9px;
-  padding: 8px 11px; min-width: 130px; flex: 1;
+  padding: 8px 11px; min-width: 0; flex: 1 1 130px; max-width: 100%;
 }
 .kpi .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .kpi .v { font-size: 13px; font-weight: 700; font-family: var(--mono); margin-top: 2px; overflow-wrap: anywhere; }
 input, select {
   background: #080f1d; color: var(--text); border: 1px solid var(--border);
   border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: var(--mono);
+  max-width: 100%;
 }
 input:focus, select:focus { outline: 1px solid var(--blue); border-color: var(--blue); }
-.form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
-.field { display: flex; flex-direction: column; gap: 4px; }
+.form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; max-width: 100%; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
 .field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+@media (max-width: 640px) {
+  .wrap { padding: 12px 12px 48px; }
+  .presign-grid { grid-template-columns: 1fr; }
+  .form-row .field { width: 100% !important; min-width: 0 !important; flex: 1 1 100% !important; }
+}
 .verdict-box {
   border-radius: 12px; padding: 16px 18px; border: 1px solid var(--border);
   background: linear-gradient(135deg, rgba(16,185,129,0.12), rgba(14,21,38,0.95));
@@ -343,10 +353,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     <!-- ROW 2B: MAINNET 5-STRIKE SOL LADDER COMPARISON (SOL MODE ONLY) -->
     <section class="card" id="ladderSection" style="display:none;border-color:rgba(16,185,129,0.4);">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-        <h2 style="margin:0;">1B. Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span> · Dec 15 20:00 UTC)</h2>
+        <h2 style="margin:0;" id="ladderSectionTitle">1B. Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span> · Dec 15 20:00 UTC)</h2>
         <span class="badge pass" id="ladderHeaderBadge">OPTIMAL STRIKE AUTO-SELECTED</span>
       </div>
-      <div class="xs muted" style="margin-bottom:10px;">
+      <div id="continuityBanner"></div>
+      <div class="xs muted" id="ladderSectionSubtitle" style="margin-bottom:10px;">
         All 5 official PREDICT Mainnet pools batch-read via <span class="mono">getMultipleAccounts</span>. ClearLine picks the single best strike under your risk limits and shows exactly why the other 4 pools were rejected or ranked lower (live Mainnet vault depth impact vs Pin-Risk Cliff).
       </div>
       <div style="overflow-x:auto;">
@@ -1111,6 +1122,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let currentAsset = (INITIAL_PAYLOAD?.asset === "AVGO" || new URLSearchParams(location.search).get("asset")?.toUpperCase() === "AVGO" || ["earnings","practice"].includes(new URLSearchParams(location.search).get("market"))) ? "AVGO" : "SOL";
     let currentData = INITIAL_PAYLOAD?.error ? null : INITIAL_PAYLOAD;
     let currentFundingUsd = Number(new URLSearchParams(location.search).get("funding") || INITIAL_PAYLOAD?.decision?.constraints?.fundingAssumptionUsd || 0) || 0;
+    let walletSource = new URLSearchParams(location.search).get("wallet") ? "url" : "auto";
     let lastEvaluatedQueryString = INITIAL_PAYLOAD?.error ? null : (location.search.replace(/^\\?/, "") || null);
     let evalRequestSeq = 0;
     let evalAbortController = null;
@@ -1120,6 +1132,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let atomicSimSeq = 0;
     let twoStrikeSimSeq = 0;
     let accrueSeq = 0;
+    let burnerSeq = 0;
+    let burnerStorageMode = "localStorage";
+    let burnerConfirmedSolLamports = null;
+    let burnerConfirmedMusdcRaw = null;
     let inFlightPrepareCount = 0;
     let lastReceiptWasSimulation = false;
     let quoteIdCounter = 0;
@@ -1127,6 +1143,25 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let burner = null;
     let connectedMainnetWallet = null; // { kind, wallet?, account?, provider?, pubkey, name, cleanup? }
     let pendingPrepared = null;
+
+    function cancelInProgressV2Cards(reason) {
+      for (const id of ["atomicSimResult", "twoStrikeSimResult"]) {
+        const el = $(id);
+        if (el && el.querySelector('[data-in-progress="1"]')) {
+          el.innerHTML = '<div class="notice warn xs" style="margin-bottom:0;">Cancelled — ' + escHtml(reason || "inputs changed") + '. Click Simulate to run again.</div>';
+        }
+      }
+    }
+
+    function fmtShortCutoff(endIso) {
+      if (!endIso) return "Dec 15";
+      const s = String(endIso);
+      if (s.includes("-12-31")) return "Dec 31";
+      if (s.includes("-12-15")) return "Dec 15";
+      if (s.includes("-12-20")) return "Dec 20";
+      if (s.includes("-12-09")) return "Dec 9";
+      return s.slice(5, 10);
+    }
 
     function currentCluster() {
       return currentAsset === "SOL" ? "mainnet-beta" : "devnet";
@@ -1224,15 +1259,21 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         + '</div>';
     }
 
-    function populateMarketDropdowns() {
+    function populateMarketDropdowns({ resetDefaults = false } = {}) {
       const inMkt = $("inMarket");
       const execMkt = $("execMarket");
+      const prevInVal = inMkt.value;
+      const prevExecVal = execMkt.value;
       if (currentAsset === "SOL") {
+        const pools = Array.isArray(MAINNET_POOLS) ? MAINNET_POOLS : [];
+        const isContinuityOnly = pools.length === 1 && pools[0]?.key === "sol_67_dec31";
         $("btnModeSol").className = "mode-btn active-main";
         $("btnModeAvgo").className = "mode-btn";
         $("headerClusterPill").className = "pill green";
         $("headerClusterPill").textContent = "Mainnet USD × Mainnet USDC";
-        $("modeHint").textContent = "Live Phoenix Mainnet SOL Perp × 5 Live PREDICT Mainnet USDC Pools ($50–$70, Dec 15)";
+        $("modeHint").textContent = isContinuityOnly
+          ? "Live Phoenix Mainnet SOL Perp × Official PREDICT Mainnet USDC Continuity Pool (SOL > $67, Dec 31)"
+          : "Live Phoenix Mainnet SOL Perp × 5 Live PREDICT Mainnet USDC Pools ($50–$70, Dec 15)";
         $("inMarketLabel").textContent = "Mainnet SOL Strike Pool";
         $("stressAssetLabel").textContent = "SOL";
         $("inStressQty").min = "0.01";
@@ -1247,26 +1288,34 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("execSubtitle").innerHTML = 'Connect Phantom/Solflare to sign a real <span class="mono">EPjFWdd5… USDC</span> swap on PREDICT Mainnet (verified locally byte-for-byte before &amp; after signing), OR run a zero-wallet Mainnet RPC dry-run simulation (<span class="mono">sigVerify=false</span>).';
         $("mainnetWalletPanel").style.display = "block";
         $("devnetBurnerPanel").style.display = "none";
-        $("execMarketLabel").textContent = "Mainnet SOL Pool (Dec 15)";
+        $("execMarketLabel").textContent = isContinuityOnly ? "Mainnet SOL Pool (Dec 31)" : "Mainnet SOL Pool (Dec 15)";
         $("execSpendLabel").textContent = "Spend (USDC)";
-        $("execSpend").value = "0.5";
+        if (resetDefaults) $("execSpend").value = "0.5";
         $("btnPrepare6007").style.display = "none";
 
-        inMkt.innerHTML = '<option value="auto">Auto Best Strike ($50–$70)</option>' +
-          (MAINNET_POOLS || []).map((p) => '<option value="' + escHtml(p.key) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (Dec 15 · ' + escHtml((p.spotPriceYes ?? 0).toFixed(2)) + ' YES)</option>').join("");
-        execMkt.innerHTML = (MAINNET_POOLS || []).map((p) => {
+        const autoLabel = isContinuityOnly
+          ? "Auto Active Strike (SOL > $67 · Dec 31)"
+          : "Auto Best Strike ($50–$70)";
+        inMkt.innerHTML = '<option value="auto">' + escHtml(autoLabel) + '</option>' +
+          pools.map((p) => '<option value="' + escHtml(p.key) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (' + escHtml(fmtShortCutoff(p.endIso)) + ' · ' + escHtml((p.spotPriceYes ?? 0).toFixed(2)) + ' YES)</option>').join("");
+        execMkt.innerHTML = pools.map((p) => {
           const vTxt = p.vaultUsdcUi != null ? (p.vaultUsdcUi + " USDC vault") : "vault n/a";
-          return '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (Dec 15 · ' + escHtml(vTxt) + ')</option>';
+          return '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (' + escHtml(fmtShortCutoff(p.endIso)) + ' · ' + escHtml(vTxt) + ')</option>';
         }).join("");
         if ($("inAtomicPool")) {
-          $("inAtomicPool").innerHTML = (MAINNET_POOLS || []).map((p) => '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + '</option>').join("");
+          $("inAtomicPool").innerHTML = pools.map((p) => '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (' + escHtml(fmtShortCutoff(p.endIso)) + ')</option>').join("");
         }
+        if (!resetDefaults && prevInVal && [...inMkt.options].some((o) => o.value === prevInVal)) inMkt.value = prevInVal;
+        if (!resetDefaults && prevExecVal && [...execMkt.options].some((o) => o.value === prevExecVal)) execMkt.value = prevExecVal;
       } else {
+        const earningsClosed = DEVNET_MARKETS?.earnings && DEVNET_MARKETS.earnings.tradable === false;
         $("btnModeSol").className = "mode-btn";
         $("btnModeAvgo").className = "mode-btn active-dev";
         $("headerClusterPill").className = "pill amber";
         $("headerClusterPill").textContent = "Mainnet Perp × Devnet mUSDC";
-        $("modeHint").textContent = "Live Phoenix Mainnet AVGO Perp × Zero-Wallet Devnet WebCrypto Ed25519 Burner (Earnings + Practice)";
+        $("modeHint").textContent = earningsClosed
+          ? "Live Phoenix Mainnet AVGO Perp × Open Devnet Practice Market (Earnings Dec 9 closed; zero-wallet burner)"
+          : "Live Phoenix Mainnet AVGO Perp × Zero-Wallet Devnet WebCrypto Ed25519 Burner (Earnings + Practice)";
         $("inMarketLabel").textContent = "Quote Pool (Devnet)";
         $("stressAssetLabel").textContent = "AVGO";
         $("inStressQty").min = "0.001";
@@ -1283,11 +1332,15 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("devnetBurnerPanel").style.display = "block";
         $("execMarketLabel").textContent = "Execution Market (Devnet)";
         $("execSpendLabel").textContent = "Spend (mUSDC)";
-        $("execSpend").value = "2";
+        if (resetDefaults) $("execSpend").value = "2";
         $("btnPrepare6007").style.display = "inline-flex";
 
-        inMkt.innerHTML = '<option value="earnings">AVGO Earnings (Dec 9 AMC)</option><option value="practice">AVGO Practice (Open to Dec 20)</option>';
+        const earningsOpt = '<option value="earnings">' + (earningsClosed ? 'AVGO Earnings (Closed Dec 9 AMC · Historical)' : 'AVGO Earnings (Dec 9 AMC)') + '</option>';
+        const practiceOpt = '<option value="practice">AVGO Practice (Open to Dec 20)</option>';
+        inMkt.innerHTML = earningsClosed ? (practiceOpt + earningsOpt) : (earningsOpt + practiceOpt);
         execMkt.innerHTML = '<option value="practice">AVGO Practice Market (Open past Dec 15)</option><option value="earnings">AVGO Earnings Market (Cutoff Dec 9 AMC)</option>';
+        if (!resetDefaults && prevInVal && [...inMkt.options].some((o) => o.value === prevInVal)) inMkt.value = prevInVal;
+        if (!resetDefaults && prevExecVal && [...execMkt.options].some((o) => o.value === prevExecVal)) execMkt.value = prevExecVal;
       }
     }
 
@@ -1305,12 +1358,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         return "auto";
       }
       if (rawMarket === "practice" || rawMarket === "earnings") return rawMarket;
+      if (DEVNET_MARKETS?.earnings && DEVNET_MARKETS.earnings.tradable === false) return "practice";
       return "earnings";
     }
 
     function initPresetWallets() {
       const wrap = $("presetWallets");
       wrap.innerHTML = "";
+      const autoBtn = document.createElement("button");
+      autoBtn.type = "button";
+      autoBtn.id = "btnAutoPickTrader";
+      autoBtn.className = "btn blue xs";
+      autoBtn.textContent = "Auto-Pick Live " + currentAsset + " Trader";
+      autoBtn.onclick = () => {
+        walletSource = "auto";
+        $("inWallet").value = "";
+        $("inSub").value = "";
+        $("chkStress").checked = false;
+        $("stressInputs").style.display = "none";
+        $("inMaxLoss").value = "";
+        runEvaluate({ allowAutoWallet: true });
+      };
+      wrap.appendChild(autoBtn);
+
       const presets = [
         { label: "SOL + USDC Atomic Trader (96GLv8FH…)", address: "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ" },
         ...(MANIFEST.sampleWallets || []),
@@ -1321,6 +1391,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         b.className = "btn ghost xs";
         b.textContent = w.label;
         b.onclick = () => {
+          walletSource = "preset";
           $("inWallet").value = w.address;
           $("inSub").value = "";
           $("chkStress").checked = false;
@@ -1336,6 +1407,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const sp = new URLSearchParams(location.search);
       const wallet = sp.get("wallet") || data?.snapshots?.phoenixTrader?.wallet || "";
       $("inWallet").value = wallet;
+      walletSource = sp.get("wallet") ? "url" : "auto";
       $("inSub").value = sp.get("sub") || "";
       if (data?.decision?.constraints?.maxAcceptableLossUsd != null) {
         $("inMaxLoss").value = data.decision.constraints.maxAcceptableLossUsd;
@@ -1359,7 +1431,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const f = Number(sp.get("funding"));
         if (Number.isFinite(f)) currentFundingUsd = f;
       }
-      $("inMarket").value = normalizeMarketSelectValue(sp.get("market"), sp.get("strike"), currentAsset);
+      const resolvedRawMkt = sp.get("market") || (currentAsset === "AVGO" ? data?.selectedMarketKey : null);
+      $("inMarket").value = normalizeMarketSelectValue(resolvedRawMkt, sp.get("strike"), currentAsset);
       if (sp.get("stressMode") === "1" || data?.positionMode === "HYPOTHETICAL_SIZE_STRESS_TEST") {
         $("chkStress").checked = true;
         $("stressInputs").style.display = "inline-flex";
@@ -1380,7 +1453,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
     }
 
-    function buildQueryParams({ allowAutoWallet = false } = {}) {
+    function buildQueryParams({ allowAutoWallet = false, omitMarket = false } = {}) {
       const sp = new URLSearchParams();
       sp.set("asset", currentAsset);
       const w = $("inWallet").value.trim();
@@ -1388,7 +1461,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (!isValidSolanaPubkey(w)) throw new Error("Invalid Solana wallet address (must decode to 32 bytes).");
         sp.set("wallet", w);
       } else if (!allowAutoWallet) {
-        throw new Error("Phoenix Trader Wallet cannot be empty. Enter a Solana pubkey or click a preset trader.");
+        throw new Error("Phoenix Trader Wallet cannot be empty. Enter a Solana pubkey or click Auto-Pick Live Trader.");
       }
 
       const sub = $("inSub").value.trim();
@@ -1416,9 +1489,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
       sp.set("slippageBps", String(slipVal));
 
-      const mktVal = normalizeMarketSelectValue($("inMarket").value, null, currentAsset);
-      $("inMarket").value = mktVal;
-      sp.set("market", mktVal);
+      if (!omitMarket) {
+        const mktVal = normalizeMarketSelectValue($("inMarket").value, null, currentAsset);
+        $("inMarket").value = mktVal;
+        sp.set("market", mktVal);
+      }
 
       if (Number.isFinite(currentFundingUsd) && currentFundingUsd !== 0) {
         sp.set("funding", String(currentFundingUsd));
@@ -1437,10 +1512,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       return sp;
     }
 
-    async function runEvaluate({ allowAutoWallet = false } = {}) {
+    async function runEvaluate({ allowAutoWallet = false, omitMarket = false } = {}) {
       const reqId = ++evalRequestSeq;
       atomicSimSeq++;
       twoStrikeSimSeq++;
+      cancelInProgressV2Cards("re-evaluating live decision");
+      bumpExecForm("re-evaluating live decision");
       if (evalAbortController) {
         try { evalAbortController.abort(); } catch {}
       }
@@ -1453,7 +1530,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       btn.textContent = "Loading Live...";
       $("copyFallbackWrap").style.display = "none";
       try {
-        const sp = buildQueryParams({ allowAutoWallet });
+        const sp = buildQueryParams({ allowAutoWallet, omitMarket });
         const qs = sp.toString();
         history.replaceState(null, "", "/?" + qs);
         const res = await fetch("/api/decision?" + qs, { signal: controller.signal });
@@ -1471,7 +1548,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         currentData = data;
         if (data?.snapshots?.phoenixTrader?.wallet && !$("inWallet").value.trim()) {
           $("inWallet").value = data.snapshots.phoenixTrader.wallet;
+          walletSource = "auto";
           sp.set("wallet", data.snapshots.phoenixTrader.wallet);
+        }
+        if (data?.cluster === "mainnet-beta" && Array.isArray(data.mainnetSolLadder) && data.mainnetSolLadder.length) {
+          MAINNET_POOLS = data.mainnetSolLadder;
+          populateMarketDropdowns();
+        }
+        if (data?.asset === "AVGO" && data?.selectedMarketKey) {
+          $("inMarket").value = data.selectedMarketKey;
+          sp.set("market", data.selectedMarketKey);
         }
         if (data?.decision?.constraints?.maxAcceptableLossUsd != null) {
           $("inMaxLoss").value = data.decision.constraints.maxAcceptableLossUsd;
@@ -1492,9 +1578,6 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             $("inStressQty").value = String(data.decision.trader.qtyBase);
             sp.set("stressQty", String(data.decision.trader.qtyBase));
           }
-        }
-        if (data?.cluster === "mainnet-beta" && Array.isArray(data.mainnetSolLadder) && data.mainnetSolLadder.length) {
-          MAINNET_POOLS = data.mainnetSolLadder;
         }
         lastEvaluatedQueryString = sp.toString();
         history.replaceState(null, "", "/?" + lastEvaluatedQueryString);
@@ -1631,12 +1714,58 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         + " · " + pmSlotStr
         + " · Captured " + (data.capturedAt || "");
 
-      if (data.earningsClosedRedirect) {
-        $("earningsClosedBanner").innerHTML = '<div class="notice warn"><strong>AVGO Earnings Market is past trading cutoff.</strong> Execution automatically targets the always-open <strong>AVGO Practice Market (Open to Dec 20)</strong> so you can sign a brand-new Devnet swap right now.</div>';
+      if (data.autoSwitchedToPractice) {
+        $("earningsClosedBanner").innerHTML = '<div class="notice warn"><strong>AVGO Earnings Market closed past Dec 9 20:55 UTC.</strong> Both the Quote Desk and Execution Desk automatically switched to the open <strong>AVGO Practice Market (Open to Dec 20)</strong> so live quotes and swaps remain 100% aligned.</div>';
+        $("execMarket").value = "practice";
+      } else if (data.earningsClosedRedirect) {
+        $("earningsClosedBanner").innerHTML = '<div class="notice warn"><strong>Viewing Historical AVGO Earnings Market (past Dec 9 cutoff).</strong> Execution automatically targets the always-open <strong>AVGO Practice Market (Open to Dec 20)</strong> so you can sign a brand-new Devnet swap right now.</div>';
         $("execMarket").value = "practice";
       } else {
         $("earningsClosedBanner").innerHTML = "";
       }
+
+      // Shared helper so both renderAll() and onExecEdit() can cleanly restore the synced banner (#14)
+      function renderExecSyncBanner(payloadData) {
+        const dObj = payloadData?.decision;
+        const sSym = payloadData?.asset || dObj?.symbol || "SOL";
+        const uLbl = dObj?.coverUnit || (payloadData?.cluster === "mainnet-beta" ? "USDC" : "mUSDC");
+        const recObj = dObj?.recommendedStrategy;
+        const coverOrBlend = dObj?.status === "OK" && (dObj?.verdict === "COVER" || dObj?.verdict === "TRIM_AND_COVER_BLEND") && recObj?.coverSpendMusdc > 0;
+        if (coverOrBlend) {
+          const rSpend = Number(recObj.coverSpendMusdc);
+          const cSpend = Number(Math.min(200, Math.max(0.01, rSpend)).toFixed(4));
+          const cNote = rSpend < 0.01
+            ? '<div class="xs warn-txt" style="margin-top:4px;">Note: Recommended cover spend ($' + escHtml(rSpend.toFixed(4)) + ') is below $0.01 minimum order; clamped to $0.01 — inspect Pre-Sign Card carefully.</div>'
+            : "";
+          if (dObj.verdict === "TRIM_AND_COVER_BLEND") {
+            $("execSyncBanner").innerHTML =
+              payloadData.cluster === "mainnet-beta"
+                ? '<div class="notice ok">'
+                  + '<strong>2-LEG ATOMIC BLEND AVAILABLE IN SECTION 1C:</strong> Execute BOTH Phoenix Reduce-Only IOC Trim ('
+                  + '<strong>' + escHtml(recObj.trimQty) + ' ' + escHtml(sSym) + ' / ' + escHtml(recObj.trimLots || "—") + ' lots</strong>) AND PREDICT Cover ('
+                  + '<strong>' + escHtml(cSpend.toFixed(4)) + ' USDC → min ' + escHtml(recObj.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(recObj.coverSide) + '</strong>) atomically in 1 Legacy TX above, or preview the PREDICT leg alone below.'
+                  + cNote + '</div>'
+                : '<div class="notice warn">'
+                  + '<strong>2-LEG BLEND — PHOENIX TRIM STILL REQUIRED (Devnet Sandbox):</strong> Section 4 executes ONLY the PREDICT Devnet Cover leg ('
+                  + '<strong>' + escHtml(cSpend.toFixed(4)) + ' ' + escHtml(uLbl) + ' → min ' + escHtml(recObj.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(recObj.coverSide) + '</strong>).'
+                  + ' You MUST also trim <strong>' + escHtml(recObj.trimQty) + ' ' + escHtml(sSym) + ' (' + escHtml(recObj.trimLots || "—") + ' lots)</strong> on Phoenix Perpetuals L2 (est. VWAP ' + escHtml(fmtUsd(recObj.trimVwap, 2)) + ', fee ' + escHtml(fmtUsd(recObj.trimFeeUsd)) + ') to stay within your ' + escHtml(fmtUsd(dObj.constraints.maxAcceptableLossUsd)) + ' max-loss bound.'
+                  + cNote + '</div>';
+          } else {
+            $("execSyncBanner").innerHTML =
+              '<div class="notice ok">'
+              + '<strong>Synced to Recommended COVER:</strong> '
+              + escHtml(cSpend.toFixed(4)) + ' ' + escHtml(uLbl) + ' → min ' + escHtml(recObj.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(recObj.coverSide)
+              + ' on ' + escHtml(payloadData.executionMarket?.name || payloadData.selectedMarket?.name || "pool")
+              + cNote + '</div>';
+          }
+        } else {
+          $("execSyncBanner").innerHTML =
+            '<div class="notice xs">'
+            + '<strong>Manual Quote Mode:</strong> Current verdict is <span class="mono">' + escHtml(dObj?.verdict || "NONE") + '</span> (no PREDICT Cover leg required). You can still preview or dry-run a custom size below.'
+            + '</div>';
+        }
+      }
+      window.__clearlineRenderExecSyncBanner = renderExecSyncBanner;
 
       // Sync recommended market, direction, slippageBps, AND recommended cover spend into Section 4!
       function syncExecutionFormFromDecision() {
@@ -1666,43 +1795,31 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             $("execSpend").value = String(clampedSpend);
             changed = true;
           }
-          const clampNote = recSpend < 0.01
-            ? '<div class="xs warn-txt" style="margin-top:4px;">Note: Recommended cover spend ($' + escHtml(recSpend.toFixed(4)) + ') is below $0.01 minimum order; clamped to $0.01 — inspect Pre-Sign Card carefully.</div>'
-            : "";
-          if (dec.verdict === "TRIM_AND_COVER_BLEND") {
-            $("execSyncBanner").innerHTML =
-              data.cluster === "mainnet-beta"
-                ? '<div class="notice ok">'
-                  + '<strong>2-LEG ATOMIC BLEND AVAILABLE IN SECTION 1C:</strong> Execute BOTH Phoenix Reduce-Only IOC Trim ('
-                  + '<strong>' + escHtml(rec.trimQty) + ' ' + escHtml(sym) + ' / ' + escHtml(rec.trimLots || "—") + ' lots</strong>) AND PREDICT Cover ('
-                  + '<strong>' + escHtml(clampedSpend.toFixed(4)) + ' USDC → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide) + '</strong>) atomically in 1 Legacy TX above, or preview the PREDICT leg alone below.'
-                  + clampNote + '</div>'
-                : '<div class="notice warn">'
-                  + '<strong>2-LEG BLEND — PHOENIX TRIM STILL REQUIRED (Devnet Sandbox):</strong> Section 4 executes ONLY the PREDICT Devnet Cover leg ('
-                  + '<strong>' + escHtml(clampedSpend.toFixed(4)) + ' ' + escHtml(unitLbl) + ' → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide) + '</strong>).'
-                  + ' You MUST also trim <strong>' + escHtml(rec.trimQty) + ' ' + escHtml(sym) + ' (' + escHtml(rec.trimLots || "—") + ' lots)</strong> on Phoenix Perpetuals L2 (est. VWAP ' + escHtml(fmtUsd(rec.trimVwap, 2)) + ', fee ' + escHtml(fmtUsd(rec.trimFeeUsd)) + ') to stay within your ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' max-loss bound.'
-                  + clampNote + '</div>';
-          } else {
-            $("execSyncBanner").innerHTML =
-              '<div class="notice ok">'
-              + '<strong>Synced to Recommended COVER:</strong> '
-              + escHtml(clampedSpend.toFixed(4)) + ' ' + escHtml(unitLbl) + ' → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide)
-              + ' on ' + escHtml(data.executionMarket?.name || data.selectedMarket?.name || "pool")
-              + clampNote + '</div>';
-          }
-        } else {
-          $("execSyncBanner").innerHTML =
-            '<div class="notice xs">'
-            + '<strong>Manual Quote Mode:</strong> Current verdict is <span class="mono">' + escHtml(dec?.verdict || "NONE") + '</span> (no PREDICT Cover leg required). You can still preview or dry-run a custom size below.'
-            + '</div>';
         }
+        renderExecSyncBanner(data);
         if (changed) bumpExecForm("synced execution form to live decision");
       }
       syncExecutionFormFromDecision();
 
-      // Render 5-Strike SOL Mainnet Ladder Table when in SOL mode
+      // Render SOL Mainnet Ladder Table (5-strike Dec 15 or Dec 31 continuity pool)
       if (data.cluster === "mainnet-beta" && Array.isArray(dec?.ladderComparison) && dec.ladderComparison.length) {
         $("ladderSection").style.display = "block";
+        const isCont = Boolean(data.continuityFallbackActive);
+        if ($("ladderSectionTitle")) {
+          $("ladderSectionTitle").innerHTML = isCont
+            ? '1B. Live Solana Mainnet SOL Continuity Pool (<span class="mono">EPjFWdd5… USDC</span> · Dec 31 16:00 UTC)'
+            : '1B. Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span> · Dec 15 20:00 UTC)';
+        }
+        if ($("continuityBanner")) {
+          $("continuityBanner").innerHTML = isCont && data.continuityNotice
+            ? '<div class="notice warn xs" style="margin-bottom:8px;"><strong>Post-Dec-15 Continuity Active:</strong> ' + escHtml(data.continuityNotice) + '</div>'
+            : "";
+        }
+        if ($("ladderSectionSubtitle")) {
+          $("ladderSectionSubtitle").innerHTML = isCont
+            ? 'Official PREDICT Mainnet Dec 31 continuity pool read live via <span class="mono">getMultipleAccounts</span> after the 5-strike Dec 15 ladder expired.'
+            : 'All 5 official PREDICT Mainnet pools batch-read via <span class="mono">getMultipleAccounts</span>. ClearLine picks the single best strike under your risk limits and shows exactly why the other 4 pools were rejected or ranked lower (live Mainnet vault depth impact vs Pin-Risk Cliff).';
+        }
         const hdrBadge = $("ladderHeaderBadge");
         if (dec.autoBestStrikeUsd != null) {
           hdrBadge.className = "badge pass";
@@ -1801,8 +1918,20 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const qe = dec.pmAmmQuantEdge;
         if (qe && Array.isArray(qe.poolComparisons) && qe.poolComparisons.length) {
           $("quantEdgeSection").style.display = "block";
-          $("coherenceBadge").className = qe.monotonicityViolation ? "badge fail" : "badge pass";
-          $("coherenceBadge").textContent = qe.monotonicityViolation ? "MONOTONICITY VIOLATION" : "COHERENT (MONOTONIC)";
+          const cohStr = String(qe.coherenceStatus || "");
+          if (cohStr.startsWith("NO_ACTIVE_POOLS")) {
+            $("coherenceBadge").className = "badge fail";
+            $("coherenceBadge").textContent = "NO ACTIVE POOLS";
+          } else if (cohStr.startsWith("PARTIAL_LADDER") || qe.activePoolCount === 1) {
+            $("coherenceBadge").className = "badge warn";
+            $("coherenceBadge").textContent = qe.activePoolCount === 1 ? "SINGLE-POOL CONTINUITY" : "PARTIAL LADDER";
+          } else if (qe.monotonicityViolation) {
+            $("coherenceBadge").className = "badge fail";
+            $("coherenceBadge").textContent = "MONOTONICITY VIOLATION";
+          } else {
+            $("coherenceBadge").className = "badge pass";
+            $("coherenceBadge").textContent = "COHERENT (MONOTONIC)";
+          }
           $("quantEdgeMethod").textContent = qe.methodology || "";
           $("impliedBinsWrap").innerHTML = (qe.impliedDistributionBins || []).map((b) =>
             '<span class="pill ' + (b.monotonicityViolationFlag ? 'amber' : '') + '" style="font-size:11px;padding:4px 8px;">'
@@ -1827,15 +1956,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("quantEdgeSection").style.display = "none";
       }
 
-      // Handle NO_ACTIVE_POSITION cleanly with 1-click Stress Test CTA
+      // Handle NO_ACTIVE_POSITION cleanly with 1-click Auto-Pick Live Trader + Stress Test CTAs
       if (!dec || dec.status !== "OK") {
         $("verdictContainer").innerHTML =
           '<div class="verdict-box stop">'
           + '<span class="badge warn">' + escHtml(dec?.status || "STOPPED") + '</span>'
           + '<h2 style="margin:6px 0 4px;">' + escHtml(dec?.verdict || "NO_RECOMMENDATION") + '</h2>'
           + '<div class="small">' + escHtml(dec?.reason || "No active position found.") + '</div>'
-          + '<div style="margin-top:10px;"><button type="button" class="btn warn" id="btnQuickStress">Run Hypothetical Size Stress Test on Live L2 + Live Pool</button></div>'
+          + '<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;">'
+          + '<button type="button" class="btn primary" id="btnAutoPickFromStop">Auto-Pick Live ' + escHtml(sym) + ' Trader</button>'
+          + '<button type="button" class="btn warn" id="btnQuickStress">Run Hypothetical Size Stress Test on Live L2 + Live Pool</button>'
+          + '</div>'
           + '</div>';
+        $("btnAutoPickFromStop").onclick = () => {
+          walletSource = "auto";
+          $("inWallet").value = "";
+          $("inSub").value = "";
+          $("chkStress").checked = false;
+          $("stressInputs").style.display = "none";
+          $("inMaxLoss").value = "";
+          runEvaluate({ allowAutoWallet: true });
+        };
         $("btnQuickStress").onclick = () => {
           $("chkStress").checked = true;
           $("stressInputs").style.display = "inline-flex";
@@ -1855,16 +1996,31 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         : "Perp Mainnet USD + Devnet mUSDC (1:1 practice model, NOT Mainnet cash hedge)";
 
       const vClass = dec.verdict === "NO_ELIGIBLE_STRATEGY" ? "none" : "";
+      const activeFunding = Number(dec?.constraints?.fundingAssumptionUsd || 0);
+      const fundingBannerHtml = activeFunding !== 0
+        ? '<div class="notice warn xs" style="margin-top:8px;margin-bottom:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">'
+          + '<span><strong>Active Funding Assumption:</strong> ' + escHtml(fmtSigned(-activeFunding, 2)) + ' (funding=' + escHtml(activeFunding) + ' USD deducted across all strategies via URL query).</span>'
+          + '<button type="button" class="btn warn tiny" id="btnResetFunding">Reset Funding to $0</button>'
+          + '</div>'
+        : "";
       $("verdictContainer").innerHTML =
         '<div class="verdict-box ' + vClass + '">'
         + '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">'
         + '<div><span class="badge ' + (dec.verdict === "NO_ELIGIBLE_STRATEGY" ? "fail" : "pass") + '">VERDICT: ' + escHtml(dec.verdict) + '</span>'
         + (dec.blendHasMeasurableAdvantage ? ' <span class="badge info">DISCRETE BLEND BEATS PURE CHOICES (' + escHtml(dec.blendTestedCount) + ' tested)</span>' : '')
+        + (activeFunding !== 0 ? ' <span class="badge warn">FUNDING ' + escHtml(fmtUsd(activeFunding, 2)) + '</span>' : '')
         + '</div>'
         + '<div class="xs mono muted">Max Loss &lt;= ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' (grid-bounded) · Min Exposure &gt;= ' + escHtml((dec.constraints.minExposureRatio * 100).toFixed(0)) + '%</div>'
         + '</div>'
         + '<div style="margin-top:8px;font-size:14px;font-weight:600;">' + escHtml(dec.verdictSummary) + '</div>'
+        + fundingBannerHtml
         + '</div>';
+      if ($("btnResetFunding")) {
+        $("btnResetFunding").onclick = () => {
+          currentFundingUsd = 0;
+          runEvaluate();
+        };
+      }
 
       const cards = [
         { title: "Hold (100% Open)", s: dec.strategies.hold, isWinner: dec.verdict === "HOLD" },
@@ -2038,6 +2194,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       connectedMainnetWallet = null;
       atomicSimSeq++;
       twoStrikeSimSeq++;
+      cancelInProgressV2Cards(reason || "Mainnet wallet disconnected");
       bumpExecForm(reason || "Mainnet wallet disconnected");
       $("mnWalletPub").textContent = "Not connected (Dry-run ready)";
       $("mnWalletPub").title = "";
@@ -2156,76 +2313,142 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     // ---- WEBCRYPTO ED25519 DEVNET BURNER ----
     async function loadOrCreateBurner(forceNew = false) {
       const KEY = "clearline_devnet_burner_jwk_v1";
-      if (forceNew) bumpExecForm("generated new burner keypair");
-      if (!forceNew && localStorage.getItem(KEY)) {
+      if (!window.crypto?.subtle) {
+        logExec("Browser WebCrypto Ed25519 unavailable in this context (requires HTTPS or localhost).");
+        $("burnerPub").textContent = "WebCrypto unavailable";
+        $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>WebCrypto Unavailable:</strong> Browser Ed25519 key generation requires HTTPS or localhost.</div>';
+        return null;
+      }
+      if (forceNew) {
+        burnerSeq++;
+        burnerConfirmedSolLamports = null;
+        burnerConfirmedMusdcRaw = null;
+        $("burnerSol").textContent = "—";
+        $("burnerMusdc").textContent = "—";
+        bumpExecForm("generated new burner keypair");
+      }
+      let storedRaw = null;
+      try {
+        storedRaw = localStorage.getItem(KEY);
+        burnerStorageMode = "localStorage";
+      } catch {
+        burnerStorageMode = "session";
+      }
+      if (!forceNew && storedRaw) {
         try {
-          const saved = JSON.parse(localStorage.getItem(KEY));
+          const saved = JSON.parse(storedRaw);
           const privKey = await crypto.subtle.importKey("jwk", saved.privJwk, { name: "Ed25519" }, true, ["sign"]);
           const pubBytes = b64ToBytes(saved.pubB64);
           burner = { privKey, pubBytes, pubkey: encodeBase58(pubBytes) };
-          $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6);
+          $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
           $("burnerPub").title = burner.pubkey;
           return burner;
         } catch {}
       }
-      const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
-      const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
-      const pubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
-      localStorage.setItem(KEY, JSON.stringify({ privJwk, pubB64: bytesToB64(pubBytes) }));
-      burner = { privKey: kp.privateKey, pubBytes, pubkey: encodeBase58(pubBytes) };
-      $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6);
-      $("burnerPub").title = burner.pubkey;
-      logExec("Generated local WebCrypto Ed25519 Devnet burner: " + burner.pubkey);
-      return burner;
+      try {
+        const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+        const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+        const pubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+        try {
+          localStorage.setItem(KEY, JSON.stringify({ privJwk, pubB64: bytesToB64(pubBytes) }));
+          burnerStorageMode = "localStorage";
+        } catch {
+          burnerStorageMode = "session";
+        }
+        burner = { privKey: kp.privateKey, pubBytes, pubkey: encodeBase58(pubBytes) };
+        $("burnerPub").textContent = burner.pubkey.slice(0, 8) + "…" + burner.pubkey.slice(-6) + (burnerStorageMode === "session" ? " (session)" : "");
+        $("burnerPub").title = burner.pubkey;
+        logExec("Generated local WebCrypto Ed25519 Devnet burner (" + burnerStorageMode + "): " + burner.pubkey);
+        return burner;
+      } catch (err) {
+        logExec("WebCrypto Ed25519 burner generation failed: " + (err?.message || err));
+        $("burnerPub").textContent = "Ed25519 unsupported";
+        $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Browser Ed25519 Unsupported:</strong> ' + escHtml(err?.message || err) + '</div>';
+        return null;
+      }
     }
 
     async function refreshBalances() {
       if (!burner) await loadOrCreateBurner();
+      if (!burner) return;
+      const mySeq = burnerSeq;
+      const targetPub = burner.pubkey;
       try {
         const [bal, toks] = await Promise.all([
-          rpcCluster("devnet", "getBalance", [burner.pubkey, { commitment: "confirmed" }]),
-          rpcCluster("devnet", "getTokenAccountsByOwner", [burner.pubkey, { mint: MANIFEST.collateralMint }, { encoding: "jsonParsed", commitment: "confirmed" }]),
+          rpcCluster("devnet", "getBalance", [targetPub, { commitment: "confirmed" }]),
+          rpcCluster("devnet", "getTokenAccountsByOwner", [targetPub, { mint: MANIFEST.collateralMint }, { encoding: "jsonParsed", commitment: "confirmed" }]),
         ]);
-        $("burnerSol").textContent = (Number(bal?.value || 0) / 1e9).toFixed(5) + " SOL";
+        if (mySeq !== burnerSeq || burner?.pubkey !== targetPub) return;
+        const lamports = Number(bal?.value || 0);
         const musdcRaw = (toks?.value || []).reduce((a, t) => a + Number(t.account?.data?.parsed?.info?.tokenAmount?.amount || 0), 0);
+        burnerConfirmedSolLamports = Number.isFinite(lamports) ? lamports : null;
+        burnerConfirmedMusdcRaw = Number.isFinite(musdcRaw) ? musdcRaw : null;
+        $("burnerSol").textContent = (lamports / 1e9).toFixed(5) + " SOL";
         $("burnerMusdc").textContent = (musdcRaw / 1e6).toFixed(2);
       } catch (err) {
-        logExec("Balance refresh error: " + (err?.message || err));
+        if (mySeq === burnerSeq) logExec("Balance refresh error: " + (err?.message || err));
       }
     }
 
     async function fundBurner() {
       if (!burner) await loadOrCreateBurner();
+      if (!burner) return;
+      const mySeq = burnerSeq;
+      const targetPub = burner.pubkey;
       const btn = $("btnFundBurner");
       btn.disabled = true;
       btn.textContent = "Funding Devnet Burner...";
       try {
-        logExec("Requesting Devnet mUSDC faucet + micro-SOL gas check for " + burner.pubkey + "...");
+        logExec("Requesting Devnet mUSDC faucet + micro-SOL gas check for " + targetPub + "...");
         const r = await fetch("/api/faucet", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ wallet: burner.pubkey }),
+          body: JSON.stringify({ wallet: targetPub }),
         });
         const j = await r.json();
+        if (mySeq !== burnerSeq || burner?.pubkey !== targetPub) return;
         if (!r.ok || !j.ok) {
           logExec("Faucet returned HTTP " + r.status + ": " + (j.error || "failed"));
           $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Faucet Notice (HTTP ' + escHtml(r.status) + '):</strong> ' + escHtml(j.error || "Rate-limited") + ' — Retry shortly or view verified receipts on <a href="/proof">/proof</a>.</div>';
           return;
         }
+        if (Number.isFinite(Number(j.confirmedSolLamports))) {
+          burnerConfirmedSolLamports = Number(j.confirmedSolLamports);
+          $("burnerSol").textContent = (burnerConfirmedSolLamports / 1e9).toFixed(5) + " SOL";
+        }
+        if (Number.isFinite(Number(j.canonicalMusdcUi))) {
+          burnerConfirmedMusdcRaw = Math.round(Number(j.canonicalMusdcUi) * 1e6);
+          $("burnerMusdc").textContent = Number(j.canonicalMusdcUi).toFixed(2);
+        }
         const srcNote = j.source === "clearline_devnet_practice_reserve"
           ? " (ClearLine Devnet Practice Reserve — upstream PREDICT faucet hit 24h cap)"
           : j.source === "already_funded"
-            ? " (Burner already funded on Devnet; 0 new tokens sent)"
+            ? " (Burner balances checked on Devnet; 0 new tokens sent)"
             : " (PREDICT Devnet Faucet)";
         const statusStr = j.gasDrip?.sent ? " [" + (j.gasDrip.status || "sent") + "]" : "";
-        logExec("Faucet OK" + srcNote + ": +" + j.musdc.amount + " mUSDC" + (j.gasDrip?.sol ? " +" + j.gasDrip.sol + " SOL" : "") + statusStr);
-        $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>Devnet Burner Funded' + escHtml(srcNote) + ':</strong> '
-          + (j.musdc.amount > 0 ? '+' + escHtml(j.musdc.amount) + ' mUSDC' : 'Existing ' + escHtml(j.musdc.existingBalanceUi ?? 0) + ' mUSDC ready')
-          + (j.gasDrip?.sent && j.gasDrip.sol > 0 ? ' + ' + escHtml(j.gasDrip.sol) + ' SOL' : '')
-          + escHtml(statusStr) + '. Click Preview &amp; Verify next.</div>';
-        setTimeout(refreshBalances, 2000);
+        logExec("Faucet response" + srcNote + ": gasStatus=" + (j.gasStatus || "unknown") + " readyForSwap=" + Boolean(j.readyForSwap) + " +" + (j.musdc?.amount ?? 0) + " mUSDC" + (j.gasDrip?.sol ? " +" + j.gasDrip.sol + " SOL" : "") + statusStr);
+
+        if (j.readyForSwap === true) {
+          $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>Devnet Burner Ready for Swap' + escHtml(srcNote) + ':</strong> '
+            + (j.musdc.amount > 0 ? '+' + escHtml(j.musdc.amount) + ' mUSDC' : 'Canonical ATA ' + escHtml(Number(j.canonicalMusdcUi ?? j.musdc.existingBalanceUi ?? 0).toFixed(2)) + ' mUSDC')
+            + (j.gasDrip?.sent && j.gasDrip.sol > 0 ? ' + ' + escHtml(j.gasDrip.sol) + ' SOL' : ' · ' + escHtml(((burnerConfirmedSolLamports || 0) / 1e9).toFixed(5)) + ' SOL confirmed')
+            + escHtml(statusStr) + '. Click 2. Preview &amp; Verify next.</div>';
+        } else if (j.gasStatus === "BROADCAST_PENDING") {
+          const dripLink = j.gasDrip?.signature ? (' ' + renderTxVerificationLinks(j.gasDrip.signature, "devnet")) : "";
+          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Devnet Funding Broadcast Pending Confirmation:</strong> Micro-SOL/mUSDC transfer was accepted by Devnet RPC but has not yet reached <span class="mono">confirmed</span> status.' + dripLink + '<br/><span class="xs">Wait ~5 seconds and click <strong>Refresh Balances</strong> before signing.</span></div>';
+          wireCopySigButtons($("execReceiptWrap"));
+        } else {
+          const gasReason = j.gasDrip?.reason || "gas_reserve_unavailable";
+          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Burner Not Yet Swap-Ready (' + escHtml(j.gasStatus || "UNAVAILABLE_ZERO_SOL") + '):</strong> Confirmed SOL is <strong>'
+            + escHtml(((burnerConfirmedSolLamports || 0) / 1e9).toFixed(5)) + ' SOL</strong> (need &gt;= 0.0045 SOL for ATA rent + tx fee; reason: <span class="mono">' + escHtml(gasReason) + '</span>). '
+            + (j.gasDrip?.retryAfterSeconds ? 'Retry after ~' + escHtml(j.gasDrip.retryAfterSeconds) + 's, ' : '')
+            + 'click Refresh Balances, or inspect verified Devnet receipts on <a href="/proof">/proof</a>.</div>';
+        }
+        setTimeout(() => {
+          if (mySeq === burnerSeq && burner?.pubkey === targetPub) refreshBalances();
+        }, 2500);
       } catch (err) {
-        logExec("Faucet error: " + (err?.message || err));
+        if (mySeq === burnerSeq) logExec("Faucet error: " + (err?.message || err));
       } finally {
         btn.disabled = false;
         btn.textContent = "1. Fund Devnet Burner (mUSDC + Micro-SOL)";
@@ -2261,6 +2484,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const cluster = currentCluster();
       await ensureClusterMarketsLoaded(currentAsset);
       if (cluster === "devnet" && !burner) await loadOrCreateBurner();
+      if (cluster === "devnet" && !burner) return;
 
       // Strict client-side validation matching server [0.01, 200] & integer [10, 2000]
       const amountInUsdc = Number($("execSpend").value);
@@ -2388,20 +2612,6 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           mode,
         });
 
-        pendingPrepared = {
-          id: ++quoteIdCounter,
-          formVersion: myFormVersion,
-          cluster,
-          signerPubkey: activeSigner,
-          data: j,
-          msgBytes,
-          blockhash: j.blockhash || "",
-          preparedAtMs: Date.now(),
-          mode,
-        };
-        const c = j.preSignCard;
-        const unitLbl = c.unitLabel || (cluster === "mainnet-beta" ? "USDC" : "mUSDC");
-
         // Lock recommended signing ONLY when the exact recommended order tuple matches (shared with Manual Override check!)
         let driftNotice = "";
         let quoteDriftedBelowRec = false;
@@ -2413,14 +2623,48 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           const freshMinOutUi = localExpectedMinOut / 1e6;
           if (freshMinOutUi + 1e-6 < rec.coverMinOutputShares) {
             quoteDriftedBelowRec = true;
+            const dp = freshMinOutUi.toFixed(4) === rec.coverMinOutputShares.toFixed(4) ? 6 : 4;
             driftNotice =
               '<div class="notice warn xs" style="margin-top:8px;margin-bottom:4px;">'
-              + '<strong>Quote Drift — Signing Locked:</strong> Fresh live minOut (' + escHtml(freshMinOutUi.toFixed(4))
-              + ' shares) is below evaluated recommendation (' + escHtml(rec.coverMinOutputShares.toFixed(4))
+              + '<strong>Quote Drift — Signing Locked:</strong> Fresh live minOut (' + escHtml(freshMinOutUi.toFixed(dp))
+              + ' shares) is below evaluated recommendation (' + escHtml(rec.coverMinOutputShares.toFixed(dp))
               + '). Re-evaluate live to confirm max-loss still holds before signing. '
               + '<button type="button" class="btn warn tiny" id="btnReEvalFromCard">Re-Evaluate Live Now</button></div>';
           }
         }
+
+        // For Devnet burner swaps, verify confirmed SOL gas before enabling Confirm & Sign (#6)
+        let devnetGasNotice = "";
+        let devnetZeroSolBlocked = false;
+        if (cluster === "devnet") {
+          if (burnerConfirmedSolLamports === null) {
+            await refreshBalances();
+          }
+          const minNeededLamports = mode === "test_6007" ? 10000 : 4500000;
+          if (burnerConfirmedSolLamports !== null && burnerConfirmedSolLamports < minNeededLamports) {
+            devnetZeroSolBlocked = true;
+            devnetGasNotice =
+              '<div class="notice warn xs" style="margin-top:8px;margin-bottom:4px;">'
+              + '<strong>Devnet Gas Required:</strong> Burner has <strong>' + escHtml((burnerConfirmedSolLamports / 1e9).toFixed(5))
+              + ' SOL</strong> confirmed (need &gt;= ' + escHtml((minNeededLamports / 1e9).toFixed(4))
+              + ' SOL for ATA rent + tx fee). Click <strong>1. Fund Devnet Burner</strong> or <strong>Refresh Balances</strong>, then Preview again.</div>';
+          }
+        }
+
+        pendingPrepared = {
+          id: ++quoteIdCounter,
+          formVersion: myFormVersion,
+          cluster,
+          signerPubkey: activeSigner,
+          data: j,
+          msgBytes,
+          blockhash: j.blockhash || "",
+          preparedAtMs: Date.now(),
+          mode,
+          matchesRecOrder,
+        };
+        const c = j.preSignCard;
+        const unitLbl = c.unitLabel || (cluster === "mainnet-beta" ? "USDC" : "mUSDC");
 
         let actionButtons = "";
         if (cluster === "mainnet-beta") {
@@ -2430,8 +2674,14 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               ? '<button class="btn primary" id="btnConnectFromCard" type="button">Connect Phantom / Solflare to Sign Live</button>'
               : '<button class="btn primary" id="btnConfirmSign" type="button"' + (quoteDriftedBelowRec ? ' disabled title="Quote drifted below decision minOut — Re-Evaluate first"' : '') + '>Confirm &amp; Sign Live Mainnet USDC Swap</button>');
         } else {
+          const disableDevBtn = quoteDriftedBelowRec || devnetZeroSolBlocked;
+          const disableTitle = devnetZeroSolBlocked
+            ? "Burner needs confirmed Devnet SOL for ATA rent + tx fee — Fund Devnet Burner first"
+            : quoteDriftedBelowRec
+              ? "Quote drifted below decision minOut — Re-Evaluate first"
+              : "";
           actionButtons =
-            '<button class="btn ' + (mode === "test_6007" ? "warn" : "primary") + '" id="btnConfirmSign" type="button"' + (quoteDriftedBelowRec ? ' disabled title="Quote drifted below decision minOut — Re-Evaluate first"' : '') + '>'
+            '<button class="btn ' + (mode === "test_6007" ? "warn" : "primary") + '" id="btnConfirmSign" type="button"' + (disableDevBtn ? (' disabled title="' + escHtml(disableTitle) + '"') : '') + '>'
             + escHtml(mode === "test_6007" ? "Confirm & Broadcast 6007 Test (skipPreflight)" : "Confirm & Sign Devnet Swap")
             + '</button>';
         }
@@ -2453,6 +2703,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + '<div>Price/Share · Cap: <strong>$' + escHtml((c.pricePerShare ?? 0).toFixed(4)) + ' · $' + escHtml((localExpectedMinOut > 0 ? expectedAmountRaw / localExpectedMinOut : 0).toFixed(4)) + '</strong></div>'
           + '</div>'
           + driftNotice
+          + devnetGasNotice
           + '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">'
           + actionButtons
           + '<button class="btn danger" id="btnCancelSign" type="button">Cancel / Discard Quote</button>'
@@ -2538,6 +2789,86 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
     }
 
+    async function confirmAndRenderTx({ txSig, cluster, containerEl, label, mode = "normal", signerPubkey = null }) {
+      const linkHtml = renderTxVerificationLinks(txSig, cluster);
+      const expectedMint = cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
+      const unitLbl = cluster === "mainnet-beta" ? "USDC" : "mUSDC";
+      lastReceiptWasSimulation = false;
+      logExec(label + " broadcast accepted by relay: " + txSig + " — polling confirmation...");
+      // Immediately render accepted receipt link so no subsequent RPC poll hiccup can EVER lose txSig (#11)
+      containerEl.innerHTML =
+        '<div class="notice ok xs" style="margin-bottom:0;"><strong>' + escHtml(label) + ' Accepted by Relay — Confirming on-chain…</strong> '
+        + linkHtml + '</div>';
+      wireCopySigButtons(containerEl);
+
+      let confirmedStatus = null;
+      let txInfo = null;
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 1200));
+        let st = null;
+        try {
+          st = await rpcCluster(cluster, "getSignatureStatuses", [[txSig], { searchTransactionHistory: true }]);
+        } catch {
+          continue;
+        }
+        const status = st?.value?.[0];
+        if (status && (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized")) {
+          confirmedStatus = status;
+          for (let g = 0; g < 4; g++) {
+            try {
+              txInfo = await rpcCluster(cluster, "getTransaction", [txSig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
+              if (txInfo && txInfo.meta) break;
+            } catch {}
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+          break;
+        }
+      }
+
+      if (!confirmedStatus) {
+        logExec("PENDING CONFIRMATION: RPC did not report confirmed within 30s for " + txSig);
+        containerEl.innerHTML = '<div class="notice warn xs" style="margin-bottom:0;"><strong>Broadcast Accepted — Pending Confirmation:</strong> ' + linkHtml + '<br/><span class="mono xs">Verify status on RPC/Solscan before retrying.</span></div>';
+      } else if (!txInfo || !txInfo.meta) {
+        if (confirmedStatus.err) {
+          logExec(label + " confirmed with on-chain error (metadata indexing pending): " + JSON.stringify(confirmedStatus.err));
+          containerEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;"><strong>' + escHtml(label) + ' Failed On-Chain:</strong> ' + linkHtml + ' · ' + escHtml(JSON.stringify(confirmedStatus.err)) + '</div>';
+        } else {
+          logExec(label + " CONFIRMED on-chain (slot " + (confirmedStatus.slot ?? "?") + "; full tx metadata indexing pending): " + txSig);
+          containerEl.innerHTML = '<div class="notice ok xs" style="margin-bottom:0;"><strong>CONFIRMED On-Chain (' + escHtml(label) + '):</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(confirmedStatus.slot ?? "—") + ' · Status: ' + escHtml(confirmedStatus.confirmationStatus) + ' (full balance metadata indexing pending on RPC).</span></div>';
+        }
+      } else if (mode === "test_6007") {
+        const errStr = JSON.stringify(txInfo.meta.err);
+        const customCode = Array.isArray(txInfo.meta.err?.InstructionError) ? txInfo.meta.err.InstructionError[1]?.Custom : null;
+        const ok6007 = customCode === 6007;
+        const pre = {}, post = {};
+        if (signerPubkey) {
+          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === signerPubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === signerPubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+        }
+        const zeroDelta = [...new Set([...Object.keys(pre), ...Object.keys(post)])].every((m) => (post[m] ?? 0n) === (pre[m] ?? 0n));
+        logExec("On-chain 6007 test confirmed: err=" + errStr + " zeroDelta=" + zeroDelta);
+        containerEl.innerHTML = '<div class="notice ' + (ok6007 && zeroDelta ? "ok" : "warn") + ' xs" style="margin-bottom:0;"><strong>' + (ok6007 && zeroDelta ? "On-Chain 6007 Rejection Verified:" : "Unexpected 6007 Outcome:") + '</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · meta.err = ' + escHtml(errStr) + ' · zeroTokenDelta=' + escHtml(zeroDelta) + '</span></div>';
+      } else if (txInfo.meta.err) {
+        logExec(label + " failed on-chain: " + JSON.stringify(txInfo.meta.err));
+        containerEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;"><strong>' + escHtml(label) + ' Failed On-Chain:</strong> ' + linkHtml + ' · ' + escHtml(JSON.stringify(txInfo.meta.err)) + '</div>';
+      } else {
+        const pre = {}, post = {};
+        if (signerPubkey) {
+          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === signerPubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === signerPubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+        }
+        const nonZeroMints = [...new Set([...Object.keys(pre), ...Object.keys(post)])].filter((m) => (post[m] ?? 0n) !== (pre[m] ?? 0n));
+        const deltas = nonZeroMints.map((m) => {
+          const d = Number((post[m] ?? 0n) - (pre[m] ?? 0n)) / 1e6;
+          const lbl = m === expectedMint ? unitLbl : "Outcome Shares";
+          return (d >= 0 ? "+" : "") + d.toFixed(6) + " " + lbl;
+        }).join(" · ");
+        logExec("CONFIRMED " + label + " (" + cluster + ")! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + (deltas || "none"));
+        containerEl.innerHTML = '<div class="notice ' + (nonZeroMints.length > 0 || !signerPubkey ? "ok" : "warn") + ' xs" style="margin-bottom:0;"><strong>CONFIRMED Live ' + escHtml(label) + '!</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "confirmed on-chain") + '</span></div>';
+      }
+      wireCopySigButtons(containerEl);
+    }
+
     async function executePreparedSwap() {
       if (isExecutingSwap || !pendingPrepared) return;
       // Capture an immutable snapshot of quote, formVersion, and signer before any await!
@@ -2547,6 +2878,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         cluster: pendingPrepared.cluster,
         signerPubkey: pendingPrepared.signerPubkey,
         mode: pendingPrepared.mode,
+        matchesRecOrder: Boolean(pendingPrepared.matchesRecOrder),
         preparedAtMs: pendingPrepared.preparedAtMs,
         blockhash: pendingPrepared.blockhash,
         msgBytes: new Uint8Array(pendingPrepared.msgBytes),
@@ -2560,6 +2892,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (!pendingPrepared || pendingPrepared.id !== snap.id) return "quote superseded or cancelled";
         const curSigner = snap.cluster === "mainnet-beta" ? connectedMainnetWallet?.pubkey : burner?.pubkey;
         if (!curSigner || curSigner !== snap.signerPubkey) return "active wallet changed";
+        if (snap.matchesRecOrder) {
+          try { assertEvaluatedRiskFormFresh({ checkTopSlippage: true }); } catch (e) { return e?.message || "risk inputs modified"; }
+        }
         const ageSec = (Date.now() - snap.preparedAtMs) / 1000;
         if (ageSec > 45) return "quote expired (" + ageSec.toFixed(0) + "s old)";
         return null;
@@ -2577,6 +2912,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const origLabel = btn.textContent;
       btn.disabled = true;
       btn.textContent = "Signing & Verifying...";
+      let broadcastSig = null;
       try {
         let wireBytes;
         if (snap.cluster === "mainnet-beta") {
@@ -2631,61 +2967,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         btn.textContent = "Broadcasting...";
         const skipPreflight = snap.cluster === "devnet" && snap.mode === "test_6007";
         logExec("Signed & post-sign verified locally (" + snap.cluster + "). Broadcasting via verified relay...");
-        const txSig = await rpcCluster(snap.cluster, "sendTransaction", [bytesToB64(wireBytes), { encoding: "base64", skipPreflight, preflightCommitment: "confirmed" }]);
-        logExec("Broadcast TX: " + txSig + " — polling confirmation...");
-
-        let txInfo = null;
-        for (let i = 0; i < 25; i++) {
-          await new Promise((r) => setTimeout(r, 1200));
-          const st = await rpcCluster(snap.cluster, "getSignatureStatuses", [[txSig], { searchTransactionHistory: true }]);
-          const status = st?.value?.[0];
-          if (status && (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized")) {
-            txInfo = await rpcCluster(snap.cluster, "getTransaction", [txSig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
-            break;
-          }
-        }
-
-        const linkHtml = renderTxVerificationLinks(txSig, snap.cluster);
-        const expectedMint = snap.cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
-        const unitLbl = snap.cluster === "mainnet-beta" ? "USDC" : "mUSDC";
-        lastReceiptWasSimulation = false;
-
-        if (!txInfo || !txInfo.meta) {
-          logExec("UNCONFIRMED / PENDING: RPC did not return confirmed metadata within 30s for " + txSig);
-          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Unconfirmed / Pending Receipt:</strong> ' + linkHtml + '<br/><span class="mono xs">Verify status on RPC before retrying.</span></div>';
-        } else if (snap.mode === "test_6007") {
-          const errStr = JSON.stringify(txInfo.meta.err);
-          const customCode = Array.isArray(txInfo.meta.err?.InstructionError) ? txInfo.meta.err.InstructionError[1]?.Custom : null;
-          const ok6007 = customCode === 6007;
-          const pre = {}, post = {};
-          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === snap.signerPubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === snap.signerPubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          const zeroDelta = [...new Set([...Object.keys(pre), ...Object.keys(post)])].every((m) => (post[m] ?? 0n) === (pre[m] ?? 0n));
-          logExec("On-chain 6007 test confirmed: err=" + errStr + " zeroDelta=" + zeroDelta);
-          $("execReceiptWrap").innerHTML = '<div class="notice ' + (ok6007 && zeroDelta ? "ok" : "warn") + '"><strong>' + (ok6007 && zeroDelta ? "On-Chain 6007 Rejection Verified:" : "Unexpected 6007 Outcome:") + '</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · meta.err = ' + escHtml(errStr) + ' · zeroTokenDelta=' + escHtml(zeroDelta) + '</span></div>';
-        } else if (txInfo.meta.err) {
-          logExec("TX failed on-chain: " + JSON.stringify(txInfo.meta.err));
-          $("execReceiptWrap").innerHTML = '<div class="notice err">Transaction failed on-chain: ' + linkHtml + ' · ' + escHtml(JSON.stringify(txInfo.meta.err)) + '</div>';
-        } else {
-          const pre = {}, post = {};
-          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === snap.signerPubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === snap.signerPubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          const nonZeroMints = [...new Set([...Object.keys(pre), ...Object.keys(post)])].filter((m) => (post[m] ?? 0n) !== (pre[m] ?? 0n));
-          const deltas = nonZeroMints.map((m) => {
-            const d = Number((post[m] ?? 0n) - (pre[m] ?? 0n)) / 1e6;
-            const lbl = m === expectedMint ? unitLbl : "Outcome Shares";
-            return (d >= 0 ? "+" : "") + d.toFixed(6) + " " + lbl;
-          }).join(" · ");
-          logExec("CONFIRMED " + snap.cluster + " Swap! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + (deltas || "none"));
-          $("execReceiptWrap").innerHTML = '<div class="notice ' + (nonZeroMints.length > 0 ? "ok" : "warn") + '"><strong>CONFIRMED Live ' + escHtml(snap.cluster === "mainnet-beta" ? "Mainnet USDC" : "Devnet") + ' Swap!</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "no non-zero delta parsed") + '</span></div>';
-        }
-        wireCopySigButtons($("execReceiptWrap"));
+        broadcastSig = await rpcCluster(snap.cluster, "sendTransaction", [bytesToB64(wireBytes), { encoding: "base64", skipPreflight, preflightCommitment: "confirmed" }]);
         if (pendingPrepared && pendingPrepared.id === snap.id) clearPendingQuote();
+        await confirmAndRenderTx({
+          txSig: broadcastSig,
+          cluster: snap.cluster,
+          containerEl: $("execReceiptWrap"),
+          label: snap.cluster === "mainnet-beta" ? "Mainnet USDC Swap" : (snap.mode === "test_6007" ? "Devnet 6007 Test" : "Devnet Swap"),
+          mode: snap.mode,
+          signerPubkey: snap.signerPubkey,
+        });
         if (snap.cluster === "mainnet-beta") refreshMainnetBalances();
         else refreshBalances();
       } catch (err) {
-        logExec("Broadcast error: " + (err?.message || err));
-        $("execReceiptWrap").innerHTML = '<div class="notice err">Broadcast error: ' + escHtml(err?.message || err) + '</div>';
+        if (broadcastSig) {
+          logExec("Post-broadcast poll notice for " + broadcastSig + ": " + (err?.message || err));
+          $("execReceiptWrap").innerHTML = '<div class="notice warn xs"><strong>Broadcast Accepted (Poll Interrupted):</strong> ' + renderTxVerificationLinks(broadcastSig, snap.cluster) + '</div>';
+          wireCopySigButtons($("execReceiptWrap"));
+        } else {
+          logExec("Broadcast error: " + (err?.message || err));
+          $("execReceiptWrap").innerHTML = '<div class="notice err">Broadcast error: ' + escHtml(err?.message || err) + '</div>';
+        }
       } finally {
         isExecutingSwap = false;
         if (btn) {
@@ -2915,7 +3217,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
       const btns = [$("btnSimAtomicPass"), $("btnSimAtomic24578"), $("btnSimAtomic6007"), $("btnSignAtomicBlend")].filter(Boolean);
       btns.forEach((b) => (b.disabled = true));
-      outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying single-TX Atomic Blend on live Mainnet RPC…</div>';
+      outEl.innerHTML = '<div class="notice xs" data-in-progress="1">Preparing &amp; verifying single-TX Atomic Blend on live Mainnet RPC…</div>';
       try {
         if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET") {
           throw new Error("Turn off What-If Stress Test to run Atomic Blend against a REAL on-chain Phoenix position.");
@@ -3075,8 +3377,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             }
           };
           const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "Atomic Blend", guardCheck);
-          outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE ATOMIC BLEND TX!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
-          wireCopySigButtons(outEl);
+          await confirmAndRenderTx({
+            txSig: sig,
+            cluster: "mainnet-beta",
+            containerEl: outEl,
+            label: "Atomic Blend",
+            signerPubkey: signer,
+          });
           refreshMainnetBalances();
           return;
         }
@@ -3133,8 +3440,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           outEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;">' + escHtml(err?.message || err) + '</div>';
         }
       } finally {
-        btns.forEach((b) => (b.disabled = false));
-        updateV2SignButtons();
+        if (mySeq === atomicSimSeq) {
+          btns.forEach((b) => (b.disabled = false));
+          updateV2SignButtons();
+        }
       }
     }
 
@@ -3205,7 +3514,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
       const btns = [$("btnSimTwoStrike"), $("btnSignTwoStrike")].filter(Boolean);
       btns.forEach((b) => (b.disabled = true));
-      outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying 2-Strike Atomic Bundle (2× PREDICT swaps in 1 Legacy TX)…</div>';
+      outEl.innerHTML = '<div class="notice xs" data-in-progress="1">Preparing &amp; verifying 2-Strike Atomic Bundle (2× PREDICT swaps in 1 Legacy TX)…</div>';
       try {
         if (signLive) {
           assertEvaluatedRiskFormFresh({ checkTopSlippage: true });
@@ -3287,6 +3596,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         });
 
         if (signLive) {
+          // Live uncached Phoenix position parity check BEFORE wallet prompt (#10)
+          const tr = currentData?.decision?.trader;
+          const subQs = tr?.subaccountIndex != null ? ("&sub=" + encodeURIComponent(String(tr.subaccountIndex))) : "";
+          const liveTrRes = await fetch("/api/phoenix/trader-live?symbol=SOL&wallet=" + encodeURIComponent(signer) + subQs);
+          const liveTr = await liveTrRes.json().catch(() => ({}));
+          if (mySeq !== twoStrikeSimSeq) return;
+          if (
+            !liveTrRes.ok
+            || !liveTr?.ok
+            || !tr
+            || liveTr.side !== tr.side
+            || Number(liveTr.basePositionLots) !== Number(tr.basePositionLots)
+          ) {
+            throw new Error(
+              "Live 2-Strike signing BLOCKED: live Phoenix position ("
+              + (liveTr?.side ?? "unavailable") + " " + (liveTr?.basePositionLots ?? "?")
+              + " lots) differs from evaluated position ("
+              + (tr?.side ?? "?") + " " + (tr?.basePositionLots ?? "?")
+              + " lots). Re-evaluate before signing."
+            );
+          }
           // Recalculate exact worst-case loss from verified Solana message bytes (actual amountInRaw & minOutputRaw) before signing!
           const freshWorstLoss = computePreparedTwoStrikeWorstLoss(localVerified.swaps, currentData);
           if (freshWorstLoss == null || !Number.isFinite(evaluatedMaxLoss) || freshWorstLoss > evaluatedMaxLoss + 1e-9) {
@@ -3328,8 +3658,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             }
           };
           const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "2-Strike Bundle", guardCheck);
-          outEl.innerHTML = '<div class="notice ok xs"><strong>BROADCAST LIVE 2-STRIKE BUNDLE!</strong> ' + renderTxVerificationLinks(sig, "mainnet-beta") + '</div>';
-          wireCopySigButtons(outEl);
+          await confirmAndRenderTx({
+            txSig: sig,
+            cluster: "mainnet-beta",
+            containerEl: outEl,
+            label: "2-Strike Bundle",
+            signerPubkey: signer,
+          });
           refreshMainnetBalances();
           return;
         }
@@ -3364,8 +3699,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           outEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;">' + escHtml(err?.message || err) + '</div>';
         }
       } finally {
-        btns.forEach((b) => (b.disabled = false));
-        updateV2SignButtons();
+        if (mySeq === twoStrikeSimSeq) {
+          btns.forEach((b) => (b.disabled = false));
+          updateV2SignButtons();
+        }
       }
     }
 
@@ -3373,13 +3710,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const mySeq = ++accrueSeq;
       const btn = $("btnRunAccrueProbe");
       const outEl = $("accrueProbeResult");
+      const activePools = (MAINNET_POOLS || []).filter((p) => p.tradable !== false);
+      const preferred = activePools.find((p) => p.key === "sol_55") || activePools[0] || (MAINNET_POOLS || [])[0] || null;
+      const targetKey = preferred?.key || "sol_55";
+      const targetStrike = preferred?.strikeUsd ?? 55;
       btn.disabled = true;
-      outEl.innerHTML = '<div class="notice xs">Simulating permissionless GV1FMGHR::accrue on SOL &gt; $55 Mainnet pool…</div>';
+      outEl.innerHTML = '<div class="notice xs">Simulating permissionless GV1FMGHR::accrue on SOL &gt; $' + escHtml(targetStrike) + ' Mainnet pool…</div>';
       try {
         const r = await fetch("/api/pm-amm/accrue-probe", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ marketKey: "sol_55" }),
+          body: JSON.stringify({ marketKey: targetKey }),
         });
         const j = await r.json();
         if (mySeq !== accrueSeq) return;
@@ -3388,16 +3729,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         outEl.innerHTML =
           '<div class="notice ' + (j.simulationPassed ? "ok" : "warn") + ' xs" style="margin-bottom:0;">'
           + '<strong>Live Mainnet <span class="mono">GV1FMGHR::accrue</span> (dC_t Time-Decay Proof · SIMULATION_ONLY):</strong><br/>'
-          + '<span class="mono">Pool SOL &gt; $' + escHtml(j.strikeUsd) + ' · Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed) + ' · err=' + escHtml(JSON.stringify(j.err))
+          + '<span class="mono">Pool SOL &gt; $' + escHtml(j.strikeUsd) + ' · PreSlot ' + escHtml(j.beforeSlot ?? "—") + ' → SimSlot ' + escHtml(j.simSlot ?? j.slot) + ' · CU ' + escHtml(j.unitsConsumed) + ' · err=' + escHtml(JSON.stringify(j.err))
           + ' · Elapsed ' + escHtml(dl.elapsedSeconds ?? "—") + 's · YES distributed ' + escHtml(j.before?.totalYesDistributed) + ' → ' + escHtml(j.after?.totalYesDistributed)
-          + ' (+' + escHtml(dl.yesDistributedDeltaRaw ?? 0) + ') · NO distributed ' + escHtml(j.before?.totalNoDistributed) + ' → ' + escHtml(j.after?.totalNoDistributed)
-          + ' (+' + escHtml(dl.noDistributedDeltaRaw ?? 0) + ')</span></div>';
+          + ' (+' + escHtml(dl.yesDistributedDeltaRaw ?? "0") + ') · NO distributed ' + escHtml(j.before?.totalNoDistributed) + ' → ' + escHtml(j.after?.totalNoDistributed)
+          + ' (+' + escHtml(dl.noDistributedDeltaRaw ?? "0") + ')</span></div>';
       } catch (err) {
         if (mySeq === accrueSeq) {
           outEl.innerHTML = '<div class="notice err xs" style="margin-bottom:0;">' + escHtml(err?.message || err) + '</div>';
         }
       } finally {
-        btn.disabled = false;
+        if (mySeq === accrueSeq) btn.disabled = false;
       }
     }
 
@@ -3413,18 +3754,24 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if ($("accrueProbeResult")) $("accrueProbeResult").innerHTML = "";
       bumpExecForm("switched mode to " + asset);
       $("execReceiptWrap").innerHTML = "";
+      $("inSub").value = "";
+      if (walletSource === "auto" || walletSource === "preset") {
+        $("inWallet").value = "";
+        walletSource = "auto";
+      }
       $("inMaxLoss").value = "";
       $("chkStress").checked = false;
       $("stressInputs").style.display = "none";
       await ensureClusterMarketsLoaded(asset);
       if (currentAsset !== asset) return;
-      populateMarketDropdowns();
-      if (asset === "AVGO") loadOrCreateBurner().then(refreshBalances);
-      runEvaluate({ allowAutoWallet: true });
+      populateMarketDropdowns({ resetDefaults: true });
+      initPresetWallets();
+      if (asset === "AVGO") loadOrCreateBurner().then(refreshBalances).catch((e) => logExec("Burner init error: " + (e?.message || e)));
+      runEvaluate({ allowAutoWallet: true, omitMarket: asset === "AVGO" });
     }
 
     // ---- INIT & BINDINGS ----
-    populateMarketDropdowns();
+    populateMarketDropdowns({ resetDefaults: true });
     initPresetWallets();
     syncInputsFromUrlOrData(INITIAL_PAYLOAD);
     if (INITIAL_PAYLOAD?.error) {
@@ -3433,7 +3780,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       try { lastEvaluatedQueryString = buildQueryParams({ allowAutoWallet: true }).toString(); } catch {}
       renderAll(INITIAL_PAYLOAD);
     }
-    if (currentAsset === "AVGO") loadOrCreateBurner().then(refreshBalances);
+    if (currentAsset === "AVGO") loadOrCreateBurner().then(refreshBalances).catch((e) => logExec("Burner init error: " + (e?.message || e)));
 
     $("btnModeSol").onclick = () => switchMode("SOL");
     $("btnModeAvgo").onclick = () => switchMode("AVGO");
@@ -3490,8 +3837,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     ["inWallet", "inSub", "inMaxLoss", "inMinExp", "inSlippage"].forEach((id) => {
       const onRiskEdit = () => {
+        if (id === "inWallet") walletSource = "user";
         atomicSimSeq++;
         twoStrikeSimSeq++;
+        cancelInProgressV2Cards("risk inputs edited");
+        bumpExecForm("risk inputs modified (" + id + ")");
         updateV2SignButtons();
       };
       if ($(id)) {
@@ -3521,6 +3871,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               + escHtml(currentData.decision.verdict) + ' (' + escHtml(recSpend.toFixed(4)) + ' ' + escHtml(currentData.decision.coverUnit || "USDC") + '). '
               + '<button type="button" class="btn ghost tiny" id="btnResetExecRec">Reset to Recommended</button></div>';
             if ($("btnResetExecRec")) $("btnResetExecRec").onclick = () => renderAll(currentData);
+          } else if (typeof window.__clearlineRenderExecSyncBanner === "function") {
+            window.__clearlineRenderExecSyncBanner(currentData);
           }
         }
       };
@@ -3532,7 +3884,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     $("btnRefreshMnBal").onclick = refreshMainnetBalances;
     $("btnFundBurner").onclick = fundBurner;
     $("btnRefreshBal").onclick = refreshBalances;
-    $("btnNewBurner").onclick = () => loadOrCreateBurner(true).then(refreshBalances);
+    $("btnNewBurner").onclick = () => loadOrCreateBurner(true).then(refreshBalances).catch((e) => logExec("Burner error: " + (e?.message || e)));
     $("btnPrepareNormal").onclick = () => prepareSwap("normal");
     $("btnPrepare6007").onclick = () => prepareSwap("test_6007");
     if ($("btnSimAtomicPass")) $("btnSimAtomicPass").onclick = () => runAtomicBlendAction({ fault: "none", signLive: false });
@@ -3601,6 +3953,15 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       proof: `PDA ${shortAddr(manifest.markets.avgoPractice.marketPda)} · Open past Dec 15 judging (EOA pre-Gate-2)`,
     });
   }
+  if (lc?.market?.createSignature) {
+    receiptRows.push({
+      step: "Create & Seed Short Lifecycle Market (100 mUSDC)",
+      label: "deployer_seed",
+      signer: lc.market.authority,
+      sig: lc.market.createSignature,
+      proof: `PDA ${shortAddr(lc.market.marketPda)} · 1m Phoenix candle lifecycle verification market`,
+    });
+  }
   if (lc?.receipts) {
     const r = lc.receipts;
     receiptRows.push({
@@ -3639,8 +4000,18 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       proof: `Slot ${r.claimWinnings.slot} · Verified mUSDC Delta = +${Number(r.claimWinnings.musdcGainUi).toFixed(6)} mUSDC`,
     });
   }
+  const reserveFunderPubkey = manifest.markets?.wallets?.workerGasDripFunder || manifest.browserE2e?.burnerPubkey || "";
   if (manifest.browserE2e?.receipts) {
     const b = manifest.browserE2e.receipts;
+    if (b.reserveFunding?.signature) {
+      receiptRows.push({
+        step: "Clean Browser Burner — Practice Reserve Funding (0.004 SOL + 15 mUSDC)",
+        label: b.reserveFunding.label,
+        signer: reserveFunderPubkey,
+        sig: b.reserveFunding.signature,
+        proof: `Funded burner ${shortAddr(manifest.browserE2e.burnerPubkey)} with +${b.reserveFunding.amountSol} SOL + ${b.reserveFunding.amountMusdc} mUSDC (upstream faucet 429 fallback)`,
+      });
+    }
     receiptRows.push({
       step: "Clean Browser Burner — Practice Market Live Swap (2 mUSDC → NO)",
       label: b.livePracticeSwap.label,
@@ -3658,14 +4029,32 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     if (b.freshZeroSolBurnerSwap) {
       const f = b.freshZeroSolBurnerSwap;
       const side = f.outcomeSide || (f.direction === "usdcToYes" ? "YES" : "NO");
+      if (f.fundingSignature) {
+        receiptRows.push({
+          step: "Fresh 0-SOL Browser Burner — Micro-SOL + mUSDC Reserve Funding",
+          label: "clearline_devnet_practice_reserve_faucet",
+          signer: reserveFunderPubkey,
+          sig: f.fundingSignature,
+          proof: `Slot ${f.fundingSlot} · Recipient ${shortAddr(f.signer)} · ${f.fundingPreLamports} → ${f.fundingPostLamports} lamports + 15 mUSDC`,
+        });
+      }
       receiptRows.push({
-        step: `Fresh 0-SOL Browser Burner — 0.007 SOL Top-Up + Live Swap (2 mUSDC → ${side})`,
+        step: `Fresh 0-SOL Browser Burner — Live Swap (2 mUSDC → ${side})`,
         label: f.label,
         signer: f.signer,
         sig: f.signature,
-        proof: `Slot ${f.slot} · 0→7,000,000 lamports funding (${shortAddr(f.fundingSignature)}) · Actual −2.000000 mUSDC / +${f.actualOutUi ?? f.actualNoOutUi} ${side}`,
+        proof: `Slot ${f.slot} · Funded 0→7,000,000 lamports (${shortAddr(f.fundingSignature)}) · Actual −2.000000 mUSDC / +${f.actualOutUi ?? f.actualNoOutUi} ${side}`,
       });
     }
+  }
+  if (ctrl?.deploySignature) {
+    receiptRows.push({
+      step: "Gate 2 Timelock Controller — BPF Program Deploy (clearline_timelock)",
+      label: "controller_program_deploy",
+      signer: ctrl.upgradeAuthority,
+      sig: ctrl.deploySignature,
+      proof: `Program ${shortAddr(ctrl.programId)} · ProgramData ${shortAddr(ctrl.programDataPda)}`,
+    });
   }
   if (ctrl?.receipts) {
     for (const item of ctrl.receipts) {
@@ -3722,10 +4111,11 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     </section>
 
     <section class="card" style="border-color:rgba(16,185,129,0.45);">
-      <h2>Mode 1 — Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span>)</h2>
+      <h2>Mode 1 — Live Solana Mainnet ${liveMainnetCheck?.continuityFallbackActive ? "SOL Dec 31 Continuity Pool" : "5-Strike SOL Ladder"} (<span class="mono">EPjFWdd5… USDC</span>)</h2>
       <div class="xs muted" style="margin-bottom:10px;">
-        Read directly from Solana Mainnet RPC via <span class="mono">getMultipleAccounts</span> and dry-run <span class="mono">simulateTransaction</span> on every request. Zero new founder Mainnet pool seeding spent: ClearLine routes into PREDICT's official pre-seeded Mainnet SOL Dec 15 pools and discloses exact resolver authority &amp; basis risk.
+        Pool state on <span class="mono">/proof</span> is read directly from Solana Mainnet RPC via <span class="mono">getMultipleAccounts</span> on every request (live dry-run <span class="mono">simulateTransaction</span> proofs execute on the <a href="/">Decision Desk</a> and in <span class="mono">npm run verify:submission</span>). Zero new founder Mainnet pool seeding spent: ClearLine routes into PREDICT&apos;s official pre-seeded Mainnet SOL pools (Dec 15 ladder + official Dec 31 continuity fallback) and discloses exact resolver authority &amp; basis risk.
       </div>
+      ${liveMainnetCheck?.continuityFallbackActive && liveMainnetCheck?.continuityNotice ? `<div class="notice warn xs" style="margin-bottom:10px;"><strong>Continuity Mode Active:</strong> ${esc(liveMainnetCheck.continuityNotice)}</div>` : ""}
       <div style="overflow-x:auto;">
         <table>
           <thead>
@@ -3769,7 +4159,7 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
                 <td><strong>${esc(r.step)}</strong></td>
                 <td><span class="badge ${r.label.includes("6007") ? "warn" : "info"}">${esc(r.label)}</span></td>
                 <td class="mono xs nowrap"><a href="${solscanAddr(r.signer)}" target="_blank">${esc(shortAddr(r.signer))}</a></td>
-                <td class="mono xs nowrap"><a href="${solscanTx(r.sig)}" target="_blank">${esc(shortAddr(r.sig))}</a> <button type="button" class="btn ghost tiny" onclick="navigator.clipboard?.writeText('${esc(r.sig)}').then(()=>{this.textContent='✓'}).catch(()=>{})">Copy</button></td>
+                <td class="mono xs nowrap"><a href="${solscanTx(r.sig)}" target="_blank">${esc(shortAddr(r.sig))}</a> <button type="button" class="btn ghost tiny" data-copy-sig="${esc(r.sig)}">Copy</button></td>
                 <td class="mono xs">${esc(r.proof)}</td>
               </tr>`,
               )
@@ -3791,8 +4181,9 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       <h2>Gate 2 — On-Chain 2-PDA Timelock &amp; Exact-Candle Controller (<span class="mono">clearline_timelock</span>)</h2>
       <div class="kpi-row" style="margin-bottom:10px;">
         <div class="kpi"><div class="k">Controller Program ID</div><div class="v xs"><a href="${solscanAddr(ctrl.programId)}" target="_blank">${esc(shortAddr(ctrl.programId))}</a></div></div>
+        <div class="kpi"><div class="k">Controller State PDA</div><div class="v xs"><a href="${solscanAddr(ctrl.lockedMarket.controllerStatePda)}" target="_blank">${esc(shortAddr(ctrl.lockedMarket.controllerStatePda))}</a></div></div>
         <div class="kpi"><div class="k">Locked Market PDA</div><div class="v xs"><a href="${solscanAddr(ctrl.lockedMarket.marketPda)}" target="_blank">${esc(shortAddr(ctrl.lockedMarket.marketPda))}</a></div></div>
-        <div class="kpi"><div class="k">0-Byte Authority PDA</div><div class="v xs"><a href="${solscanAddr(ctrl.lockedMarket.marketAuthorityPda)}" target="_blank">${esc(shortAddr(ctrl.lockedMarket.marketAuthorityPda))}</a></div></div>
+        <div class="kpi"><div class="k">0-Byte Authority PDA (CPI Signer)</div><div class="v xs">${esc(shortAddr(ctrl.lockedMarket.marketAuthorityPda))}<div class="muted" style="font-weight:400;">Unallocated PDA · <a href="${solscanTx(ctrl.lockedMarket.createSignature)}" target="_blank">Create TX</a></div></div></div>
         <div class="kpi"><div class="k">Timelock Gap</div><div class="v">${esc(ctrl.lockedMarket.gapSeconds)}s</div></div>
         <div class="kpi"><div class="k">Measured Init Rent</div><div class="v">${esc((ctrl.lockedMarket.measuredInitNetLamports / 1e9).toFixed(5))} SOL</div></div>
       </div>
@@ -3812,11 +4203,25 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
         <div class="small" style="margin-top:4px;"><strong>QA Labeling:</strong> ${esc(manifest.disclosures?.internalQaVsExternal)}</div>
         <div class="small" style="margin-top:4px;"><strong>Liquidation &amp; Settlement Boundary:</strong> ${esc(manifest.disclosures?.liquidationBoundary)} PREDICT Mainnet SOL pools are settled off-chain by authority <span class="mono">5tiDSgjj…</span> without an integrated on-chain oracle.</div>
       </div>
-      <div class="mono xs" style="background:#050911;padding:10px;border-radius:8px;border:1px solid var(--border);">
+      <div class="mono xs" style="background:#050911;padding:10px;border-radius:8px;border:1px solid var(--border);overflow-x:auto;">
         npm run verify:submission -- --url "${esc(manifest.deploymentUrl)}" --manifest proof/submission.json
       </div>
     </section>
   </div>
+  <script>
+    document.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-copy-sig]") : null;
+      if (!btn) return;
+      const sig = btn.getAttribute("data-copy-sig");
+      if (!sig) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(sig).then(() => {
+          btn.textContent = "✓";
+          setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+        }).catch(() => {});
+      }
+    });
+  </script>
 </body>
 </html>`;
 }

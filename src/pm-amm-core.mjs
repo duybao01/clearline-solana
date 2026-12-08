@@ -80,6 +80,27 @@ export const MAINNET_SOL_LADDER_POOLS = [
   },
 ];
 
+/**
+ * Official PREDICT Solana Mainnet SOL Dec 31 2026 continuity pool (`GV1FMGHR...`).
+ * Activated automatically if all 5 Dec 15 20:00 UTC ladder pools have reached cutoff/settlement,
+ * keeping Mainnet SOL single-swap, Atomic Blend, Rollback, and Accrue live through Dec 31 16:00 UTC.
+ */
+export const MAINNET_SOL_CONTINUITY_POOL = {
+  key: "sol_67_dec31",
+  symbol: "SOL",
+  strikeUsd: 67,
+  comparison: "gt", // "Will SOL be above $67 on Dec 31?"
+  marketPda: "H6Ga4Zh19gqPTxFDbCJCXhpBp3usjMeKKAKxxh4swigT",
+  expectedAuthority: "GGdfm851W5PBvW82D3ga4CyeeJGViRsnCEZXtMFB3i8N",
+  collateralMint: MAINNET_USDC_MINT,
+  endIso: "2026-12-31T16:00:00.000Z",
+  isContinuityPool: true,
+  settlementNote:
+    "PREDICT Mainnet continuity pool ('Will SOL be above $67 on Dec 31?'). Modeled as strict > ($67). Settled by PREDICT authority GGdfm851… off-chain (no integrated on-chain oracle; basis risk vs Phoenix SOL mark).",
+};
+
+export const ALL_MAINNET_SOL_POOLS = [...MAINNET_SOL_LADDER_POOLS, MAINNET_SOL_CONTINUITY_POOL];
+
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE58_MAP = (() => {
   const m = new Int16Array(128).fill(-1);

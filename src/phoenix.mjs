@@ -20,6 +20,7 @@ export class HttpError extends Error {
 
 const MAX_CACHE_ENTRIES = 100;
 const memCache = new Map();
+const inFlightRequests = new Map();
 
 function pruneCache(now) {
   for (const [k, v] of memCache.entries()) {
@@ -50,7 +51,7 @@ async function fetchJsonCached(url, ttlSec = 15) {
   const now = Date.now();
   const ttlMs = ttlSec * 1000;
   const hit = memCache.get(url);
-  if (hit && now - hit.fetchedAtMs < ttlMs) {
+  if (ttlMs > 0 && hit && now - hit.fetchedAtMs < ttlMs) {
     return {
       data: hit.data,
       fetchedAt: new Date(hit.fetchedAtMs).toISOString(),
@@ -59,41 +60,59 @@ async function fetchJsonCached(url, ttlSec = 15) {
     };
   }
 
-  let res;
-  try {
-    res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(12_000),
-    });
-  } catch (err) {
-    throw new HttpError(503, `Phoenix upstream request timed out or failed on ${url.split("?")[0]}`, {
-      upstream: "phoenix",
-      retryAfterSeconds: 5,
-      lastSnapshotAgeSeconds: hit ? Math.round((now - hit.fetchedAtMs) / 1000) : null,
-    });
+  // Coalesce concurrent identical cacheable Phoenix REST calls into 1 upstream fetch to prevent 429 storms
+  if (ttlMs > 0 && inFlightRequests.has(url)) {
+    return await inFlightRequests.get(url);
   }
 
-  if (!res.ok) {
-    const retryAfterSeconds = parseRetryAfter(res.headers.get("Retry-After")) || (res.status === 429 ? 15 : 5);
-    const status = res.status === 429 ? 429 : res.status === 404 ? 404 : 502;
-    throw new HttpError(status, `Phoenix API HTTP ${res.status} on ${url.split("?")[0]}`, {
-      upstream: "phoenix",
-      upstreamStatus: res.status,
-      retryAfterSeconds,
-      lastSnapshotAgeSeconds: hit ? Math.round((now - hit.fetchedAtMs) / 1000) : null,
-    });
-  }
+  const doFetch = (async () => {
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(12_000),
+      });
+    } catch (err) {
+      throw new HttpError(503, `Phoenix upstream request timed out or failed on ${url.split("?")[0]}`, {
+        upstream: "phoenix",
+        retryAfterSeconds: 5,
+        lastSnapshotAgeSeconds: hit ? Math.round((now - hit.fetchedAtMs) / 1000) : null,
+      });
+    }
 
-  const data = await res.json();
-  pruneCache(now);
-  memCache.delete(url);
-  memCache.set(url, { data, fetchedAtMs: now, ttlMs });
-  return {
-    data,
-    fetchedAt: new Date(now).toISOString(),
-    ageSeconds: 0,
-    cacheHit: false,
-  };
+    if (!res.ok) {
+      const retryAfterSeconds = parseRetryAfter(res.headers.get("Retry-After")) || (res.status === 429 ? 15 : 5);
+      const status = res.status === 429 ? 429 : res.status === 404 ? 404 : 502;
+      throw new HttpError(status, `Phoenix API HTTP ${res.status} on ${url.split("?")[0]}`, {
+        upstream: "phoenix",
+        upstreamStatus: res.status,
+        retryAfterSeconds,
+        lastSnapshotAgeSeconds: hit ? Math.round((now - hit.fetchedAtMs) / 1000) : null,
+      });
+    }
+
+    const data = await res.json();
+    const doneNow = Date.now();
+    pruneCache(doneNow);
+    memCache.delete(url);
+    memCache.set(url, { data, fetchedAtMs: doneNow, ttlMs: Math.max(ttlMs, 1000) });
+    return {
+      data,
+      fetchedAt: new Date(doneNow).toISOString(),
+      ageSeconds: 0,
+      cacheHit: false,
+    };
+  })();
+
+  if (ttlMs > 0) {
+    inFlightRequests.set(url, doFetch);
+    try {
+      return await doFetch;
+    } finally {
+      inFlightRequests.delete(url);
+    }
+  }
+  return await doFetch;
 }
 
 function assertSupportedSymbol(symbol) {

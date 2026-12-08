@@ -1066,3 +1066,197 @@ test("Codex Audit Round 2 P1/P2 regressions: worker /api/rpc/mainnet fails close
     globalThis.fetch = origFetch;
   }
 });
+
+test("Chaos & Longevity regression: strict JSON schemas, 413 cap, safe-int sub, pre-I/O strike 400, RPC -32005 failover, honest 0-SOL faucet, and 21/21 /proof receipts", async () => {
+  const worker = (await import("../src/worker.mjs")).default;
+  const { renderProofPage } = await import("../src/ui.mjs");
+  const { PROOF_MANIFEST } = await import("../src/proof-data.mjs");
+  const { MARKET_DISCRIMINATOR } = await import("../src/pm-amm-core.mjs");
+
+  const origFetch = globalThis.fetch;
+  let primaryRpcHits = 0;
+  let secondaryRpcHits = 0;
+  let phoenixHits = 0;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://perp-api.phoenix.trade/")) {
+      phoenixHits++;
+      return new Response(JSON.stringify({ error: "rate limited" }), {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u === "https://predict-devnet-faucet.test/faucet") {
+      return new Response(JSON.stringify({ ok: true, amount: 1000 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u === "https://rpc-primary.test") {
+      primaryRpcHits++;
+      const body = JSON.parse(String(init.body || "{}"));
+      if (body.method === "getBalance") {
+        // Unhealthy HTTP 200 JSON-RPC node-behind error MUST fail over!
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32005, message: "Node is behind by 412 slots" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      // Malformed empty HTTP 200 JSON envelope MUST also fail over!
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u === "https://rpc-secondary.test") {
+      secondaryRpcHits++;
+      const body = JSON.parse(String(init.body || "{}"));
+      if (body.method === "getBalance") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { context: { slot: 500 }, value: 0 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (body.method === "getAccountInfo") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { context: { slot: 500 }, value: null } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (body.method === "getSlot") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 500 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const mockEnv = {
+    HELIUS_DEVNET_RPC: "https://rpc-primary.test",
+    SOLANA_DEVNET_FALLBACK_RPC: "https://rpc-secondary.test",
+    HELIUS_MAINNET_RPC: "https://rpc-primary.test",
+    SOLANA_MAINNET_FALLBACK_RPC: "https://rpc-secondary.test",
+    PREDICT_FAUCET_URL: "https://predict-devnet-faucet.test/faucet",
+  };
+
+  try {
+    // 1. Strict JSON schema validation across POST routes (zero type-coercion / 500s!)
+    const badPosts = [
+      ["/api/swap/prepare", { cluster: "devnet", signer: "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS", marketKey: "practice", direction: "usdcToYes", amountInUsdc: true, slippageBps: 100 }],
+      ["/api/swap/prepare", { cluster: "devnet", signer: "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS", marketKey: "practice", direction: "usdcToYes", amountInUsdc: [2], slippageBps: 100 }],
+      ["/api/swap/prepare", { cluster: null, signer: "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS", marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100 }],
+      ["/api/swap/prepare", { cluster: "devnet", signer: { toString: null }, marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100 }],
+      ["/api/faucet", { wallet: { toString: null } }],
+      ["/api/faucet", []],
+      ["/api/atomic-blend/prepare", { signer: "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS", trimBaseLots: true }],
+      ["/api/two-strike/prepare", { signer: "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS", legs: "invalid" }],
+      ["/api/pm-amm/accrue-probe", { marketKey: 12345 }],
+      ["/api/swap/simulate", { cluster: null, messageBase64: "AAAA" }],
+    ];
+    for (const [route, payload] of badPosts) {
+      const r = await worker.fetch(
+        new Request("https://clearline.test" + route, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+        mockEnv,
+      );
+      assert.equal(r.status, 400, `Expected HTTP 400 for ${route} payload ${JSON.stringify(payload)}, got ${r.status}`);
+    }
+
+    // 2. Oversized POST body (>16KB) -> HTTP 413
+    const bigRes = await worker.fetch(
+      new Request("https://clearline.test/api/swap/prepare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pad: "x".repeat(20_000) }),
+      }),
+      mockEnv,
+    );
+    assert.equal(bigRes.status, 413);
+
+    // 3. Safe-integer subaccount overflow -> HTTP 400 (NOT 500)
+    const bigSubRes = await worker.fetch(
+      new Request("https://clearline.test/api/decision?asset=SOL&sub=999999999999999999999999"),
+      mockEnv,
+    );
+    assert.equal(bigSubRes.status, 400);
+
+    // 4. Pre-I/O strike validation returns 400 WITHOUT touching Phoenix (zero 429 leakage!)
+    phoenixHits = 0;
+    const badStrikeAvgo = await worker.fetch(
+      new Request("https://clearline.test/api/decision?asset=AVGO&strike=350"),
+      mockEnv,
+    );
+    assert.equal(badStrikeAvgo.status, 400);
+    assert.equal(phoenixHits, 0, "Strike 400 must fail before any Phoenix network I/O");
+
+    const badStrikeSol = await worker.fetch(
+      new Request("https://clearline.test/api/decision?asset=SOL&strike=999"),
+      mockEnv,
+    );
+    assert.equal(badStrikeSol.status, 400);
+    assert.equal(phoenixHits, 0);
+
+    // 5. Faucet honesty + RPC unhealthy-200 (-32005 & {}) failover to secondary RPC!
+    primaryRpcHits = 0;
+    secondaryRpcHits = 0;
+    const faucetRes = await worker.fetch(
+      new Request("https://clearline.test/api/faucet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ wallet: "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS" }),
+      }),
+      mockEnv,
+    );
+    const faucetJson = await faucetRes.json();
+    assert.equal(faucetRes.status, 200);
+    assert.ok(primaryRpcHits >= 2, "Primary RPC should be tried first");
+    assert.ok(secondaryRpcHits >= 2, "Unhealthy HTTP 200 (-32005 & {}) must fail over to secondary RPC");
+    assert.equal(faucetJson.readyForSwap, false, "0-SOL burner must NEVER report readyForSwap=true");
+    assert.equal(faucetJson.gasStatus, "UNAVAILABLE_ZERO_SOL");
+    assert.equal(faucetJson.gasDrip.reason, "gas_reserve_unconfigured_zero_sol");
+
+    // 6. /proof HTML completeness (#17, #18, #19): all 21 receipt sigs present, zero inline onclick clipboard, Controller State PDA linked, 0-byte Authority PDA not linked as Solscan account
+    const proofHtml = renderProofPage(PROOF_MANIFEST, { devnetSlot: 1, markets: {} }, { mainnetSlot: 1, pools: [] });
+    assert.doesNotMatch(proofHtml, /onclick="navigator\.clipboard/);
+    assert.match(proofHtml, /data-copy-sig="/);
+    assert.match(proofHtml, /getMultipleAccounts<\/span> on every request/);
+    assert.ok(proofHtml.includes(PROOF_MANIFEST.timelockController.lockedMarket.controllerStatePda));
+    assert.ok(!proofHtml.includes(`solscan.io/account/${PROOF_MANIFEST.timelockController.lockedMarket.marketAuthorityPda}`));
+    const requiredSigs = [
+      PROOF_MANIFEST.markets.avgoEarnings.createSignature,
+      PROOF_MANIFEST.markets.avgoPractice.createSignature,
+      PROOF_MANIFEST.shortLifecycle.market.createSignature,
+      PROOF_MANIFEST.shortLifecycle.receipts.allowedSwap.signature,
+      PROOF_MANIFEST.shortLifecycle.receipts.rejected6007Swap.signature,
+      PROOF_MANIFEST.shortLifecycle.receipts.qaOppositeCoverageSwap.signature,
+      PROOF_MANIFEST.shortLifecycle.receipts.resolveMarket.signature,
+      PROOF_MANIFEST.shortLifecycle.receipts.claimWinnings.signature,
+      PROOF_MANIFEST.browserE2e.receipts.reserveFunding.signature,
+      PROOF_MANIFEST.browserE2e.receipts.livePracticeSwap.signature,
+      PROOF_MANIFEST.browserE2e.receipts.liveBrowser6007.signature,
+      PROOF_MANIFEST.browserE2e.receipts.freshZeroSolBurnerSwap.fundingSignature,
+      PROOF_MANIFEST.browserE2e.receipts.freshZeroSolBurnerSwap.signature,
+      PROOF_MANIFEST.timelockController.deploySignature,
+      ...PROOF_MANIFEST.timelockController.receipts.map((r) => r.signature),
+    ];
+    assert.equal(requiredSigs.length, 21);
+    for (const s of requiredSigs) {
+      assert.ok(proofHtml.includes(s), `/proof missing receipt signature ${s}`);
+    }
+
+    // 7. Rendered Desk inline <script> MUST parse cleanly with zero syntax errors
+    const deskHtml = renderDeskPage(PROOF_MANIFEST, {}, {}, MAINNET_SOL_LADDER_POOLS);
+    const scriptMatch = deskHtml.match(/<script type="module">([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+    // Validate full script syntax (strip nothing — wrap in async function so syntax/escapes are checked by V8!)
+    assert.doesNotThrow(() => new Function(`return async function() { ${scriptMatch[1]} };`));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

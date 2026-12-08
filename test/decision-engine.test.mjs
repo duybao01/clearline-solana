@@ -792,4 +792,17 @@ test("V2 Module B & C: 2-Strike Convex Ladder search (10 pairs), live pm-AMM vs 
   assert.equal(quantFiltered.activePoolCount, 4);
   assert.equal(quantFiltered.impliedDistributionBins.length, 5);
   assert.equal(quantFiltered.poolComparisons.length, 4);
+  assert.match(quantFiltered.coherenceStatus, /^PARTIAL_LADDER/);
+
+  // 6. Longevity audit #12: 0 active pools MUST NOT claim COHERENT
+  const allExpired = ladderSpecs.map((m) => ({ ...m, tradable: false }));
+  const quantEmpty = computePmAmmQuantEdge({ ladderMarkets: allExpired, nowTs });
+  assert.equal(quantEmpty.activePoolCount, 0);
+  assert.match(quantEmpty.coherenceStatus, /^NO_ACTIVE_POOLS/);
+  assert.equal(quantEmpty.monotonicityViolation, false);
+
+  // Full 5 active coherent ladder returns COHERENT
+  const quantFull = computePmAmmQuantEdge({ ladderMarkets: ladderSpecs, nowTs });
+  assert.equal(quantFull.activePoolCount, 5);
+  assert.match(quantFull.coherenceStatus, /^COHERENT/);
 });

@@ -1769,16 +1769,25 @@ export function computePmAmmQuantEdge({
     });
   }
 
+  const totalConfigured = (ladderMarkets || []).length;
+  const coherenceStatus =
+    sorted.length === 0
+      ? "NO_ACTIVE_POOLS (all configured pools expired or resolved)"
+      : monotonicityViolation
+        ? "MONOTONICITY_VIOLATION_DETECTED (indicative mid inversion; verify executable quotes & fees)"
+        : sorted.length < totalConfigured
+          ? `PARTIAL_LADDER (${sorted.length}/${totalConfigured} active pools; non-increasing across active strikes)`
+          : "COHERENT (strictly non-increasing across active strikes)";
+
   return {
     activePoolCount: sorted.length,
+    totalConfiguredPools: totalConfigured,
     benchmarkSpendUsdc,
     direction,
     methodology: "Fee-inclusive PREDICT dynamic Gaussian pm-AMM vs constant-product binary FPMM (x·y=k) matched on exact starting spot price p_YES and Gaussian pool USD value V(p)=L_eff·φ(Φ⁻¹(p)).",
     impliedDistributionBins,
     monotonicityViolation,
-    coherenceStatus: monotonicityViolation
-      ? "MONOTONICITY_VIOLATION_DETECTED (indicative mid inversion; verify executable quotes & fees)"
-      : "COHERENT (strictly non-increasing across active strikes)",
+    coherenceStatus,
     poolComparisons,
   };
 }
