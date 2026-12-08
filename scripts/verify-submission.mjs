@@ -162,19 +162,17 @@ async function main() {
   );
 
   // 2. Live Phoenix Decision (Active auto-pick + Closed 0-position stop + Mainnet SOL 5-Strike Shared-Grid Ladder)
-  const [decActiveRes, decClosedRes, decSolRes, decSol50LooseRes, decSol70LooseRes, decSolMissingSubRes] = await Promise.all([
+  const [decActiveRes, decClosedRes, decSolRes, decSolLooseRes, decSolMissingSubRes] = await Promise.all([
     fetch(`${targetUrl}/api/decision?asset=AVGO`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=9neW5s72WUe4CvJH48eiB6FSwnJihFXJcvoH5inXjAxf`),
     fetch(`${targetUrl}/api/decision?asset=SOL`),
-    fetch(`${targetUrl}/api/decision?asset=SOL&market=sol_50&maxLoss=100`),
-    fetch(`${targetUrl}/api/decision?asset=SOL&market=sol_70&maxLoss=100`),
+    fetch(`${targetUrl}/api/decision?asset=SOL&maxLoss=100`),
     fetch(`${targetUrl}/api/decision?asset=SOL&sub=99999`),
   ]);
   const decActive = await decActiveRes.json();
   const decClosed = await decClosedRes.json();
   const decSol = await decSolRes.json();
-  const decSol50Loose = await decSol50LooseRes.json();
-  const decSol70Loose = await decSol70LooseRes.json();
+  const decSolLoose = await decSolLooseRes.json();
   const decSolMissingSub = await decSolMissingSubRes.json();
   record(
     "Live Phoenix AVGO L2 + Active Trader Decision (Strict status=OK)",
@@ -196,14 +194,17 @@ async function main() {
       decSolMissingSub.decision?.verdict === "NO_RECOMMENDATION",
     `closed=${decClosed.decision?.status}, sub99999=${decSolMissingSub.decision?.status}`,
   );
+  const looseRows = decSolLoose.decision?.ladderComparison || [];
+  const favVals = new Set(looseRows.map((r) => r.favorablePnl));
+  const worstVals = new Set(looseRows.map((r) => r.worstCaseLossUsd));
   const sharedGridInvariant =
-    decSol50LooseRes.ok &&
-    decSol70LooseRes.ok &&
-    decSol50Loose.decision?.verdict === "HOLD" &&
-    decSol70Loose.decision?.verdict === "HOLD" &&
-    decSol50Loose.decision?.autoBestStrikeUsd === null &&
-    decSol50Loose.decision?.strategies?.hold?.favorablePnl === decSol70Loose.decision?.strategies?.hold?.favorablePnl &&
-    decSol50Loose.decision?.strategies?.hold?.worstCaseLossUsd === decSol70Loose.decision?.strategies?.hold?.worstCaseLossUsd;
+    decSolLooseRes.ok &&
+    decSolLoose.decision?.verdict === "HOLD" &&
+    decSolLoose.decision?.autoBestStrikeUsd === null &&
+    looseRows.length === 5 &&
+    looseRows.every((r) => r.verdict === "HOLD" && r.autoBest === false) &&
+    favVals.size === 1 &&
+    worstVals.size === 1;
   record(
     "Mode 1: Live Mainnet SOL 5-Strike Ladder & Shared-Grid Invariance",
     decSolRes.ok &&
@@ -215,7 +216,7 @@ async function main() {
       decSol.decision.ladderComparison.length === 5 &&
       decSol.selectedMarket?.collateralMint === MAINNET_USDC_MINT &&
       sharedGridInvariant,
-    `slot=${decSol.snapshots?.mainnetPmAmm?.slot}, strikes=5, bestStrike=${decSol.decision?.autoBestStrikeUsd ?? "null"}, holdFav50==70=${decSol50Loose.decision?.strategies?.hold?.favorablePnl}/${decSol70Loose.decision?.strategies?.hold?.favorablePnl}`,
+    `slot=${decSol.snapshots?.mainnetPmAmm?.slot}, strikes=5, bestStrike=${decSol.decision?.autoBestStrikeUsd ?? "null"}, holdFavAll5=${[...favVals].join("/")}, holdWorstAll5=${[...worstVals].join("/")}`,
   );
 
   // 2b. Strict Validation & Anti-Silent-Fallback Regression Checks (all must return HTTP 400, zero HTTP 500/502)
