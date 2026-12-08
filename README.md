@@ -106,5 +106,5 @@ Expected: `18/18` unit tests pass (`node --test test/*.test.mjs`) and `24/24` li
 
 ## Demo Videos
 
-- **Pitch Video (`<= 3:00`):** *(Link added upon YouTube publish)*
-- **Technical Demo Video (`<= 5:00`):** *(Link added upon YouTube publish)*
+- **Pitch Video (`2:48 <= 3:00`):** https://youtu.be/YWvI7abBrX4
+- **Technical Demo Video (`4:22 <= 5:00`):** https://youtu.be/SFAX_GJBVLc
