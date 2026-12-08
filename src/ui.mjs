@@ -2695,31 +2695,90 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
     }
 
+    function assertEvaluatedRiskFormFresh({ checkTopSlippage = false } = {}) {
+      const c = currentData?.decision?.constraints;
+      if (!c) throw new Error("No evaluated risk constraints — click Re-Evaluate Live before signing.");
+      if ($("chkStress")?.checked || currentData?.positionMode !== "LIVE_PHOENIX_WALLET") {
+        throw new Error("Live signing disabled in What-If Stress Test mode.");
+      }
+      const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
+      const visWallet = ($("inWallet")?.value || "").trim();
+      if (visWallet && visWallet !== evalWallet) {
+        throw new Error("Visible wallet input differs from evaluated Phoenix trader — click Re-Evaluate Live before signing.");
+      }
+      const evalSub = currentData?.decision?.trader?.subaccountIndex;
+      const visSub = ($("inSub")?.value || "").trim();
+      if (visSub !== "" && String(evalSub ?? "") !== visSub) {
+        throw new Error("Visible subaccount differs from evaluated subaccount — click Re-Evaluate Live before signing.");
+      }
+      const evalMaxLoss = Number(c.maxAcceptableLossUsd);
+      const visMaxRaw = ($("inMaxLoss")?.value || "").trim();
+      const visMax = visMaxRaw === "" ? NaN : Number(visMaxRaw);
+      if (!Number.isFinite(visMax) || !Number.isFinite(evalMaxLoss) || Math.abs(visMax - evalMaxLoss) > 1e-4) {
+        throw new Error(
+          "Visible Max Loss (" + (visMaxRaw ? "$" + visMaxRaw : "empty") + ") differs from evaluated cap ($"
+          + (Number.isFinite(evalMaxLoss) ? evalMaxLoss.toFixed(4) : "?") + ") — click Re-Evaluate Live before signing."
+        );
+      }
+      const evalMinExpPct = Math.round(Number(c.minExposureRatio ?? 0) * 10000) / 100;
+      const visMinRaw = ($("inMinExp")?.value || "").trim();
+      const visMin = visMinRaw === "" ? NaN : Number(visMinRaw);
+      if (!Number.isFinite(visMin) || Math.abs(visMin - evalMinExpPct) > 1e-4) {
+        throw new Error(
+          "Visible Min Exposure (" + (visMinRaw ? visMinRaw + "%" : "empty") + ") differs from evaluated ("
+          + evalMinExpPct + "%) — click Re-Evaluate Live before signing."
+        );
+      }
+      if (checkTopSlippage) {
+        const evalSlip = Number(c.slippageBps ?? 100);
+        const visSlipRaw = ($("inSlippage")?.value || "").trim();
+        const visSlip = visSlipRaw === "" ? NaN : Number(visSlipRaw);
+        if (!Number.isFinite(visSlip) || visSlip !== evalSlip) {
+          throw new Error(
+            "Visible Slippage (" + (visSlipRaw ? visSlipRaw + " bps" : "empty") + ") differs from evaluated ("
+            + evalSlip + " bps) — click Re-Evaluate Live before signing."
+          );
+        }
+      }
+    }
+
     function updateV2SignButtons() {
       const hasWallet = Boolean(connectedMainnetWallet?.pubkey);
       const isLiveWalletMode = currentAsset === "SOL" && currentData?.positionMode === "LIVE_PHOENIX_WALLET";
       const apAvail = Boolean(currentData?.decision?.atomicBlendPlan?.available);
       const apEligible = Boolean(currentData?.decision?.atomicBlendPlan?.eligible);
       const tsEligible = Boolean(currentData?.decision?.twoStrikeLadder?.bestCandidate?.eligible);
+      let abFormFresh = true;
+      let abFormErr = "";
+      try { assertEvaluatedRiskFormFresh({ checkTopSlippage: false }); } catch (e) { abFormFresh = false; abFormErr = e?.message || "Re-evaluate first"; }
+      let tsFormFresh = true;
+      let tsFormErr = "";
+      try { assertEvaluatedRiskFormFresh({ checkTopSlippage: true }); } catch (e) { tsFormFresh = false; tsFormErr = e?.message || "Re-evaluate first"; }
       const btnAb = $("btnSignAtomicBlend");
       if (btnAb) {
         btnAb.style.display = hasWallet ? "inline-flex" : "none";
-        btnAb.disabled = !(hasWallet && isLiveWalletMode && apAvail && apEligible);
+        btnAb.disabled = !(hasWallet && isLiveWalletMode && apAvail && apEligible && abFormFresh);
         btnAb.title = !isLiveWalletMode
           ? "Live signing disabled in What-If Stress Test mode"
           : !apAvail
             ? "No active live Phoenix SOL position"
             : !apEligible
               ? "Live signing blocked: Atomic Blend exceeds maxAcceptableLossUsd cap"
-              : "";
+              : !abFormFresh
+                ? abFormErr
+                : "";
       }
       const btnTs = $("btnSignTwoStrike");
       if (btnTs) {
         btnTs.style.display = hasWallet ? "inline-flex" : "none";
-        btnTs.disabled = !(hasWallet && isLiveWalletMode && tsEligible);
+        btnTs.disabled = !(hasWallet && isLiveWalletMode && tsEligible && tsFormFresh);
         btnTs.title = !isLiveWalletMode
           ? "Live signing disabled in What-If Stress Test mode"
-          : (!tsEligible ? "Live signing blocked: 2-strike candidate exceeds maxAcceptableLossUsd cap" : "");
+          : !tsEligible
+            ? "Live signing blocked: 2-strike candidate exceeds maxAcceptableLossUsd cap"
+            : !tsFormFresh
+              ? tsFormErr
+              : "";
       }
     }
 
@@ -2859,6 +2918,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       try {
         if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET") {
           throw new Error("Turn off What-If Stress Test to run Atomic Blend against a REAL on-chain Phoenix position.");
+        }
+        if (signLive) {
+          assertEvaluatedRiskFormFresh({ checkTopSlippage: false });
         }
         const evalWallet = currentData?.snapshots?.phoenixTrader?.wallet || "";
         const signer = signLive ? connectedMainnetWallet?.pubkey : evalWallet;
@@ -3144,6 +3206,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       outEl.innerHTML = '<div class="notice xs">Preparing &amp; verifying 2-Strike Atomic Bundle (2× PREDICT swaps in 1 Legacy TX)…</div>';
       try {
         if (signLive) {
+          assertEvaluatedRiskFormFresh({ checkTopSlippage: true });
           if (currentAsset !== "SOL" || currentData?.positionMode !== "LIVE_PHOENIX_WALLET") {
             throw new Error("Live 2-Strike signing is disabled in What-If Stress Test mode. Evaluate a real on-chain Phoenix SOL wallet first.");
           }
@@ -3241,7 +3304,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           });
           const preSim = await preSimRes.json().catch(() => ({}));
           if (mySeq !== twoStrikeSimSeq) return;
-          if (!preSimRes.ok || !preSim?.ok || !preSim.simulationPassed) {
+          if (!preSimRes.ok || preSim?.ok !== true || preSim?.simulationPassed !== true || preSim?.err !== null) {
             throw new Error(
               "Live 2-Strike signing BLOCKED: live SVM preflight failed before signing (CU="
               + (preSim?.unitsConsumed ?? "?") + "/1,400,000, err=" + JSON.stringify(preSim?.err ?? preSim?.error ?? "unknown") + ")."
@@ -3422,6 +3485,18 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       a.download = "clearline-" + (currentData.asset || "avgo").toLowerCase() + "-decision.json";
       a.click();
     };
+
+    ["inWallet", "inSub", "inMaxLoss", "inMinExp", "inSlippage"].forEach((id) => {
+      const onRiskEdit = () => {
+        atomicSimSeq++;
+        twoStrikeSimSeq++;
+        updateV2SignButtons();
+      };
+      if ($(id)) {
+        $(id).addEventListener("input", onRiskEdit);
+        $(id).addEventListener("change", onRiskEdit);
+      }
+    });
 
     // Auto-invalidate pending quote AND in-flight prepare/simulate requests whenever execution form inputs change!
     ["execMarket", "execDir", "execSpend", "execSlip"].forEach((id) => {

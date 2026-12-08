@@ -1428,7 +1428,7 @@ async function handleApiAtomicBlendPrepare(request, env) {
   const [exRes, obRes, traderRes, ladder, bhRes] = await Promise.all([
     fetchPhoenixExchange(60),
     fetchMarketOrderbook("SOL", 10),
-    fetchPhoenixTrader(signer, 5).catch(() => null),
+    fetchPhoenixTrader(signer, 0).catch(() => null),
     loadMainnetSolLadder(env, { bypassCache: true }),
     mainnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
   ]);
@@ -1844,7 +1844,7 @@ async function handleApiSwapSimulate(request, env) {
   // Read pre-state BEFORE running simulateTransaction so preStateSlot <= simSlot naturally
   const [preAccsRes, preTraderRes] = await Promise.all([
     clusterRpc(env, cluster, "getMultipleAccounts", [watchAddrs, { encoding: "base64", commitment: "confirmed" }]).catch(() => null),
-    verified.phoenix ? fetchPhoenixTrader(verified.signer, 5).catch(() => null) : Promise.resolve(null),
+    verified.phoenix ? fetchPhoenixTrader(verified.signer, 0).catch(() => null) : Promise.resolve(null),
   ]);
   const simRes = await clusterRpc(env, cluster, "simulateTransaction", [
     wireBase64,
