@@ -273,11 +273,18 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
   let pos = 0;
   const numReqSigs = bytes[pos++];
   if ((numReqSigs & 0x80) !== 0) throw new Error("Versioned v0 transactions not supported by swap verifier");
-  pos += 2; // roSigned, roUnsigned
+  const roSigned = bytes[pos++];
+  const roUnsigned = bytes[pos++];
   if (numReqSigs !== 1) throw new Error(`Expected 1 required signer, got ${numReqSigs}`);
+  if (roSigned !== 0) throw new Error(`Fee payer must be writable signer (roSigned must be 0, got ${roSigned})`);
 
   let numKeys;
   [numKeys, pos] = readCompactU16(bytes, pos);
+  if (roUnsigned > numKeys - numReqSigs) {
+    throw new Error(`Invalid readonly-unsigned count ${roUnsigned} for ${numKeys} keys`);
+  }
+  const writableUnsignedEnd = numKeys - roUnsigned;
+  const isWritableIndex = (idx) => idx === 0 || (idx >= numReqSigs && idx < writableUnsignedEnd);
   if (pos + numKeys * 32 + 32 > bytes.length) throw new Error("Truncated account keys or blockhash");
   const keys = [];
   const rawKeys = [];
@@ -343,6 +350,9 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
       if (acctIndices.length !== 6 || acctIndices[0] !== 0) {
         throw new Error("ATA instruction must have 6 accounts with fee payer at index 0");
       }
+      if (!isWritableIndex(acctIndices[1])) {
+        throw new Error("ATA instruction target account must be writable");
+      }
       if (keys[acctIndices[4]] !== SYSTEM_PROGRAM_ID_STR || keys[acctIndices[5]] !== TOKEN_PROGRAM_ID_STR) {
         throw new Error("ATA instruction has invalid System/Token program accounts");
       }
@@ -399,6 +409,22 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
       if (swapAccounts.tokenProgram !== TOKEN_PROGRAM_ID_STR) {
         throw new Error(`Invalid token program in swap ix: ${swapAccounts.tokenProgram}`);
       }
+      // Verify Legacy header writable/readonly flags on all 12 swap accounts
+      const mustWrite = [0, 1, 3, 4, 5, 6, 7, 8, 9];
+      for (const slot of mustWrite) {
+        if (!isWritableIndex(acctIndices[slot])) {
+          throw new Error(`Swap account index ${slot} must be writable in message header`);
+        }
+      }
+      const creatorIsProgramPlaceholder = swapAccounts.creatorUsdc === PM_AMM_PROGRAM_ID;
+      if (!creatorIsProgramPlaceholder && !isWritableIndex(acctIndices[10])) {
+        throw new Error("Swap creatorUsdc ATA must be writable for non-creator signer");
+      }
+      if (creatorIsProgramPlaceholder && isWritableIndex(acctIndices[10])) {
+        throw new Error("Swap creatorUsdc program placeholder must be readonly for creator signer");
+      }
+      if (isWritableIndex(acctIndices[2])) throw new Error("Swap collateralMint account must be readonly");
+      if (isWritableIndex(acctIndices[11])) throw new Error("Swap tokenProgram account must be readonly");
       swapFound = {
         programId,
         signer: swapAccounts.signer,
@@ -453,6 +479,10 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
       : expected.marketMap?.[swapFound.market]) ||
     null;
 
+  if (expected.requireMarketMetadata && !marketDecoded) {
+    throw new Error(`Missing verified on-chain market metadata for pool: ${swapFound.market}`);
+  }
+
   if (marketDecoded) {
     const exp = deriveExpectedSwapAccounts({
       signerPubkeyStr: swapFound.signer,
@@ -502,7 +532,7 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
  */
 export function verifyWireTransactionForRelay(
   base64WireTx,
-  { cluster = "devnet", allowedMarkets = null, marketMap = null, requireNonZeroSig = false } = {},
+  { cluster = "devnet", allowedMarkets = null, marketMap = null, requireNonZeroSig = false, requireMarketMetadata = false } = {},
 ) {
   let wire;
   try {
@@ -526,6 +556,7 @@ export function verifyWireTransactionForRelay(
     collateralMint: expectedMint,
     allowedMarkets,
     marketMap,
+    requireMarketMetadata,
   });
   const out = {
     ...verified,
@@ -538,11 +569,15 @@ export function verifyWireTransactionForRelay(
 
 /**
  * Full cryptographic + structural verification for signed wire transactions relayed via
- * `/api/rpc/devnet` or `/api/rpc/mainnet`: verifies all 12 accounts, canonical ATAs,
- * cluster mint, allowlisted market, AND Ed25519 signature via WebCrypto before forwarding.
+ * `/api/rpc/devnet` or `/api/rpc/mainnet`: verifies all 12 accounts + writable/readonly header flags,
+ * canonical ATAs, cluster mint, allowlisted market metadata (fail-closed), AND Ed25519 signature.
  */
 export async function verifySignedWireTransactionForRelay(base64WireTx, opts = {}) {
-  const verified = verifyWireTransactionForRelay(base64WireTx, { ...opts, requireNonZeroSig: true });
+  const verified = verifyWireTransactionForRelay(base64WireTx, {
+    ...opts,
+    requireNonZeroSig: true,
+    requireMarketMetadata: opts.requireMarketMetadata !== false,
+  });
   const pubKey = await crypto.subtle.importKey(
     "raw",
     verified.signerRawBytes,

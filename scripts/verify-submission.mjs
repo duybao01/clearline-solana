@@ -218,12 +218,15 @@ async function main() {
     `slot=${decSol.snapshots?.mainnetPmAmm?.slot}, strikes=5, bestStrike=${decSol.decision?.autoBestStrikeUsd ?? "null"}, holdFav50==70=${decSol50Loose.decision?.strategies?.hold?.favorablePnl}/${decSol70Loose.decision?.strategies?.hold?.favorablePnl}`,
   );
 
-  // 2b. Strict Validation & Anti-Silent-Fallback Regression Checks (all must return HTTP 400, zero HTTP 500)
-  const [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, subLotStressRes, badSwapEnumRes, tinySwapRes, nanSlipRes] = await Promise.all([
+  // 2b. Strict Validation & Anti-Silent-Fallback Regression Checks (all must return HTTP 400, zero HTTP 500/502)
+  const overflowPubkey = "z".repeat(44);
+  const [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, overflowWalDecRes, overflowWalBalRes, subLotStressRes, badSwapEnumRes, tinySwapRes, nanSlipRes] = await Promise.all([
     fetch(`${targetUrl}/api/decision?asset=AVGO&strike=350`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&minExp=NaN`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=not-a-pubkey`),
+    fetch(`${targetUrl}/api/decision?asset=SOL&wallet=${overflowPubkey}`),
+    fetch(`${targetUrl}/api/wallet/balances?cluster=mainnet-beta&wallet=${overflowPubkey}`),
     fetch(`${targetUrl}/api/decision?asset=SOL&stressMode=1&stressQty=0.001`),
     fetch(`${targetUrl}/api/swap/prepare`, {
       method: "POST",
@@ -241,11 +244,11 @@ async function main() {
       body: JSON.stringify({ signer: "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs", marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: "NaN" }),
     }),
   ]);
-  const all400 = [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, subLotStressRes, badSwapEnumRes, tinySwapRes, nanSlipRes].every((r) => r.status === 400);
+  const all400 = [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, overflowWalDecRes, overflowWalBalRes, subLotStressRes, badSwapEnumRes, tinySwapRes, nanSlipRes].every((r) => r.status === 400);
   record(
-    "Strict 400 Validation (Strike Lock, minExp=NaN, Wallet, SOL Sub-Lot, Swap Bounds)",
+    "Strict 400 Validation (Strike, minExp, 32-Byte Pubkey Overflow, SOL Sub-Lot, Swap Bounds)",
     all400,
-    `statuses=[strike350:${badStrikeRes.status}, minExpNaN:${nanMinExpRes.status}, emptyWal:${emptyWalRes.status}, badWal:${badWalRes.status}, solSubLot:${subLotStressRes.status}, badEnum:${badSwapEnumRes.status}, tinyAmt:${tinySwapRes.status}, nanSlip:${nanSlipRes.status}]`,
+    `statuses=[strike350:${badStrikeRes.status}, minExpNaN:${nanMinExpRes.status}, emptyWal:${emptyWalRes.status}, badWal:${badWalRes.status}, z44Dec:${overflowWalDecRes.status}, z44Bal:${overflowWalBalRes.status}, solSubLot:${subLotStressRes.status}, badEnum:${badSwapEnumRes.status}, tinyAmt:${tinySwapRes.status}, nanSlip:${nanSlipRes.status}]`,
   );
 
   // 3. RPC Proxy Security Allowlist + Full-Length Signed Non-Allowlisted Wire TX Relay Block (Devnet & Mainnet)
@@ -278,19 +281,16 @@ async function main() {
     `getProgramAccounts -> ${badRpcRes.status}, forgedDevnetTx(${forgedWireB64.length}b) -> ${badDevRelayRes.status}, forgedMainnetTx -> ${badMnRelayRes.status}`,
   );
 
-  // Pick a live funded Mainnet canonical-ATA holder for honest GV1FMGHR::swap dry-run simulation (sigVerify=false)
+  // Pick a live funded Mainnet canonical-ATA holder via /api/swap/dry-run-payer for honest GV1FMGHR::swap dry-run simulation
   const devSigner = "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs";
-  const nonCreatorCand = "HgjKjXRXoeaSNkRN8NWtmjp757J8QzHmG5egoCrXjny1";
-  const fallbackFundedCand = "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N";
-  let mnSimSigner = fallbackFundedCand;
+  let mnSimSigner = "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N";
   let mnSimAmount = 0.1;
-  let mnSimRole = "creator_funded_ata";
+  let mnSimRole = "fallback_authority_ata";
   try {
-    const balCheck = await (await fetch(`${targetUrl}/api/wallet/balances?cluster=mainnet-beta&wallet=${nonCreatorCand}`)).json();
-    if (balCheck?.ok && balCheck.ataUsdcUi >= 0.02 && balCheck.solUi >= 0.006) {
-      mnSimSigner = nonCreatorCand;
-      mnSimAmount = 0.02;
-      mnSimRole = "non_creator_funded_ata";
+    const dr = await (await fetch(`${targetUrl}/api/swap/dry-run-payer?minUsdc=0.1`)).json();
+    if (dr?.ok && dr.payer) {
+      mnSimSigner = dr.payer;
+      mnSimRole = dr.role || "funded_ata";
     }
   } catch {}
 

@@ -1124,33 +1124,48 @@ export function evaluateLadderDecision({
   const S0 = evals[0].dec.baseline.S0;
   const isHedgeVerdict = (v) => v === "COVER" || v === "TRIM_AND_COVER_BLEND";
 
-  // Filter strictly to tradable pools where a binary hedge (COVER or TRIM_AND_COVER_BLEND) actually wins
-  const hedgeWinners = evals.filter((e) => e.isTradable && isHedgeVerdict(e.dec.verdict) && e.dec.recommendedStrategy);
-  hedgeWinners.sort((a, b) => {
+  // Single shared comparator used BOTH for ranking hedge candidates AND for generating exact tie-break reasons
+  function compareHedgeCandidates(a, b) {
     const aRec = a.dec.recommendedStrategy;
     const bRec = b.dec.recommendedStrategy;
-    if (Math.abs(bRec.favorablePnl - aRec.favorablePnl) > 1e-6) return bRec.favorablePnl - aRec.favorablePnl;
+    if (Math.abs(bRec.favorablePnl - aRec.favorablePnl) > 1e-6) {
+      return { cmp: bRec.favorablePnl - aRec.favorablePnl, criterion: "favorablePnl", diff: round6(bRec.favorablePnl - aRec.favorablePnl) };
+    }
     if (Math.abs(bRec.remainingExposureRatio - aRec.remainingExposureRatio) > 1e-6) {
-      return bRec.remainingExposureRatio - aRec.remainingExposureRatio;
+      return {
+        cmp: bRec.remainingExposureRatio - aRec.remainingExposureRatio,
+        criterion: "remainingExposureRatio",
+        diff: round6(bRec.remainingExposureRatio - aRec.remainingExposureRatio),
+      };
     }
     if (Math.abs(aRec.immediateCostUsd - bRec.immediateCostUsd) > 1e-6) {
-      return aRec.immediateCostUsd - bRec.immediateCostUsd;
+      return { cmp: aRec.immediateCostUsd - bRec.immediateCostUsd, criterion: "immediateCostUsd", diff: round6(aRec.immediateCostUsd - bRec.immediateCostUsd) };
     }
     if (Math.abs(aRec.worstCaseLossUsd - bRec.worstCaseLossUsd) > 1e-6) {
-      return aRec.worstCaseLossUsd - bRec.worstCaseLossUsd;
+      return { cmp: aRec.worstCaseLossUsd - bRec.worstCaseLossUsd, criterion: "worstCaseLossUsd", diff: round6(aRec.worstCaseLossUsd - bRec.worstCaseLossUsd) };
     }
-    return Math.abs(a.mkt.strikeUsd - S0) - Math.abs(b.mkt.strikeUsd - S0);
-  });
+    const distA = Math.abs(a.mkt.strikeUsd - S0);
+    const distB = Math.abs(b.mkt.strikeUsd - S0);
+    if (Math.abs(distA - distB) > 1e-6) {
+      return { cmp: distA - distB, criterion: "distanceToS0", diff: round6(distA - distB) };
+    }
+    return { cmp: a.mkt.strikeUsd - b.mkt.strikeUsd, criterion: "strikeOrder", diff: round6(a.mkt.strikeUsd - b.mkt.strikeUsd) };
+  }
+
+  // Filter strictly to tradable pools where a binary hedge (COVER or TRIM_AND_COVER_BLEND) actually wins
+  const hedgeWinners = evals.filter((e) => e.isTradable && isHedgeVerdict(e.dec.verdict) && e.dec.recommendedStrategy);
+  hedgeWinners.sort((a, b) => compareHedgeCandidates(a, b).cmp);
 
   const autoBest = hedgeWinners[0] || null;
   const tradableByAtm = [...evals.filter((e) => e.isTradable)].sort(
-    (a, b) => Math.abs(a.mkt.strikeUsd - S0) - Math.abs(b.mkt.strikeUsd - S0),
+    (a, b) => Math.abs(a.mkt.strikeUsd - S0) - Math.abs(b.mkt.strikeUsd - S0) || a.mkt.strikeUsd - b.mkt.strikeUsd,
   );
   const defaultInspect = autoBest || tradableByAtm[0] || evals[0];
   const chosen = (preferredMarketPda && evals.find((e) => e.mkt.marketPda === preferredMarketPda)) || defaultInspect;
   const bestRec = autoBest?.dec?.recommendedStrategy || null;
 
-  const ladderComparison = evals.map(({ mkt, dec, isTradable }) => {
+  const ladderComparison = evals.map((entry) => {
+    const { mkt, dec, isTradable } = entry;
     const isChosen = mkt.marketPda === chosen.mkt.marketPda;
     const isAutoBest = Boolean(autoBest && mkt.marketPda === autoBest.mkt.marketPda);
     const rec = dec.recommendedStrategy;
@@ -1173,20 +1188,19 @@ export function evaluateLadderDecision({
       const diff = rec && alt ? round6(rec.favorablePnl - alt.favorablePnl) : 0;
       reason = `Hedge eligible, but pure ${dec.verdict} dominates here (${diff > 1e-6 ? `+$${diff.toFixed(4)} higher favorable P&L` : "equal/better exposure & lower cost"}).`;
     } else if (rec && bestRec && autoBest) {
-      const diffFav = round6(bestRec.favorablePnl - rec.favorablePnl);
-      const diffExp = round6(bestRec.remainingExposureRatio - rec.remainingExposureRatio);
-      const diffCost = round6(rec.immediateCostUsd - bestRec.immediateCostUsd);
-      const diffWorst = round6(rec.worstCaseLossUsd - bestRec.worstCaseLossUsd);
-      if (diffFav > 1e-6) {
-        reason = `Ranked lower: Eligible (${dec.verdict}), but $${autoBest.mkt.strikeUsd} gives +$${diffFav.toFixed(4)} higher favorable P&L on the same shared grid.`;
-      } else if (diffExp > 1e-6) {
-        reason = `Ranked lower: Tied on favorable P&L, but $${autoBest.mkt.strikeUsd} keeps ${(diffExp * 100).toFixed(1)}% more exposure.`;
-      } else if (diffCost > 1e-6) {
-        reason = `Ranked lower: Tied on favorable P&L & exposure, but $${autoBest.mkt.strikeUsd} costs $${diffCost.toFixed(4)} less upfront.`;
-      } else if (diffWorst > 1e-6) {
-        reason = `Ranked lower: Tied on P&L/exposure/cost, but $${autoBest.mkt.strikeUsd} has $${diffWorst.toFixed(4)} lower worst-case loss.`;
-      } else {
+      const tie = compareHedgeCandidates(autoBest, entry);
+      if (tie.criterion === "favorablePnl") {
+        reason = `Ranked lower: Eligible (${dec.verdict}), but $${autoBest.mkt.strikeUsd} gives +$${Math.abs(tie.diff).toFixed(4)} higher favorable P&L on the same shared grid.`;
+      } else if (tie.criterion === "remainingExposureRatio") {
+        reason = `Ranked lower: Tied on favorable P&L, but $${autoBest.mkt.strikeUsd} keeps ${(Math.abs(tie.diff) * 100).toFixed(1)}% more exposure.`;
+      } else if (tie.criterion === "immediateCostUsd") {
+        reason = `Ranked lower: Tied on favorable P&L & exposure, but $${autoBest.mkt.strikeUsd} costs $${Math.abs(tie.diff).toFixed(4)} less upfront.`;
+      } else if (tie.criterion === "worstCaseLossUsd") {
+        reason = `Ranked lower: Tied on P&L/exposure/cost, but $${autoBest.mkt.strikeUsd} has $${Math.abs(tie.diff).toFixed(4)} lower worst-case loss.`;
+      } else if (tie.criterion === "distanceToS0") {
         reason = `Ranked lower: Tied on strategy metrics; $${autoBest.mkt.strikeUsd} strike is closer to S0 ($${S0.toFixed(2)}).`;
+      } else {
+        reason = `Ranked lower: Tied on strategy metrics and equidistant from S0 ($${S0.toFixed(2)}); deterministic lower-strike tie-break chose $${autoBest.mkt.strikeUsd}.`;
       }
     } else {
       reason = `No eligible strategy under current limits (closest cover worst loss $${(cov?.worstCaseLossUsd ?? 0).toFixed(4)}).`;

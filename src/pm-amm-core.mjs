@@ -113,7 +113,8 @@ export function decodeBase58(str) {
   if (typeof str !== "string" || str.length === 0) throw new Error("Invalid base58 string");
   let zeros = 0;
   while (zeros < str.length && str[zeros] === "1") zeros++;
-  const bytes = [0];
+  if (zeros === str.length) return new Uint8Array(zeros);
+  const bytes = [];
   for (let i = zeros; i < str.length; i++) {
     const code = str.charCodeAt(i);
     const val = code < 128 ? BASE58_MAP[code] : -1;
@@ -132,6 +133,19 @@ export function decodeBase58(str) {
   const out = new Uint8Array(zeros + bytes.length);
   for (let i = 0; i < bytes.length; i++) out[zeros + i] = bytes[bytes.length - 1 - i];
   return out;
+}
+
+/**
+ * Strict 32-byte Solana public key validator (rejects Base58 overflow strings such as "z".repeat(44)).
+ */
+export function isValidSolanaPubkey(str) {
+  if (typeof str !== "string" || str.length < 32 || str.length > 44) return false;
+  try {
+    const raw = decodeBase58(str);
+    return raw.length === 32 && encodeBase58(raw) === str;
+  } catch {
+    return false;
+  }
 }
 
 export function decodeBase64(b64) {

@@ -519,4 +519,33 @@ test("Audit #4 regressions: strict gt (>) SOL above $K rule, invalid NaN/sub gua
   });
   assert.equal(missingSubDec.status, "SUBACCOUNT_NOT_FOUND");
   assert.equal(missingSubDec.verdict, "NO_RECOMMENDATION");
+
+  // 8. Round-3 regression: equidistant strikes ($55 & $65 at S0=$60) tied on metrics never falsely claim "closer to S0"
+  const eqOb = { slot: 2, symbol: "SOL", bids: [[60.0, 50]], asks: [[60.0, 50]] };
+  const eqTrader = {
+    ...solTrader,
+    activePosition: { derivedMarkUsd: 60.0, liquidationPriceUsd: null, liquidationStatus: "UNKNOWN_CROSS_MARGIN" },
+    basePositionLots: 5,
+    qtyBase: 0.05,
+    qtyAvgo: 0.05,
+  };
+  // Identical pool prices & deep liquidity on two equidistant strikes $55 and $65 so metrics tie cleanly when Cover wins
+  const eqPool55 = marketState(makePoolSnapshot({ nowTs, endTs: nowTs + 6 * 86400, depositUsdc: 500, priceYes: 0.5 }), nowTs);
+  const eqPool65 = marketState(makePoolSnapshot({ nowTs, endTs: nowTs + 6 * 86400, depositUsdc: 500, priceYes: 0.5 }), nowTs);
+  const eqLadder = [
+    { key: "sol_55", marketPda: "Dvjv35BJP9eW7yiP9jpUstHkBkmXguAkos2tPkWbua1M", name: "SOL > $55", strikeUsd: 55, comparison: "gt", authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N", spotPriceYes: eqPool55.priceYes, spotPriceNo: eqPool55.priceNo, lEffUi: 500, vaultUsdcUi: 500, tradable: true, liveStatus: "OPEN_TRADABLE", _state: eqPool55 },
+    { key: "sol_65", marketPda: "6nDYnfjqiLCUYXxrK1Cd8qX2Ed9aFurV9zWw6NkjTP7j", name: "SOL > $65", strikeUsd: 65, comparison: "gt", authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N", spotPriceYes: eqPool65.priceYes, spotPriceNo: eqPool65.priceNo, lEffUi: 500, vaultUsdcUi: 500, tradable: true, liveStatus: "OPEN_TRADABLE", _state: eqPool65 },
+  ];
+  const eqRes = evaluateLadderDecision({
+    trader: eqTrader,
+    orderbook: eqOb,
+    ladderMarkets: eqLadder,
+    nowTs,
+    maxAcceptableLossUsd: 0.45,
+    minExposureRatio: 0.8,
+    slippageBps: 100,
+  });
+  for (const row of eqRes.decision.ladderComparison) {
+    assert.doesNotMatch(row.reason, /closer to S0/i, "Equidistant strikes ($55 vs $65 at S0=$60) must never say 'closer to S0'");
+  }
 });

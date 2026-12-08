@@ -514,8 +514,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
   <script type="module">
     const INITIAL_PAYLOAD = ${safeInitial};
-    const DEVNET_MARKETS = ${safeDevnetMarkets};
-    const MAINNET_POOLS = ${safeMainnetPools};
+    let DEVNET_MARKETS = ${safeDevnetMarkets};
+    let MAINNET_POOLS = ${safeMainnetPools};
     const MANIFEST = ${safeManifest};
 
     const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -524,7 +524,6 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       for (let i = 0; i < B58.length; i++) m[B58.charCodeAt(i)] = i;
       return m;
     })();
-    const B58_PK_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
     const PM_AMM_ID = MANIFEST.programId;
     const SYSTEM_PROG_ID = "11111111111111111111111111111111";
     const TOKEN_PROG_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -557,7 +556,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if (typeof str !== "string" || !str.length) throw new Error("Invalid base58");
       let zeros = 0;
       while (zeros < str.length && str[zeros] === "1") zeros++;
-      const bytes = [0];
+      if (zeros === str.length) return new Uint8Array(zeros);
+      const bytes = [];
       for (let i = zeros; i < str.length; i++) {
         const c = str.charCodeAt(i);
         const val = c < 128 ? B58_MAP[c] : -1;
@@ -572,8 +572,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
       const out = new Uint8Array(zeros + bytes.length);
       for (let i = 0; i < bytes.length; i++) out[zeros + i] = bytes[bytes.length - 1 - i];
-      if (out.length === 33 && out[0] === 0 && zeros === 0) return out.subarray(1);
       return out;
+    }
+
+    function isValidSolanaPubkey(str) {
+      if (typeof str !== "string" || str.length < 32 || str.length > 44) return false;
+      try {
+        const raw = decodeBase58(str);
+        return raw.length === 32 && encodeBase58(raw) === str;
+      } catch {
+        return false;
+      }
     }
 
     function bytesEqual(a, b) {
@@ -617,16 +626,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         .replace(/'/g, "&#39;");
     }
 
-    // Local raw-byte Solana Legacy Message verifier (12-account swap + bounded ixs + ATA checks)
+    // Independent local raw-byte Solana Legacy Message verifier (ZERO trust in prepare response accounts:
+    // checks writable/readonly header flags, requires ATA CreateIdempotent ixs for all canonical ATAs before swap,
+    // and binds all 12 swap accounts directly against trusted local market metadata + ATA instructions!)
     function verifySwapMessageLocal(messageBytes, expected) {
       if (!(messageBytes instanceof Uint8Array) || messageBytes.length < 36) throw new Error("Transaction message too short");
       let pos = 0;
       const reqSigs = messageBytes[pos++];
       if ((reqSigs & 0x80) !== 0) throw new Error("Versioned v0 transactions not supported");
-      pos += 2;
+      const roSigned = messageBytes[pos++];
+      const roUnsigned = messageBytes[pos++];
       if (reqSigs !== 1) throw new Error("Expected 1 signer");
+      if (roSigned !== 0) throw new Error("Fee payer must be writable signer");
       let nKeys;
       [nKeys, pos] = readCompactU16(messageBytes, pos);
+      if (roUnsigned > nKeys - reqSigs) throw new Error("Invalid readonly-unsigned count in header");
+      const writableUnsignedEnd = nKeys - roUnsigned;
+      const isWritableIndex = (idx) => idx === 0 || (idx >= reqSigs && idx < writableUnsignedEnd);
       if (pos + nKeys * 32 + 32 > messageBytes.length) throw new Error("Truncated account keys or blockhash");
       const keys = [];
       for (let i = 0; i < nKeys; i++) {
@@ -642,6 +658,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       let swapCount = 0;
       let cbCount = 0;
       let ataCount = 0;
+      const verifiedAtaByOwnerMint = new Map();
       for (let i = 0; i < nIxs; i++) {
         const progIdx = messageBytes[pos++];
         if (progIdx >= keys.length) throw new Error("Program index out of bounds");
@@ -664,8 +681,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           const units = dv.getUint32(1, true);
           if (units === 0 || units > 1400000) throw new Error("ComputeBudget units out of range");
         } else if (prog === ATA_PROG_ID) {
+          if (swapCount > 0) throw new Error("ATA instructions must precede pm-AMM swap");
           ataCount++;
           if (ataCount > 5 || data.length !== 1 || data[0] !== 1 || aIdx.length !== 6 || aIdx[0] !== 0) throw new Error("Unexpected ATA instruction");
+          if (!isWritableIndex(aIdx[1])) throw new Error("ATA target account must be writable");
           if (keys[aIdx[4]] !== SYSTEM_PROG_ID || keys[aIdx[5]] !== TOKEN_PROG_ID) throw new Error("Invalid ATA System/Token program");
           const ataAddr = keys[aIdx[1]];
           const ataOwner = keys[aIdx[2]];
@@ -676,9 +695,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           if (expected.allowedAtaMints && !expected.allowedAtaMints.includes(ataMint)) {
             throw new Error("Blocked ATA creation for unexpected mint: " + ataMint);
           }
-          if (expected.allowedAtaAddresses && !expected.allowedAtaAddresses.includes(ataAddr)) {
-            throw new Error("Blocked non-expected ATA address: " + ataAddr);
-          }
+          verifiedAtaByOwnerMint.set(ataOwner + "|" + ataMint, ataAddr);
         } else if (prog === PM_AMM_ID) {
           swapCount++;
           if (swapCount > 1) throw new Error("Multiple pm-AMM instructions blocked");
@@ -705,6 +722,13 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             tokenProgram: keys[aIdx[11]],
           };
           if (accts.tokenProgram !== TOKEN_PROG_ID) throw new Error("Invalid swap tokenProgram");
+          for (const slot of [0, 1, 3, 4, 5, 6, 7, 8, 9]) {
+            if (!isWritableIndex(aIdx[slot])) throw new Error("Swap account slot " + slot + " must be writable");
+          }
+          const creatorPlaceholder = accts.creatorUsdc === PM_AMM_ID;
+          if (!creatorPlaceholder && !isWritableIndex(aIdx[10])) throw new Error("creatorUsdc must be writable");
+          if (creatorPlaceholder && isWritableIndex(aIdx[10])) throw new Error("creatorUsdc placeholder must be readonly");
+          if (isWritableIndex(aIdx[2]) || isWritableIndex(aIdx[11])) throw new Error("collateralMint and tokenProgram must be readonly");
           found = { market: accts.market, collateralMint: accts.collateralMint, dirByte, amountInRaw: amt.toString(), minOutputRaw: minO.toString(), accounts: accts };
         }
       }
@@ -712,18 +736,28 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if (!found || swapCount !== 1) throw new Error("Expected exactly 1 GV1FMGHR::swap instruction");
       if (found.market !== expected.market) throw new Error("Market PDA mismatch vs local selection");
       if (found.collateralMint !== expected.collateralMint) throw new Error("Collateral mint mismatch");
-      if (expected.yesMint && found.accounts.yesMint !== expected.yesMint) throw new Error("YES mint mismatch in swap ix");
-      if (expected.noMint && found.accounts.noMint !== expected.noMint) throw new Error("NO mint mismatch in swap ix");
-      if (expected.vault && found.accounts.vault !== expected.vault) throw new Error("Vault account mismatch in swap ix");
-      if (expected.expectedAccounts) {
-        const ea = expected.expectedAccounts;
-        if (ea.userCollateral && found.accounts.userCollateral !== ea.userCollateral) throw new Error("userCollateral ATA mismatch");
-        if (ea.userYes && found.accounts.userYes !== ea.userYes) throw new Error("userYes ATA mismatch");
-        if (ea.userNo && found.accounts.userNo !== ea.userNo) throw new Error("userNo ATA mismatch");
-        if (ea.daoUsdc && found.accounts.daoUsdc !== ea.daoUsdc) throw new Error("daoUsdc ATA mismatch");
-        const expCreator = ea.creatorUsdc || PM_AMM_ID;
-        if (found.accounts.creatorUsdc !== expCreator) throw new Error("creatorUsdc account mismatch");
+      if (!expected.yesMint || found.accounts.yesMint !== expected.yesMint) throw new Error("YES mint mismatch in swap ix");
+      if (!expected.noMint || found.accounts.noMint !== expected.noMint) throw new Error("NO mint mismatch in swap ix");
+      if (!expected.vault || found.accounts.vault !== expected.vault) throw new Error("Vault account mismatch in swap ix");
+      if (!expected.authority) throw new Error("Missing trusted pool authority");
+
+      // Bind every swap ATA account directly to the ATokenGPvbd::CreateIdempotent instructions in the SAME tx
+      // (Solana's ATA program enforces canonical PDA derivation on-chain before GV1FMGHR::swap runs — zero trust in prepare JSON!)
+      const reqUserCol = verifiedAtaByOwnerMint.get(expected.signer + "|" + expected.collateralMint);
+      const reqUserYes = verifiedAtaByOwnerMint.get(expected.signer + "|" + expected.yesMint);
+      const reqUserNo = verifiedAtaByOwnerMint.get(expected.signer + "|" + expected.noMint);
+      const reqDaoUsdc = verifiedAtaByOwnerMint.get(PROTOCOL_DAO_ID + "|" + expected.collateralMint);
+      if (!reqUserCol || found.accounts.userCollateral !== reqUserCol) throw new Error("userCollateral not bound to canonical ATA ix");
+      if (!reqUserYes || found.accounts.userYes !== reqUserYes) throw new Error("userYes not bound to canonical ATA ix");
+      if (!reqUserNo || found.accounts.userNo !== reqUserNo) throw new Error("userNo not bound to canonical ATA ix");
+      if (!reqDaoUsdc || found.accounts.daoUsdc !== reqDaoUsdc) throw new Error("daoUsdc not bound to canonical ATA ix");
+      if (expected.signer === expected.authority) {
+        if (found.accounts.creatorUsdc !== PM_AMM_ID) throw new Error("creatorUsdc must be PM_AMM_ID when signer is authority");
+      } else {
+        const reqCreatorUsdc = verifiedAtaByOwnerMint.get(expected.authority + "|" + expected.collateralMint);
+        if (!reqCreatorUsdc || found.accounts.creatorUsdc !== reqCreatorUsdc) throw new Error("creatorUsdc not bound to canonical authority ATA ix");
       }
+
       if (found.dirByte !== expected.dirByte) throw new Error("Direction mismatch vs local selection");
       if (found.amountInRaw !== String(expected.amountInRaw)) throw new Error("amountInRaw mismatch vs local input");
       if (BigInt(found.minOutputRaw) <= 0n) throw new Error("minOutputRaw must be positive");
@@ -823,6 +857,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     let evalAbortController = null;
     let execFormVersion = 0;
     let prepareSeq = 0;
+    let inFlightPrepareCount = 0;
     let quoteIdCounter = 0;
     let isExecutingSwap = false;
     let burner = null;
@@ -831,6 +866,21 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     function currentCluster() {
       return currentAsset === "SOL" ? "mainnet-beta" : "devnet";
+    }
+
+    async function ensureClusterMarketsLoaded(asset) {
+      const needDevnet = asset === "AVGO" && (!DEVNET_MARKETS || !DEVNET_MARKETS.practice);
+      const needMainnet = asset === "SOL" && (!Array.isArray(MAINNET_POOLS) || MAINNET_POOLS.length === 0);
+      if (!needDevnet && !needMainnet) return;
+      try {
+        const r = await fetch("/api/markets");
+        if (!r.ok) return;
+        const j = await r.json();
+        if (j?.markets && Object.keys(j.markets).length) DEVNET_MARKETS = j.markets;
+        if (Array.isArray(j?.mainnetSolLadder?.pools) && j.mainnetSolLadder.pools.length) {
+          MAINNET_POOLS = j.mainnetSolLadder.pools;
+        }
+      } catch {}
     }
 
     function clearPendingQuote(reason = null) {
@@ -846,6 +896,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       execFormVersion++;
       prepareSeq++;
       clearPendingQuote(reason);
+      if ($("btnPrepareNormal")) $("btnPrepareNormal").disabled = false;
+      if ($("btnPrepare6007")) $("btnPrepare6007").disabled = false;
     }
 
     function setExportEnabled(enabled) {
@@ -1009,11 +1061,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if (Number.isFinite(f)) currentFundingUsd = f;
       }
       $("inMarket").value = normalizeMarketSelectValue(sp.get("market"), sp.get("strike"), currentAsset);
-      if (sp.get("stressMode") === "1") {
+      if (sp.get("stressMode") === "1" || data?.positionMode === "HYPOTHETICAL_SIZE_STRESS_TEST") {
         $("chkStress").checked = true;
         $("stressInputs").style.display = "inline-flex";
-        if (sp.get("stressQty")) $("inStressQty").value = sp.get("stressQty");
-        if (sp.get("stressSide")) $("inStressSide").value = sp.get("stressSide");
+        const resolvedSide = data?.decision?.trader?.side;
+        if (resolvedSide === "LONG" || resolvedSide === "SHORT") {
+          $("inStressSide").value = resolvedSide;
+        } else if (sp.get("stressSide")) {
+          $("inStressSide").value = sp.get("stressSide").toUpperCase();
+        } else {
+          $("inStressSide").value = currentAsset === "SOL" ? "LONG" : "SHORT";
+        }
+        const resolvedQty = data?.decision?.trader?.qtyBase;
+        if (resolvedQty != null && resolvedQty > 0) {
+          $("inStressQty").value = String(resolvedQty);
+        } else if (sp.get("stressQty")) {
+          $("inStressQty").value = sp.get("stressQty");
+        }
       }
     }
 
@@ -1022,7 +1086,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       sp.set("asset", currentAsset);
       const w = $("inWallet").value.trim();
       if (w) {
-        if (!B58_PK_RE.test(w)) throw new Error("Invalid Solana wallet address format.");
+        if (!isValidSolanaPubkey(w)) throw new Error("Invalid Solana wallet address (must decode to 32 bytes).");
         sp.set("wallet", w);
       } else if (!allowAutoWallet) {
         throw new Error("Phoenix Trader Wallet cannot be empty. Enter a Solana pubkey or click a preset trader.");
@@ -1117,6 +1181,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         }
         if (data?.decision?.constraints?.slippageBps != null) {
           $("inSlippage").value = data.decision.constraints.slippageBps;
+        }
+        if (data?.positionMode === "HYPOTHETICAL_SIZE_STRESS_TEST" && data?.decision?.trader) {
+          if (data.decision.trader.side === "LONG" || data.decision.trader.side === "SHORT") {
+            $("inStressSide").value = data.decision.trader.side;
+            sp.set("stressSide", data.decision.trader.side);
+          }
+          if (data.decision.trader.qtyBase > 0) {
+            $("inStressQty").value = String(data.decision.trader.qtyBase);
+            sp.set("stressQty", String(data.decision.trader.qtyBase));
+          }
+        }
+        if (data?.cluster === "mainnet-beta" && Array.isArray(data.mainnetSolLadder) && data.mainnetSolLadder.length) {
+          MAINNET_POOLS = data.mainnetSolLadder;
         }
         lastEvaluatedQueryString = sp.toString();
         history.replaceState(null, "", "/?" + lastEvaluatedQueryString);
@@ -1260,11 +1337,15 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("earningsClosedBanner").innerHTML = "";
       }
 
-      // Sync recommended market, direction, AND recommended cover spend into Section 4!
+      // Sync recommended market, direction, slippageBps, AND recommended cover spend into Section 4!
       function syncExecutionFormFromDecision() {
         let changed = false;
         if (dec?.baseline?.coverDirection && $("execDir").value !== dec.baseline.coverDirection) {
           $("execDir").value = dec.baseline.coverDirection;
+          changed = true;
+        }
+        if (dec?.constraints?.slippageBps != null && Number($("execSlip").value) !== Number(dec.constraints.slippageBps)) {
+          $("execSlip").value = String(dec.constraints.slippageBps);
           changed = true;
         }
         const targetExecVal = data.cluster === "mainnet-beta"
@@ -1506,16 +1587,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       return true;
     }
 
-    function pickStandardSolanaAccount(accounts) {
+    function pickStandardSolanaAccount(accounts, wallet = null) {
       const list = Array.isArray(accounts) ? accounts : [];
+      const walletHasMainnet = Array.isArray(wallet?.chains) && wallet.chains.includes("solana:mainnet");
       return (
-        list.find((a) =>
-          B58_PK_RE.test(a?.address || "")
-          && (!Array.isArray(a.chains) || !a.chains.length || a.chains.includes("solana:mainnet"))
-          && (!Array.isArray(a.features) || !a.features.length || a.features.includes("solana:signTransaction"))
-        ) ||
-        list.find((a) => B58_PK_RE.test(a?.address || "")) ||
-        null
+        list.find((a) => {
+          if (!isValidSolanaPubkey(a?.address || "")) return false;
+          const acctHasChains = Array.isArray(a.chains) && a.chains.length > 0;
+          if (acctHasChains) {
+            if (!a.chains.includes("solana:mainnet")) return false;
+          } else if (!walletHasMainnet) {
+            return false;
+          }
+          if (Array.isArray(a.features) && a.features.length > 0 && !a.features.includes("solana:signTransaction")) {
+            return false;
+          }
+          return true;
+        }) || null
       );
     }
 
@@ -1584,15 +1672,15 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         let cleanup = null;
         if (found.kind === "standard") {
           const res = await found.wallet.features["standard:connect"].connect();
-          account = pickStandardSolanaAccount(res?.accounts || found.wallet.accounts || []);
+          account = pickStandardSolanaAccount(res?.accounts || found.wallet.accounts || [], found.wallet);
           pk = account?.address || "";
-          if (!B58_PK_RE.test(pk)) throw new Error("Wallet Standard connect did not return a valid solana:mainnet account");
+          if (!isValidSolanaPubkey(pk)) throw new Error("Wallet Standard connect did not return a solana:mainnet account with solana:signTransaction capability");
           if (found.wallet.features?.["standard:events"]?.on) {
             cleanup = found.wallet.features["standard:events"].on("change", (props) => {
-              const nextAcc = pickStandardSolanaAccount(props?.accounts ?? found.wallet.accounts ?? []);
+              const nextAcc = pickStandardSolanaAccount(props?.accounts ?? found.wallet.accounts ?? [], found.wallet);
               if (!nextAcc) {
-                logExec(found.name + " disconnected via Wallet Standard event.");
-                updateMainnetWalletUiDisconnected("wallet disconnected");
+                logExec(found.name + " disconnected or switched to a non-mainnet account via Wallet Standard event.");
+                updateMainnetWalletUiDisconnected("wallet disconnected or non-mainnet account");
                 return;
               }
               if (nextAcc.address !== connectedMainnetWallet?.pubkey) {
@@ -1608,10 +1696,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         } else {
           const resp = await found.provider.connect();
           pk = resp?.publicKey?.toBase58 ? resp.publicKey.toBase58() : String(resp?.publicKey || found.provider.publicKey || "");
-          if (!B58_PK_RE.test(pk)) throw new Error("Wallet did not return a valid Solana public key");
+          if (!isValidSolanaPubkey(pk)) throw new Error("Wallet did not return a valid 32-byte Solana public key");
           const onAccChanged = (nextPkObj) => {
             const nextPk = nextPkObj?.toBase58 ? nextPkObj.toBase58() : (nextPkObj ? String(nextPkObj) : "");
-            if (!B58_PK_RE.test(nextPk)) {
+            if (!isValidSolanaPubkey(nextPk)) {
               updateMainnetWalletUiDisconnected("injected wallet disconnected");
               return;
             }
@@ -1775,6 +1863,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     async function prepareSwap(mode) {
       const cluster = currentCluster();
+      await ensureClusterMarketsLoaded(currentAsset);
       if (cluster === "devnet" && !burner) await loadOrCreateBurner();
 
       // Strict client-side validation matching server [0.01, 200] & integer [10, 2000]
@@ -1789,11 +1878,6 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         return;
       }
 
-      const activeSigner = cluster === "mainnet-beta"
-        ? (connectedMainnetWallet?.pubkey || $("inWallet").value.trim() || "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm")
-        : burner.pubkey;
-      const isMainnetDryRunOnly = cluster === "mainnet-beta" && !connectedMainnetWallet;
-
       clearPendingQuote();
       const myPrepareSeq = ++prepareSeq;
       const myFormVersion = execFormVersion;
@@ -1801,17 +1885,49 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("execReceiptWrap").innerHTML = "";
       const bNorm = $("btnPrepareNormal");
       const b6007 = $("btnPrepare6007");
+      inFlightPrepareCount++;
       bNorm.disabled = true;
       b6007.disabled = true;
 
       const selectedExecVal = $("execMarket").value;
       const direction = $("execDir").value;
-      const payload = cluster === "mainnet-beta"
-        ? { cluster, signer: activeSigner, marketPda: selectedExecVal, direction, amountInUsdc, slippageBps, mode: "normal" }
-        : { cluster, signer: activeSigner, marketKey: selectedExecVal, direction, amountInUsdc, slippageBps, mode };
+      const isMainnetDryRunOnly = cluster === "mainnet-beta" && !connectedMainnetWallet;
 
-      logExec("Preparing fresh " + cluster + " " + mode + " GV1FMGHR::swap (" + direction + ", " + amountInUsdc + ")...");
       try {
+        let activeSigner;
+        let dryRunPayerNote = "";
+        if (cluster === "mainnet-beta") {
+          if (connectedMainnetWallet?.pubkey) {
+            activeSigner = connectedMainnetWallet.pubkey;
+          } else {
+            // Pick a live-verified funded canonical-ATA public Mainnet payer for sigVerify=false dry-run simulation
+            try {
+              const drRes = await fetch("/api/swap/dry-run-payer?minUsdc=" + encodeURIComponent(String(amountInUsdc)));
+              const drJson = await drRes.json();
+              if (drRes.ok && drJson.ok && isValidSolanaPubkey(drJson.payer)) {
+                activeSigner = drJson.payer;
+                dryRunPayerNote = " (public dry-run ATA: " + Number(drJson.ataUsdcUi).toFixed(2) + " USDC, sigVerify=false)";
+              }
+            } catch {}
+            if (!activeSigner) {
+              activeSigner = "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N";
+              dryRunPayerNote = " (public dry-run ATA, sigVerify=false)";
+            }
+          }
+        } else {
+          activeSigner = burner.pubkey;
+        }
+
+        if (myPrepareSeq !== prepareSeq || myFormVersion !== execFormVersion || myCluster !== currentCluster()) {
+          logExec("Discarded stale prepare before request (form/wallet/mode changed).");
+          return;
+        }
+
+        const payload = cluster === "mainnet-beta"
+          ? { cluster, signer: activeSigner, marketPda: selectedExecVal, direction, amountInUsdc, slippageBps, mode: "normal" }
+          : { cluster, signer: activeSigner, marketKey: selectedExecVal, direction, amountInUsdc, slippageBps, mode };
+
+        logExec("Preparing fresh " + cluster + " " + mode + " GV1FMGHR::swap (" + direction + ", " + amountInUsdc + ")...");
         const r = await fetch("/api/swap/prepare", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1820,10 +1936,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const j = await r.json();
 
         // Discard stale response if user edited form, switched wallet/mode, or triggered another Preview while in-flight!
-        const currentSignerNow = myCluster === "mainnet-beta"
-          ? (connectedMainnetWallet?.pubkey || $("inWallet").value.trim() || "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm")
-          : burner?.pubkey;
-        if (myPrepareSeq !== prepareSeq || myFormVersion !== execFormVersion || myCluster !== currentCluster() || currentSignerNow !== activeSigner) {
+        const walletChanged = myCluster === "mainnet-beta"
+          ? (!isMainnetDryRunOnly && connectedMainnetWallet?.pubkey !== activeSigner) || (isMainnetDryRunOnly && Boolean(connectedMainnetWallet))
+          : burner?.pubkey !== activeSigner;
+        if (myPrepareSeq !== prepareSeq || myFormVersion !== execFormVersion || myCluster !== currentCluster() || walletChanged) {
           logExec("Discarded stale prepare response (form/wallet/mode changed while in-flight).");
           return;
         }
@@ -1850,10 +1966,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           : Math.floor((quotedOutRaw * (10000 - slippageBps)) / 10000);
         const allowedAtaOwners = [activeSigner, PROTOCOL_DAO_ID, localMkt.authority].filter(Boolean);
         const allowedAtaMints = [expectedMint, localMkt.yesMint, localMkt.noMint].filter(Boolean);
-        const allowedAtaAddresses = j.accounts
-          ? [j.accounts.userCollateral, j.accounts.userYes, j.accounts.userNo, j.accounts.daoUsdc, j.accounts.creatorUsdc].filter(Boolean)
-          : null;
 
+        // Independently verify all 12 accounts, writable/readonly header flags, and ATA ix bindings against trusted localMkt ONLY (zero trust in j.accounts!)
         const verified = verifySwapMessageLocal(msgBytes, {
           signer: activeSigner,
           market: localMkt.marketPda,
@@ -1861,13 +1975,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           yesMint: localMkt.yesMint,
           noMint: localMkt.noMint,
           vault: localMkt.vault,
-          expectedAccounts: j.accounts || null,
+          authority: localMkt.authority,
           dirByte: expectedDirByte,
           amountInRaw: expectedAmountRaw,
           minOutputRaw: localExpectedMinOut,
           allowedAtaOwners,
           allowedAtaMints,
-          allowedAtaAddresses,
           mode,
         });
 
@@ -1885,23 +1998,26 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const c = j.preSignCard;
         const unitLbl = c.unitLabel || (cluster === "mainnet-beta" ? "USDC" : "mUSDC");
 
-        // Check if fresh live quote drifted below the decision's recommended coverMinOutputShares
+        // Lock recommended signing if fresh live minOut drifted below decision's coverMinOutputShares
         let driftNotice = "";
+        let quoteDriftedBelowRec = false;
         const rec = currentData?.decision?.recommendedStrategy;
         if (
           mode === "normal" &&
           rec?.coverSpendMusdc > 0 &&
           (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND") &&
-          Math.abs(amountInUsdc - rec.coverSpendMusdc) < 0.0005 &&
+          Math.abs(amountInUsdc - Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc)))) < 0.0005 &&
           direction === currentData?.decision?.baseline?.coverDirection
         ) {
           const freshMinOutUi = localExpectedMinOut / 1e6;
           if (freshMinOutUi + 1e-6 < rec.coverMinOutputShares) {
+            quoteDriftedBelowRec = true;
             driftNotice =
               '<div class="notice warn xs" style="margin-top:8px;margin-bottom:4px;">'
-              + '<strong>Quote Drift Detected:</strong> Fresh live minOut (' + escHtml(freshMinOutUi.toFixed(4))
-              + ' shares) is below decision estimate (' + escHtml(rec.coverMinOutputShares.toFixed(4))
-              + '). Click <strong>Re-Evaluate Live</strong> to verify max-loss compliance still holds.</div>';
+              + '<strong>Quote Drift — Signing Locked:</strong> Fresh live minOut (' + escHtml(freshMinOutUi.toFixed(4))
+              + ' shares) is below evaluated recommendation (' + escHtml(rec.coverMinOutputShares.toFixed(4))
+              + '). Re-evaluate live to confirm max-loss still holds before signing. '
+              + '<button type="button" class="btn warn tiny" id="btnReEvalFromCard">Re-Evaluate Live Now</button></div>';
           }
         }
 
@@ -1911,10 +2027,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             '<button class="btn blue" id="btnSimulateSwap" type="button">Run Mainnet RPC Simulation (sigVerify=false, $0)</button>'
             + (isMainnetDryRunOnly
               ? '<button class="btn primary" id="btnConnectFromCard" type="button">Connect Phantom / Solflare to Sign Live</button>'
-              : '<button class="btn primary" id="btnConfirmSign" type="button">Confirm &amp; Sign Live Mainnet USDC Swap</button>');
+              : '<button class="btn primary" id="btnConfirmSign" type="button"' + (quoteDriftedBelowRec ? ' disabled title="Quote drifted below decision minOut — Re-Evaluate first"' : '') + '>Confirm &amp; Sign Live Mainnet USDC Swap</button>');
         } else {
           actionButtons =
-            '<button class="btn ' + (mode === "test_6007" ? "warn" : "primary") + '" id="btnConfirmSign" type="button">'
+            '<button class="btn ' + (mode === "test_6007" ? "warn" : "primary") + '" id="btnConfirmSign" type="button"' + (quoteDriftedBelowRec ? ' disabled title="Quote drifted below decision minOut — Re-Evaluate first"' : '') + '>'
             + escHtml(mode === "test_6007" ? "Confirm & Broadcast 6007 Test (skipPreflight)" : "Confirm & Sign Devnet Swap")
             + '</button>';
         }
@@ -1929,7 +2045,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + '<div>Market: <strong>' + escHtml(c.marketName) + '</strong></div>'
           + '<div>Market PDA: <strong>' + escHtml(localMkt.marketPda.slice(0, 10)) + '…</strong></div>'
           + '<div>Collateral Mint: <strong>' + escHtml(expectedMint.slice(0, 10)) + '… (' + escHtml(unitLbl) + ')</strong></div>'
-          + '<div>Signer: <strong>' + escHtml(activeSigner.slice(0, 10)) + '…' + (isMainnetDryRunOnly ? ' (dry-run)' : '') + '</strong></div>'
+          + '<div>Signer: <strong>' + escHtml(activeSigner.slice(0, 10)) + '…' + escHtml(dryRunPayerNote) + '</strong></div>'
           + '<div>Max Spend: <strong>' + escHtml((expectedAmountRaw / 1e6).toFixed(4)) + ' ' + escHtml(unitLbl) + '</strong></div>'
           + '<div>Expected Out: <strong>' + escHtml((quotedOutRaw / 1e6).toFixed(4)) + ' ' + escHtml(c.tokenSide) + '</strong></div>'
           + '<div>Min Out (6007 Cap): <strong class="' + (mode === "test_6007" ? "warn-txt" : "pos") + '">' + escHtml((localExpectedMinOut / 1e6).toFixed(4)) + ' ' + escHtml(c.tokenSide) + '</strong></div>'
@@ -1944,6 +2060,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if ($("btnConfirmSign")) $("btnConfirmSign").onclick = () => executePreparedSwap();
         if ($("btnSimulateSwap")) $("btnSimulateSwap").onclick = () => simulatePreparedSwap();
         if ($("btnConnectFromCard")) $("btnConnectFromCard").onclick = () => connectMainnetWallet();
+        if ($("btnReEvalFromCard")) $("btnReEvalFromCard").onclick = () => { bumpExecForm("re-evaluating after quote drift"); runEvaluate(); };
         $("btnCancelSign").onclick = () => {
           bumpExecForm();
           logExec("User cancelled signing. Quote discarded; 0 transactions sent.");
@@ -1956,7 +2073,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           $("execReceiptWrap").innerHTML = '<div class="notice err">' + escHtml(err?.message || err) + '</div>';
         }
       } finally {
-        if (myPrepareSeq === prepareSeq) {
+        inFlightPrepareCount = Math.max(0, inFlightPrepareCount - 1);
+        if (inFlightPrepareCount === 0 || myPrepareSeq === prepareSeq) {
           bNorm.disabled = false;
           b6007.disabled = false;
         }
@@ -2075,12 +2193,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           wireBytes.set(snap.msgBytes, 65);
         }
 
-        // Re-check state AFTER await sign AND verify signed message bytes + Ed25519 signature BEFORE broadcasting!
-        const postErr = checkSnapStillValid();
-        if (postErr) {
-          throw new Error("Broadcast aborted after signing because " + postErr + ". Zero transactions sent.");
+        // Re-check state AFTER await sign, verify signed bytes + Ed25519 signature, AND re-check AGAIN immediately before sendTransaction!
+        const postSignErr = checkSnapStillValid();
+        if (postSignErr) {
+          throw new Error("Broadcast aborted after signing because " + postSignErr + ". Zero transactions sent.");
         }
         await verifySignedWireLocal(wireBytes, snap.msgBytes, snap.signerPubkey);
+        const preBroadcastErr = checkSnapStillValid();
+        if (preBroadcastErr) {
+          throw new Error("Broadcast aborted after signature verification because " + preBroadcastErr + ". Zero transactions sent.");
+        }
 
         btn.textContent = "Broadcasting...";
         const skipPreflight = snap.cluster === "devnet" && snap.mode === "test_6007";
@@ -2148,7 +2270,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
     }
 
-    function switchMode(asset) {
+    async function switchMode(asset) {
       if (currentAsset === asset) return;
       currentAsset = asset;
       currentFundingUsd = 0;
@@ -2157,6 +2279,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("inMaxLoss").value = "";
       $("chkStress").checked = false;
       $("stressInputs").style.display = "none";
+      await ensureClusterMarketsLoaded(asset);
+      if (currentAsset !== asset) return;
       populateMarketDropdowns();
       if (asset === "AVGO") loadOrCreateBurner().then(refreshBalances);
       runEvaluate({ allowAutoWallet: true });

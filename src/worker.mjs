@@ -30,6 +30,7 @@ import {
   buildPmAmmSizeCurve,
   decodeBase64,
   decodeMarketAccount,
+  isValidSolanaPubkey,
   marketState,
   quoteSwap,
 } from "./pm-amm-core.mjs";
@@ -61,8 +62,12 @@ const ALLOWED_RPC_METHODS = new Set([
   "getAccountInfo",
 ]);
 
-const B58_PK = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const B58_SIG = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
+const DRY_RUN_MAINNET_CANDIDATES = [
+  { pubkey: "96GLv8FHdDH1UbkkqBwwqMi3j5duydiRZLr9WkmTPDEZ", role: "public_non_creator_ata" },
+  { pubkey: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N", role: "public_pool_authority_ata" },
+  { pubkey: "HgjKjXRXoeaSNkRN8NWtmjp757J8QzHmG5egoCrXjny1", role: "public_non_creator_ata" },
+];
 
 // Raised to 0.007 SOL so a brand-new 0-SOL fresh burner easily covers userYes + userNo ATA rent (0.00408 SOL) + tx fees
 const GAS_DRIP_LAMPORTS = 7_000_000;
@@ -549,8 +554,8 @@ async function handleApiDecision(url, env, { defaultAsset = "AVGO" } = {}) {
     if (!explicitWallet) {
       throw new HttpError(400, "Wallet parameter cannot be empty");
     }
-    if (!B58_PK.test(explicitWallet)) {
-      throw new HttpError(400, "Invalid Solana wallet address");
+    if (!isValidSolanaPubkey(explicitWallet)) {
+      throw new HttpError(400, "Invalid Solana wallet address (must decode to 32 bytes)");
     }
   }
 
@@ -906,8 +911,8 @@ async function handleApiFaucet(request, env) {
     return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
   }
   const wallet = String(body?.wallet || "").trim();
-  if (!B58_PK.test(wallet)) {
-    return jsonResponse({ ok: false, error: "Invalid Solana Devnet wallet address" }, 400);
+  if (!isValidSolanaPubkey(wallet)) {
+    return jsonResponse({ ok: false, error: "Invalid Solana Devnet wallet address (must decode to 32 bytes)" }, 400);
   }
 
   const faucetUrl = env?.PREDICT_FAUCET_URL || "https://pm-amm-devnet.vercel.app/api/faucet";
@@ -1083,8 +1088,8 @@ async function handleApiSwapPrepare(request, env) {
   }
 
   const signer = String(body.signer || "").trim();
-  if (!B58_PK.test(signer)) {
-    return jsonResponse({ ok: false, error: "Invalid signer pubkey" }, 400);
+  if (!isValidSolanaPubkey(signer)) {
+    return jsonResponse({ ok: false, error: "Invalid signer pubkey (must decode to 32 bytes)" }, 400);
   }
 
   // Strict direction validation — ZERO silent fallback!
@@ -1241,16 +1246,7 @@ async function loadClusterMarketDecodedMap(env, cluster) {
   return map;
 }
 
-async function handleApiWalletBalances(url, env) {
-  const sp = url.searchParams;
-  const cluster = sp.get("cluster") === "mainnet-beta" ? "mainnet-beta" : sp.get("cluster") === "devnet" ? "devnet" : null;
-  if (!cluster) {
-    return jsonResponse({ ok: false, error: "cluster must be 'mainnet-beta' or 'devnet'" }, 400);
-  }
-  const wallet = String(sp.get("wallet") || "").trim();
-  if (!B58_PK.test(wallet)) {
-    return jsonResponse({ ok: false, error: "Invalid Solana wallet address" }, 400);
-  }
+async function fetchWalletBalanceSummary(env, cluster, wallet) {
   const mint = cluster === "mainnet-beta" ? MAINNET_USDC_MINT : MUSDC_MINT;
   const canonicalAta = getCanonicalAtaAddress(mint, wallet, false);
   const [balRes, ataRes, allToksRes] = await Promise.all([
@@ -1268,7 +1264,7 @@ async function handleApiWalletBalances(url, env) {
     if (typeof s === "string" && /^\d+$/.test(s)) totalRaw += BigInt(s);
   }
   const nonAtaRaw = totalRaw > ataRaw ? totalRaw - ataRaw : 0n;
-  return jsonResponse({
+  return {
     ok: true,
     cluster,
     wallet,
@@ -1283,13 +1279,57 @@ async function handleApiWalletBalances(url, env) {
     totalUsdcUi: Number(totalRaw) / 1e6,
     nonAtaUsdcUi: Number(nonAtaRaw) / 1e6,
     minRecommendedSolUi: 0.006,
-  });
+  };
+}
+
+async function handleApiWalletBalances(url, env) {
+  const sp = url.searchParams;
+  const cluster = sp.get("cluster") === "mainnet-beta" ? "mainnet-beta" : sp.get("cluster") === "devnet" ? "devnet" : null;
+  if (!cluster) {
+    return jsonResponse({ ok: false, error: "cluster must be 'mainnet-beta' or 'devnet'" }, 400);
+  }
+  const wallet = String(sp.get("wallet") || "").trim();
+  if (!isValidSolanaPubkey(wallet)) {
+    return jsonResponse({ ok: false, error: "Invalid Solana wallet address (must decode to 32 bytes)" }, 400);
+  }
+  return jsonResponse(await fetchWalletBalanceSummary(env, cluster, wallet));
+}
+
+async function handleApiDryRunPayer(url, env) {
+  const sp = url.searchParams;
+  const minUsdc = parseFiniteParam(sp, "minUsdc", { min: 0.01, max: 200, defaultValue: 0.5 });
+  const results = await Promise.allSettled(
+    DRY_RUN_MAINNET_CANDIDATES.map(async (c) => ({
+      ...c,
+      bal: await fetchWalletBalanceSummary(env, "mainnet-beta", c.pubkey),
+    })),
+  );
+  for (const r of results) {
+    if (r.status === "fulfilled" && r.value.bal.ataUsdcUi >= minUsdc && r.value.bal.solUi >= 0.006) {
+      return jsonResponse({
+        ok: true,
+        simulationOnly: true,
+        payer: r.value.pubkey,
+        role: r.value.role,
+        ataUsdcUi: r.value.bal.ataUsdcUi,
+        solUi: r.value.bal.solUi,
+        disclosure: "Public funded Mainnet ATA used ONLY for sigVerify=false dry-run simulation; NOT user custody and NEVER broadcast.",
+      });
+    }
+  }
+  return jsonResponse(
+    {
+      ok: false,
+      error: `No public dry-run payer currently holds >= ${minUsdc} canonical-ATA USDC + 0.006 SOL. Connect a funded Mainnet wallet or lower dry-run amount.`,
+    },
+    503,
+  );
 }
 
 /**
  * Dry-run `simulateTransaction` (`sigVerify: false`, `replaceRecentBlockhash: true`) for an
- * unsigned Legacy swap message. Strictly verifies all instructions & all 12 accounts against
- * live decoded pool metadata before simulating, and separates `rpcResponded` vs `simulationPassed`.
+ * unsigned Legacy swap message. Strictly verifies all instructions, writable/readonly flags,
+ * and all 12 accounts against live decoded pool metadata (fail-closed) before simulating.
  */
 async function handleApiSwapSimulate(request, env) {
   let body;
@@ -1315,6 +1355,7 @@ async function handleApiSwapSimulate(request, env) {
       collateralMint: cluster === "mainnet-beta" ? MAINNET_USDC_MINT : MUSDC_MINT,
       allowedMarkets: getAllowlistedMarketsForCluster(cluster),
       marketMap,
+      requireMarketMetadata: true,
     });
   } catch (err) {
     return jsonResponse({ ok: false, error: `Message rejected before simulation: ${sanitizeError(err)}` }, 400);
@@ -1338,21 +1379,28 @@ async function handleApiSwapSimulate(request, env) {
     },
   ]);
 
-  if (!simRes || typeof simRes !== "object" || !simRes.value || typeof simRes.value !== "object") {
+  const slot = simRes?.context?.slot;
+  const val = simRes?.value;
+  const validSlot = Number.isInteger(slot) && slot > 0;
+  const validVal = Boolean(val && typeof val === "object" && !Array.isArray(val) && "err" in val);
+  const validErr = validVal && (val.err === null || typeof val.err === "string" || (typeof val.err === "object" && !Array.isArray(val.err)));
+  const validLogs = validVal && Array.isArray(val.logs) && val.logs.every((l) => typeof l === "string");
+  const validCu = validVal && (val.unitsConsumed === null || val.unitsConsumed === undefined || (Number.isInteger(val.unitsConsumed) && val.unitsConsumed >= 0));
+
+  if (!validSlot || !validVal || !validErr || !validLogs || !validCu) {
     return jsonResponse(
       {
         ok: false,
         rpcResponded: false,
         simulationPassed: false,
-        error: "Malformed RPC simulateTransaction response (missing value)",
+        error: "Malformed RPC simulateTransaction response schema (expected valid slot, err, logs[], and integer unitsConsumed)",
       },
       502,
     );
   }
 
-  const val = simRes.value;
-  const logs = Array.isArray(val.logs) ? val.logs : [];
-  const unitsConsumed = Number.isFinite(Number(val.unitsConsumed)) ? Number(val.unitsConsumed) : 0;
+  const logs = val.logs;
+  const unitsConsumed = typeof val.unitsConsumed === "number" ? val.unitsConsumed : 0;
   const pmAmmInvoked = logs.some((l) => l.includes(`Program ${PM_AMM_PROGRAM_ID} invoke`));
   const pmAmmSucceeded = logs.some((l) => l.includes(`Program ${PM_AMM_PROGRAM_ID} success`));
   const simulationPassed = val.err === null && unitsConsumed > 0 && pmAmmSucceeded;
@@ -1367,10 +1415,10 @@ async function handleApiSwapSimulate(request, env) {
     simulationOnly: true,
     disclosure: "Dry-run RPC simulateTransaction (sigVerify=false). Proves instruction/account validity on live RPC state; NOT an on-chain signed receipt.",
     verifiedSwap: verified,
-    err: val.err ?? null,
+    err: val.err,
     unitsConsumed,
     logs: logs.slice(-40),
-    slot: simRes?.context?.slot ?? null,
+    slot,
   });
 }
 
@@ -1413,13 +1461,14 @@ async function handleApiRpcProxy(request, env, cluster = "devnet") {
     if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || params[0].length === 0 || params[0].length > 4096) {
       return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid serialized transaction parameter" } }, 400);
     }
-    // FULL-INSTRUCTION + 12-ACCOUNT + ED25519 SIGNATURE VERIFICATION before relaying ANY transaction!
+    // FULL-INSTRUCTION + 12-ACCOUNT + WRITABLE/READONLY + ED25519 SIGNATURE VERIFICATION (fail-closed!)
     try {
       const marketMap = await loadClusterMarketDecodedMap(env, cluster);
       await verifySignedWireTransactionForRelay(params[0], {
         cluster,
         allowedMarkets: getAllowlistedMarketsForCluster(cluster),
         marketMap,
+        requireMarketMetadata: true,
       });
     } catch (err) {
       return jsonResponse(
@@ -1441,18 +1490,18 @@ async function handleApiRpcProxy(request, env, cluster = "devnet") {
       },
     ];
   } else if (method === "getBalance") {
-    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_PK.test(params[0])) {
+    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !isValidSolanaPubkey(params[0])) {
       return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getBalance pubkey" } }, 400);
     }
     sanitizedParams = [params[0], { commitment: pickCommit(params[1]) }];
   } else if (method === "getAccountInfo") {
-    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !B58_PK.test(params[0])) {
+    if (params.length < 1 || params.length > 2 || typeof params[0] !== "string" || !isValidSolanaPubkey(params[0])) {
       return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getAccountInfo pubkey" } }, 400);
     }
     const enc = params[1]?.encoding === "jsonParsed" ? "jsonParsed" : "base64";
     sanitizedParams = [params[0], { encoding: enc, commitment: pickCommit(params[1]) }];
   } else if (method === "getTokenAccountsByOwner") {
-    if (params.length < 2 || params.length > 3 || typeof params[0] !== "string" || !B58_PK.test(params[0]) || typeof params[1]?.mint !== "string" || !B58_PK.test(params[1].mint)) {
+    if (params.length < 2 || params.length > 3 || typeof params[0] !== "string" || !isValidSolanaPubkey(params[0]) || typeof params[1]?.mint !== "string" || !isValidSolanaPubkey(params[1].mint)) {
       return jsonResponse({ jsonrpc: "2.0", id: body.id ?? 1, error: { code: -32602, message: "Invalid getTokenAccountsByOwner params" } }, 400);
     }
     sanitizedParams = [params[0], { mint: params[1].mint }, { encoding: "jsonParsed", commitment: pickCommit(params[2]) }];
@@ -1585,6 +1634,10 @@ export default {
         return await handleApiWalletBalances(url, env);
       }
 
+      if (pathname === "/api/swap/dry-run-payer" && request.method === "GET") {
+        return await handleApiDryRunPayer(url, env);
+      }
+
       if (pathname === "/api/proof.json" && request.method === "GET") {
         const [live, liveMainnet] = await Promise.all([
           loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err) })),
@@ -1664,14 +1717,14 @@ export default {
         let cleanDevnetMarkets = {};
         let cleanMainnetPools = [];
         try {
+          // Strict cluster isolation on SSR: SOL landing NEVER awaits Devnet RPC; AVGO landing NEVER awaits Mainnet RPC!
           const full = await handleApiDecision(url, env, { defaultAsset: landingDefaultAsset });
-          // Non-blocking secondary cluster metadata so mode-switch dropdowns are populated even if secondary cluster is slow/down
-          const [secDevnet, secMainnet] = await Promise.all([
-            full._devnetMarkets ? Promise.resolve({ markets: full._devnetMarkets }) : loadLiveMarkets(env).catch(() => ({ markets: {} })),
-            full._mainnetLadder ? Promise.resolve(full._mainnetLadder) : loadMainnetSolLadder(env).catch(() => ({ pools: [] })),
-          ]);
-          for (const [k, v] of Object.entries(secDevnet.markets || {})) cleanDevnetMarkets[k] = stripInternal(v);
-          cleanMainnetPools = (secMainnet.pools || []).map(stripInternal);
+          if (full._devnetMarkets) {
+            for (const [k, v] of Object.entries(full._devnetMarkets)) cleanDevnetMarkets[k] = stripInternal(v);
+          }
+          if (full._mainnetLadder?.pools) {
+            cleanMainnetPools = full._mainnetLadder.pools.map(stripInternal);
+          }
           initial = stripDecisionInternals(full);
         } catch (err) {
           initial = {
@@ -1679,12 +1732,14 @@ export default {
             status: err instanceof HttpError ? err.status : 500,
             ...(err instanceof HttpError ? err.extra : {}),
           };
-          const [devFallback, mainFallback] = await Promise.all([
-            loadLiveMarkets(env).catch(() => ({ markets: {} })),
-            loadMainnetSolLadder(env).catch(() => ({ pools: [] })),
-          ]);
-          for (const [k, v] of Object.entries(devFallback.markets || {})) cleanDevnetMarkets[k] = stripInternal(v);
-          cleanMainnetPools = (mainFallback.pools || []).map(stripInternal);
+          const requestedAsset = sp.has("asset") && sp.get("asset").trim() !== "" ? sp.get("asset").trim().toUpperCase() : landingDefaultAsset;
+          if (requestedAsset === "AVGO") {
+            const devFallback = await loadLiveMarkets(env).catch(() => ({ markets: {} }));
+            for (const [k, v] of Object.entries(devFallback.markets || {})) cleanDevnetMarkets[k] = stripInternal(v);
+          } else {
+            const mainFallback = await loadMainnetSolLadder(env).catch(() => ({ pools: [] }));
+            cleanMainnetPools = (mainFallback.pools || []).map(stripInternal);
+          }
         }
         const ssrStatus = initial?.error && Number.isInteger(initial.status) ? initial.status : 200;
         return htmlResponse(

@@ -4,6 +4,8 @@
  * Zero silent mocks or fallback synthetic prices.
  */
 
+import { isValidSolanaPubkey } from "./pm-amm-core.mjs";
+
 export const PHOENIX_API = "https://perp-api.phoenix.trade";
 export const SUPPORTED_PHOENIX_SYMBOLS = new Set(["AVGO", "SOL"]);
 
@@ -184,8 +186,8 @@ export function fetchAvgoCandles(opts = {}) {
 }
 
 export async function fetchPhoenixTrader(walletAddress, ttlSec = 5) {
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(String(walletAddress || ""))) {
-    throw new HttpError(400, "Invalid Solana wallet address");
+  if (!isValidSolanaPubkey(String(walletAddress || ""))) {
+    throw new HttpError(400, "Invalid Solana wallet address (must decode to 32 bytes)");
   }
   const url = `${PHOENIX_API}/v1/trader/state/${walletAddress}`;
   const res = await fetchJsonCached(url, ttlSec);
