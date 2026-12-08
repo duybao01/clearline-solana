@@ -1687,8 +1687,13 @@ export function computePmAmmQuantEdge({
   slippageBps = 100,
   benchmarkSpendUsdc = 5,
 }) {
+  // Strictly filter to active, tradable, unexpired pools with positive effective liquidity for BOTH bins & CPMM comparisons
   const sorted = [...(ladderMarkets || [])]
-    .filter((m) => m?._state)
+    .filter((m) => {
+      if (!m?._state || m.tradable === false) return false;
+      const st = marketState(m._state, nowTs);
+      return !st.resolved && !st.expired && st.lEff > 0;
+    })
     .sort((a, b) => a.strikeUsd - b.strikeUsd);
 
   const impliedDistributionBins = [];
@@ -1765,6 +1770,7 @@ export function computePmAmmQuantEdge({
   }
 
   return {
+    activePoolCount: sorted.length,
     benchmarkSpendUsdc,
     direction,
     methodology: "Fee-inclusive PREDICT dynamic Gaussian pm-AMM vs constant-product binary FPMM (x·y=k) matched on exact starting spot price p_YES and Gaussian pool USD value V(p)=L_eff·φ(Φ⁻¹(p)).",
@@ -1772,7 +1778,7 @@ export function computePmAmmQuantEdge({
     monotonicityViolation,
     coherenceStatus: monotonicityViolation
       ? "MONOTONICITY_VIOLATION_DETECTED (indicative mid inversion; verify executable quotes & fees)"
-      : "COHERENT (strictly non-increasing across $50..$70)",
+      : "COHERENT (strictly non-increasing across active strikes)",
     poolComparisons,
   };
 }
@@ -1780,11 +1786,12 @@ export function computePmAmmQuantEdge({
 /**
  * Single shared Phoenix IOC limit-price bound formula used identically by BOTH
  * `buildAtomicBlendPlan` (decision) and `/api/atomic-blend/prepare` (execution).
+ * Honors exact user slippage in [10, 2000] bps (0.10% to 20.00%).
  */
 export function computeAtomicLimitPriceUsd(refPrice, phoenixSide, slippageBps = 100) {
   const ref = Number(refPrice);
   if (!Number.isFinite(ref) || ref <= 0) return null;
-  const slipFrac = Math.max(0.005, Math.min(0.20, Number(slippageBps || 100) / 10_000));
+  const slipFrac = Math.max(0.001, Math.min(0.20, Number(slippageBps || 100) / 10_000));
   return round6(phoenixSide === 1 ? ref * (1 - slipFrac) : ref * (1 + slipFrac));
 }
 
@@ -1831,8 +1838,13 @@ export function buildAtomicBlendPlan({ trader, orderbook, chosenEval, autoBestEv
       : (orderbook?.topAsk ?? orderbook?.asks?.[0]?.[0] ?? null);
   const limitPriceUsd = computeAtomicLimitPriceUsd(refPrice, phoenixSide, slippageBps);
 
+  const blendEligible = Boolean(isRecommendedBlend || bld?.eligible);
+  const modeledWorstCaseLossUsd = isRecommendedBlend ? rec.worstCaseLossUsd : (bld?.worstCaseLossUsd ?? null);
+
   return {
     available: Boolean(limitPriceUsd && trimLots >= 1 && trimLots <= totalLots),
+    eligible: blendEligible,
+    modeledWorstCaseLossUsd,
     isRecommendedVerdict: isRecommendedBlend,
     verdict: dec.verdict,
     phoenixSymbol: "SOL",

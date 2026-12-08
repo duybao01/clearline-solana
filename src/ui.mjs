@@ -2699,12 +2699,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const hasWallet = Boolean(connectedMainnetWallet?.pubkey);
       const isLiveWalletMode = currentAsset === "SOL" && currentData?.positionMode === "LIVE_PHOENIX_WALLET";
       const apAvail = Boolean(currentData?.decision?.atomicBlendPlan?.available);
+      const apEligible = Boolean(currentData?.decision?.atomicBlendPlan?.eligible);
       const tsEligible = Boolean(currentData?.decision?.twoStrikeLadder?.bestCandidate?.eligible);
       const btnAb = $("btnSignAtomicBlend");
       if (btnAb) {
         btnAb.style.display = hasWallet ? "inline-flex" : "none";
-        btnAb.disabled = !(hasWallet && isLiveWalletMode && apAvail);
-        btnAb.title = !isLiveWalletMode ? "Live signing disabled in What-If Stress Test mode" : (!apAvail ? "No active live Phoenix SOL position" : "");
+        btnAb.disabled = !(hasWallet && isLiveWalletMode && apAvail && apEligible);
+        btnAb.title = !isLiveWalletMode
+          ? "Live signing disabled in What-If Stress Test mode"
+          : !apAvail
+            ? "No active live Phoenix SOL position"
+            : !apEligible
+              ? "Live signing blocked: Atomic Blend exceeds maxAcceptableLossUsd cap"
+              : "";
       }
       const btnTs = $("btnSignTwoStrike");
       if (btnTs) {
@@ -2751,7 +2758,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     function computeLocalAtomicLimitPrice(refPrice, phoenixSide, slippageBps) {
       const ref = Number(refPrice);
       if (!Number.isFinite(ref) || ref <= 0) return null;
-      const slipFrac = Math.max(0.005, Math.min(0.20, Number(slippageBps || 100) / 10000));
+      const slipFrac = Math.max(0.001, Math.min(0.20, Number(slippageBps || 100) / 10000));
       return Math.round((phoenixSide === 1 ? ref * (1 - slipFrac) : ref * (1 + slipFrac)) * 1e6) / 1e6;
     }
 
@@ -2767,6 +2774,52 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if (baseLotsDecimals >= 0) denom *= decScale;
       else scaledNum *= decScale;
       return side === 0 ? scaledNum / denom : (scaledNum + denom - 1n) / denom;
+    }
+
+    function computePreparedAtomicBlendWorstLoss(localVerified, payload, solMeta) {
+      const decision = payload?.decision;
+      const tr = decision?.trader;
+      const base = decision?.baseline;
+      const bounds = decision?.sharedLadderBounds;
+      const phx = localVerified?.phoenix;
+      const sw = localVerified?.swaps?.[0];
+      if (!tr || !base || !bounds || !phx || !sw) return null;
+      const mkt = (MAINNET_POOLS || []).find((p) => p.marketPda === sw.market);
+      if (!mkt || !Number.isFinite(Number(mkt.strikeUsd))) return null;
+      const S0 = Number(base.S0);
+      const qtyBase = Number(tr.qtyBase);
+      const side = tr.side;
+      const sign = side === "LONG" ? 1 : -1;
+      const decs = Number(solMeta?.baseLotsDecimals ?? tr.baseLotsDecimals ?? 2);
+      const tickSize = Number(solMeta?.tickSize ?? 100);
+      const trimQty = Number(phx.numBaseLots) / (10 ** decs);
+      if (!Number.isFinite(trimQty) || trimQty <= 0 || trimQty > qtyBase + 1e-9) return null;
+      const remQty = Math.max(0, qtyBase - trimQty);
+      // Conservative fill price: worst allowed Phoenix IOC limit price from verified message ticks!
+      const limitFillPriceUsd = (Number(phx.priceInTicks) * tickSize * (10 ** decs)) / 1e6;
+      const takerFeeRate = Number(tr.baseTakerFee ?? 0.00035);
+      const trimRealizedVsS0 = sign * trimQty * (limitFillPriceUsd - S0);
+      const trimFeeUsd = trimQty * limitFillPriceUsd * takerFeeRate;
+      const fundingUsd = Number(decision?.constraints?.fundingAssumptionUsd || 0);
+      const spendUi = Number(sw.amountInRaw) / 1e6;
+      const minOutUi = Number(sw.minOutputRaw) / 1e6;
+      const strikeUsd = Number(mkt.strikeUsd);
+      const comparison = payload?.selectedMarket?.comparison || "gt";
+      const coverSide = side === "LONG" ? "NO" : "YES";
+      const pts = Array.isArray(bounds.exactBoundaryPoints) && bounds.exactBoundaryPoints.length
+        ? bounds.exactBoundaryPoints
+        : (bounds.unionPrices || [S0, bounds.favPrice, bounds.farAdversePrice]).flatMap((p) => [{ price: p, limitSide: 0 }, { price: p, limitSide: comparison === "gt" ? 1 : -1 }]);
+      let minPnl = Infinity;
+      for (const pt of pts) {
+        const p = Number(pt.price);
+        const ls = Number(pt.limitSide || 0);
+        const perpOpen = sign * remQty * (p - S0);
+        const yesWins = comparison === "gt" ? (p > strikeUsd || (p === strikeUsd && ls > 0)) : (p > strikeUsd || (p === strikeUsd && ls >= 0));
+        const pay = (coverSide === "YES" ? yesWins : !yesWins) ? minOutUi : 0;
+        const pnl = trimRealizedVsS0 + perpOpen - trimFeeUsd - fundingUsd - spendUi + pay;
+        if (pnl < minPnl) minPnl = pnl;
+      }
+      return Math.max(0, -minPnl);
     }
 
     async function runAtomicBlendAction({ fault = "none", signLive = false } = {}) {
@@ -2894,6 +2947,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         });
 
         if (signLive) {
+          const evaluatedMaxLoss = Number(currentData?.decision?.constraints?.maxAcceptableLossUsd);
+          const freshWorstLoss = computePreparedAtomicBlendWorstLoss(localVerified, currentData, solMeta);
+          if (freshWorstLoss == null || !Number.isFinite(evaluatedMaxLoss) || freshWorstLoss > evaluatedMaxLoss + 1e-9) {
+            throw new Error(
+              "Live Atomic Blend signing BLOCKED: conservative prepared worst-case loss ($"
+              + (freshWorstLoss != null ? freshWorstLoss.toFixed(4) : "?")
+              + " at Phoenix IOC limit + PREDICT minOutput) exceeds maxAcceptableLossUsd ($"
+              + (Number.isFinite(evaluatedMaxLoss) ? evaluatedMaxLoss.toFixed(4) : "?")
+              + "). Tighten Slip (bps) or adjust Trim Lots / Max Loss."
+            );
+          }
           const guardCheck = (expectedSigner) => {
             if (mySeq !== atomicSimSeq) throw new Error("Broadcast aborted: Atomic Blend state changed while signing.");
             if (currentAsset !== "SOL") throw new Error("Broadcast aborted: switched away from SOL Mainnet mode.");
@@ -2901,13 +2965,15 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
               throw new Error("Broadcast aborted: evaluated Phoenix wallet changed.");
             }
+            const curMaxLoss = $("inMaxLoss")?.value?.trim() ? Number($("inMaxLoss").value) : evaluatedMaxLoss;
             if (
               Number($("inAtomicLots").value) !== trimBaseLots
               || $("inAtomicPool").value !== marketPda
               || Number($("inAtomicSpend").value) !== amountInUsdc
               || Number($("inAtomicSlip").value) !== slippageBps
+              || curMaxLoss !== evaluatedMaxLoss
             ) {
-              throw new Error("Broadcast aborted: Atomic Blend inputs were edited while signing.");
+              throw new Error("Broadcast aborted: Atomic Blend inputs or maxLoss cap were edited while signing.");
             }
           };
           const sig = await signAndBroadcastMainnetBundle(msgBytes, prep.blockhash, "Atomic Blend", guardCheck);
@@ -2941,7 +3007,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           ? "SVM-reverted (RPC accounts: null → state unchanged)"
           : d.stateObservationMode === "PARTIAL_PRE_STATE_UNAVAILABLE"
             ? "Partial pre-state RPC unavailable (deltas omitted where unmeasured)"
-            : "Measured from sim accounts & Phoenix Program return";
+            : d.stateObservationMode === "MEASURED_SAME_SLOT_SIM_AND_RETURN"
+              ? "Measured same-slot (slot " + d.simSlot + ", sim accounts & Phoenix return)"
+              : "Measured across slots (pre " + (d.preStateSlot ?? "?") + " → sim " + (d.simSlot ?? "?") + ", sim accounts & Phoenix return)";
         const fmtMaybeDelta = (v) => v == null ? "N/A" : ((Number(v) >= 0 ? "+" : "") + Number(v).toFixed(6));
 
         logExec("V2 Atomic Blend [" + fault + "]: wire=" + localVerified.wireBytesLength + "B CU=" + sim.unitsConsumed + " err=" + JSON.stringify(sim.err) + " phxLots=" + phx.beforeBaseLots + "->" + phx.afterBaseLots + " usdc=" + d.usdcDeltaUi);
@@ -3135,7 +3203,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
             if (currentData?.positionMode !== "LIVE_PHOENIX_WALLET" || currentData?.snapshots?.phoenixTrader?.wallet !== expectedSigner) {
               throw new Error("Broadcast aborted: evaluated Phoenix wallet or stress mode changed while signing.");
             }
-            if (Number($("inSlip").value || 200) !== slippageBps || Number($("inMaxLoss").value) !== evaluatedMaxLoss) {
+            const curSlip = $("inSlippage")?.value?.trim() ? Number($("inSlippage").value) : slippageBps;
+            const curMaxLoss = $("inMaxLoss")?.value?.trim() ? Number($("inMaxLoss").value) : evaluatedMaxLoss;
+            if (curSlip !== slippageBps || curMaxLoss !== evaluatedMaxLoss) {
               throw new Error("Broadcast aborted: decision constraints (maxLoss/slippage) changed while signing.");
             }
           };
@@ -3524,7 +3594,7 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
     <section class="card" style="border-color:rgba(16,185,129,0.45);">
       <h2>Mode 1 — Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span>)</h2>
       <div class="xs muted" style="margin-bottom:10px;">
-        Read directly from Solana Mainnet RPC via <span class="mono">getMultipleAccounts</span> on every request. Zero founder seed capital spent: ClearLine routes into PREDICT's official pre-seeded Mainnet SOL Dec 15 pools and discloses exact resolver authority &amp; basis risk.
+        Read directly from Solana Mainnet RPC via <span class="mono">getMultipleAccounts</span> and dry-run <span class="mono">simulateTransaction</span> on every request. Zero new founder Mainnet pool seeding spent: ClearLine routes into PREDICT's official pre-seeded Mainnet SOL Dec 15 pools and discloses exact resolver authority &amp; basis risk.
       </div>
       <div style="overflow-x:auto;">
         <table>

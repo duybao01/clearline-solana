@@ -1841,19 +1841,20 @@ async function handleApiSwapSimulate(request, env) {
   for (let i = 0; i < wire.length; i++) bin += String.fromCharCode(wire[i]);
   const wireBase64 = btoa(bin);
 
-  const [preAccsRes, preTraderRes, simRes] = await Promise.all([
+  // Read pre-state BEFORE running simulateTransaction so preStateSlot <= simSlot naturally
+  const [preAccsRes, preTraderRes] = await Promise.all([
     clusterRpc(env, cluster, "getMultipleAccounts", [watchAddrs, { encoding: "base64", commitment: "confirmed" }]).catch(() => null),
     verified.phoenix ? fetchPhoenixTrader(verified.signer, 5).catch(() => null) : Promise.resolve(null),
-    clusterRpc(env, cluster, "simulateTransaction", [
-      wireBase64,
-      {
-        encoding: "base64",
-        sigVerify: false,
-        replaceRecentBlockhash: true,
-        commitment: "confirmed",
-        accounts: { encoding: "base64", addresses: watchAddrs },
-      },
-    ]),
+  ]);
+  const simRes = await clusterRpc(env, cluster, "simulateTransaction", [
+    wireBase64,
+    {
+      encoding: "base64",
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+      commitment: "confirmed",
+      accounts: { encoding: "base64", addresses: watchAddrs },
+    },
   ]);
 
   let parsedSim;
@@ -1992,10 +1993,14 @@ async function handleApiSwapSimulate(request, env) {
       stateObservationMode:
         parsedSim.err !== null
           ? "SVM_TX_REVERTED_INFERRED_UNCHANGED"
-          : preAccsOk && preTraderOk && rpcPostAccountsReturned
-            ? "MEASURED_SIM_ACCOUNTS_AND_PROGRAM_RETURN"
-            : "PARTIAL_PRE_STATE_UNAVAILABLE",
+          : !(preAccsOk && preTraderOk && rpcPostAccountsReturned)
+            ? "PARTIAL_PRE_STATE_UNAVAILABLE"
+            : preStateSlot !== null && parsedSim.slot !== null && preStateSlot === parsedSim.slot
+              ? "MEASURED_SAME_SLOT_SIM_AND_RETURN"
+              : "MEASURED_CROSS_SLOT_SIM_AND_RETURN",
       preStateComplete: preAccsOk && preTraderOk,
+      exactSlotMatch: preStateSlot !== null && parsedSim.slot !== null && preStateSlot === parsedSim.slot,
+      slotDelta: preStateSlot !== null && parsedSim.slot !== null ? parsedSim.slot - preStateSlot : null,
       preStateSlot,
       simSlot: parsedSim.slot,
       rpcPostAccountsReturned,

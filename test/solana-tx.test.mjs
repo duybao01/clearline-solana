@@ -698,15 +698,51 @@ test("V2 Module B + Browser V2 Verifier: Atomic 2-Strike Bundle fits 1232B, dedu
     /traderPda account mismatch/i,
   );
 
-  // Codex Audit Round 2 P0 regression: served browser localPriceUsdToTicks regex must NOT be mangled by template literal escaping!
-  const helperStart = src.indexOf("function localPriceUsdToTicks(");
+  // Codex Audit Round 2/3 P0/P1 regressions: served browser helpers & static DOM-ID integrity!
+  const idsInHtml = new Set([...html.matchAll(/id="([^"]+)"/g)].map((x) => x[1]));
+  const dynamicIds = new Set([...src.matchAll(/id="([^"]+)"/g)].map((x) => x[1]));
+  const domRefs = [...src.matchAll(/\$\("([^"]+)"\)/g)].map((x) => x[1]);
+  const missingDomIds = [...new Set(domRefs)].filter((id) => !idsInHtml.has(id) && !dynamicIds.has(id));
+  assert.deepEqual(missingDomIds, [], `Rendered UI script references missing DOM IDs: ${JSON.stringify(missingDomIds)}`);
+
+  const helperStart = src.indexOf("function computeLocalAtomicLimitPrice(");
   const helperEnd = src.indexOf("async function runAtomicBlendAction(", helperStart);
-  assert.ok(helperStart > 0 && helperEnd > helperStart, "localPriceUsdToTicks must exist in served HTML");
-  const { localPriceUsdToTicks } = new Function(`${src.slice(helperStart, helperEnd)}; return { localPriceUsdToTicks };`)();
+  assert.ok(helperStart > 0 && helperEnd > helperStart, "localPriceUsdToTicks & computeLocalAtomicLimitPrice must exist in served HTML");
+  const { computeLocalAtomicLimitPrice, localPriceUsdToTicks, computePreparedAtomicBlendWorstLoss } = new Function(
+    `const MAINNET_POOLS = ${JSON.stringify([
+      { marketPda: pdaA, strikeUsd: 65, ...decA },
+      { marketPda: pdaB, strikeUsd: 60, ...decB },
+    ])}; ${src.slice(helperStart, helperEnd)}; return { computeLocalAtomicLimitPrice, localPriceUsdToTicks, computePreparedAtomicBlendWorstLoss };`,
+  )();
+  assert.equal(computeLocalAtomicLimitPrice(100, 1, 10), 99.9);
+  assert.equal(computeLocalAtomicLimitPrice(100, 0, 10), 100.1);
   assert.equal(localPriceUsdToTicks(48.176, 100, 2, 1), 4818n);
   assert.equal(localPriceUsdToTicks(48.176, 100, 2, 0), 4817n);
   assert.equal(localPriceUsdToTicks(65, 100, 2, 1), priceUsdToPhoenixTicks(65, { tickSize: 100, baseLotsDecimals: 2, side: 1 }));
   assert.equal(localPriceUsdToTicks(123.456789, 100, 2, 0), priceUsdToPhoenixTicks(123.456789, { tickSize: 100, baseLotsDecimals: 2, side: 0 }));
+
+  // Verify served computePreparedAtomicBlendWorstLoss catches over-cap Atomic Blend from real message bytes
+  const mockPayload = {
+    selectedMarket: { comparison: "gt" },
+    decision: {
+      trader: { side: "LONG", qtyBase: 0.83, baseLotsDecimals: 2, baseTakerFee: 0.00035 },
+      baseline: { S0: 60 },
+      constraints: { fundingAssumptionUsd: 0 },
+      sharedLadderBounds: {
+        favPrice: 70.1,
+        farAdversePrice: 46,
+        exactBoundaryPoints: [
+          { price: 46, limitSide: 0 },
+          { price: 60, limitSide: 0 },
+          { price: 65, limitSide: 0 },
+          { price: 65, limitSide: 1 },
+          { price: 70.1, limitSide: 0 },
+        ],
+      },
+    },
+  };
+  const blendWorstLoss = computePreparedAtomicBlendWorstLoss(okBlend, mockPayload, { tickSize: 100, baseLotsDecimals: 2 });
+  assert.ok(blendWorstLoss > 5, `Prepared Atomic Blend conservative worst loss (${blendWorstLoss}) must reflect real tail loss > $5`);
 
   // Codex Audit Round 2 P1 regression: browser verifier MUST fail closed when phoenixExchange metadata is missing
   assert.throws(
@@ -998,6 +1034,24 @@ test("Codex Audit Round 2 P1/P2 regressions: worker /api/rpc/mainnet fails close
     assert.equal(simJson.postStateDiff.simSlot, 1000);
     assert.equal(simJson.postStateDiff.usdcDeltaUi, null);
     assert.equal(simJson.postStateDiff.legs[0].sharesDeltaUi, null);
+
+    // 3. /api/swap/simulate MUST distinguish cross-slot (preStateSlot=999 vs simSlot=1000) from same-slot!
+    rpcGetMultiShouldFail = false;
+    const simCrossRes = await worker.fetch(
+      new Request("https://clearline.test/api/swap/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: swapOnly.messageBase64 }),
+      }),
+      mockEnv,
+    );
+    const simCrossJson = await simCrossRes.json();
+    assert.equal(simCrossRes.status, 200);
+    assert.equal(simCrossJson.postStateDiff.stateObservationMode, "MEASURED_CROSS_SLOT_SIM_AND_RETURN");
+    assert.equal(simCrossJson.postStateDiff.exactSlotMatch, false);
+    assert.equal(simCrossJson.postStateDiff.preStateSlot, 999);
+    assert.equal(simCrossJson.postStateDiff.simSlot, 1000);
+    assert.equal(simCrossJson.postStateDiff.slotDelta, 1);
   } finally {
     globalThis.fetch = origFetch;
   }

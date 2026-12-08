@@ -18,6 +18,8 @@ import {
 import {
   buildScenarioGrid,
   buildSharedLadderBounds,
+  computeAtomicLimitPriceUsd,
+  computePmAmmQuantEdge,
   doesCoverTrigger,
   evaluateDecision,
   evaluateLadderDecision,
@@ -765,4 +767,29 @@ test("V2 Module B & C: 2-Strike Convex Ladder search (10 pairs), live pm-AMM vs 
       "No sub-cent loophole may mark an over-cap 2-strike candidate eligible",
     );
   }
+
+  // 5. Codex Audit Round 3 P1/P2 regressions:
+  //    (a) 10 bps Phoenix limit price honored (no 50 bps floor!)
+  assert.equal(computeAtomicLimitPriceUsd(100, 1, 10), 99.9);
+  assert.equal(computeAtomicLimitPriceUsd(100, 0, 10), 100.1);
+  //    (b) Tight $0.01 cap MUST mark atomicBlendPlan.eligible = false
+  const pennyRes = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    nowTs,
+    maxAcceptableLossUsd: 0.01,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  assert.equal(pennyRes.decision.verdict, "NO_ELIGIBLE_STRATEGY");
+  assert.equal(pennyRes.decision.atomicBlendPlan.eligible, false);
+  //    (c) computePmAmmQuantEdge filters out expired/inactive pools from BOTH impliedDistributionBins AND poolComparisons
+  const withExpired = ladderSpecs.map((m, idx) =>
+    idx === 0 ? { ...m, tradable: false } : m,
+  );
+  const quantFiltered = computePmAmmQuantEdge({ ladderMarkets: withExpired, nowTs });
+  assert.equal(quantFiltered.activePoolCount, 4);
+  assert.equal(quantFiltered.impliedDistributionBins.length, 5);
+  assert.equal(quantFiltered.poolComparisons.length, 4);
 });
