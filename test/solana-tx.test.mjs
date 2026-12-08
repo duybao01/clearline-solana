@@ -1,8 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
-import { buildUnsignedSwapTx, verifySwapMessageBytes, verifyWireTransactionForRelay } from "../src/solana-tx.mjs";
-import { MAINNET_USDC_MINT, MUSDC_MINT, PM_AMM_PROGRAM_ID, PROTOCOL_DAO } from "../src/pm-amm-core.mjs";
+import {
+  buildUnsignedSwapTx,
+  verifySignedWireTransactionForRelay,
+  verifySwapMessageBytes,
+  verifyWireTransactionForRelay,
+} from "../src/solana-tx.mjs";
+import { MAINNET_SOL_LADDER_POOLS, MAINNET_USDC_MINT, MUSDC_MINT, PM_AMM_PROGRAM_ID, PROTOCOL_DAO, encodeBase58 } from "../src/pm-amm-core.mjs";
+import { renderDeskPage } from "../src/ui.mjs";
 
 test("buildUnsignedSwapTx produces verifiable GV1FMGHR::swap message bytes and catches tampering", () => {
   const signer = "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS";
@@ -131,4 +137,155 @@ test("buildUnsignedSwapTx produces verifiable GV1FMGHR::swap message bytes and c
     () => verifyWireTransactionForRelay(mnWireB64, { cluster: "devnet", allowedMarkets: [mnMarketPda] }),
     /Collateral mint mismatch/,
   );
+
+  // Round-2 P0 regression: full 12-account marketMap verification catches forged vault/yesMint/authority
+  const mnMap = new Map([[mnMarketPda, { ...marketDecoded, collateralMint: MAINNET_USDC_MINT }]]);
+  const fullOk = verifyWireTransactionForRelay(mnWireB64, { cluster: "mainnet-beta", allowedMarkets: [mnMarketPda], marketMap: mnMap });
+  assert.equal(fullOk.accounts.vault, marketDecoded.vault);
+
+  const wrongVaultMap = new Map([[mnMarketPda, { ...marketDecoded, collateralMint: MAINNET_USDC_MINT, vault: authority }]]);
+  assert.throws(
+    () => verifyWireTransactionForRelay(mnWireB64, { cluster: "mainnet-beta", allowedMarkets: [mnMarketPda], marketMap: wrongVaultMap }),
+    /Swap account 'vault' mismatch/,
+  );
+
+  // Disallowed direction (yesToUsdc = 2) rejected by verifier
+  const sellBuilt = buildUnsignedSwapTx({
+    signerPubkeyStr: signer,
+    marketPdaStr: marketPda,
+    marketDecoded,
+    direction: "yesToUsdc",
+    amountInRaw: 2_000_000,
+    minOutputRaw: 500_000,
+    recentBlockhash,
+  });
+  assert.throws(() => verifySwapMessageBytes(sellBuilt.messageBytes, { signer }), /Disallowed swap direction byte/);
+});
+
+test("Round-2 P0 regression: cryptographic verifySignedWireTransactionForRelay verifies real Ed25519 signature and rejects forged/zero sigs", async () => {
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const signer = encodeBase58(pubRaw);
+  const marketPda = "BcAXYCYHEFfCDRkgSEXcSCvuD63bgMhgH9r1CC1fDgeq";
+  const marketDecoded = {
+    authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: "So11111111111111111111111111111111111111112",
+    noMint: "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ",
+    vault: "4qXyczAr5DuBVaHUwmZT5Xt6hgQ6RwqBYcFGtrv8QEph",
+  };
+  const built = buildUnsignedSwapTx({
+    signerPubkeyStr: signer,
+    marketPdaStr: marketPda,
+    marketDecoded,
+    direction: "usdcToNo",
+    amountInRaw: 500_000,
+    minOutputRaw: 800_000,
+    recentBlockhash: "11111111111111111111111111111111",
+  });
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, built.messageBytes));
+  const wire = new Uint8Array(1 + 64 + built.messageBytes.length);
+  wire[0] = 1;
+  wire.set(sig, 1);
+  wire.set(built.messageBytes, 65);
+  const wireB64 = Buffer.from(wire).toString("base64");
+  const marketMap = new Map([[marketPda, marketDecoded]]);
+
+  const ok = await verifySignedWireTransactionForRelay(wireB64, {
+    cluster: "mainnet-beta",
+    allowedMarkets: [marketPda],
+    marketMap,
+  });
+  assert.equal(ok.signer, signer);
+  assert.equal(ok.market, marketPda);
+
+  // Zeroed signature must reject
+  const zeroWire = new Uint8Array(wire);
+  zeroWire.fill(0, 1, 65);
+  await assert.rejects(
+    () => verifySignedWireTransactionForRelay(Buffer.from(zeroWire).toString("base64"), { cluster: "mainnet-beta", allowedMarkets: [marketPda], marketMap }),
+    /signature is empty/i,
+  );
+
+  // 1-bit flipped signature must reject
+  const badSigWire = new Uint8Array(wire);
+  badSigWire[10] ^= 0x01;
+  await assert.rejects(
+    () => verifySignedWireTransactionForRelay(Buffer.from(badSigWire).toString("base64"), { cluster: "mainnet-beta", allowedMarkets: [marketPda], marketMap }),
+    /Invalid Ed25519 signature/i,
+  );
+});
+
+test("Round-2 P0 regression: rendered browser Legacy tx shim (no .version) & post-sign Ed25519 verifier", async () => {
+  const html = renderDeskPage(
+    {
+      programId: PM_AMM_PROGRAM_ID,
+      collateralMint: MUSDC_MINT,
+      commitSha: "abc1234",
+      repoUrl: "https://example.com",
+      sampleWallets: [],
+    },
+    {},
+    {},
+    MAINNET_SOL_LADDER_POOLS,
+  );
+  const m = html.match(/<script type="module">([\s\S]*?)<\/script>/);
+  assert.ok(m, "rendered desk page must contain inline module script");
+  const src = m[1];
+  const fnSrc = src.slice(0, src.indexOf("const $ = (id) =>"));
+  const { buildLegacyTxShim, verifySignedWireLocal, verifySwapMessageLocal, decodeBase58 } = new Function(
+    `${fnSrc}; return { buildLegacyTxShim, verifySignedWireLocal, verifySwapMessageLocal, decodeBase58 };`,
+  )();
+
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const signer = encodeBase58(pubRaw);
+  assert.deepEqual(decodeBase58(signer), pubRaw);
+
+  const marketPda = MAINNET_SOL_LADDER_POOLS[2].marketPda;
+  const mktDec = {
+    authority: "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N",
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: "So11111111111111111111111111111111111111112",
+    noMint: MUSDC_MINT,
+    vault: PROTOCOL_DAO,
+  };
+  const built = buildUnsignedSwapTx({
+    signerPubkeyStr: signer,
+    marketPdaStr: marketPda,
+    marketDecoded: mktDec,
+    direction: "usdcToNo",
+    amountInRaw: 500_000,
+    minOutputRaw: 900_000,
+    recentBlockhash: "11111111111111111111111111111111",
+  });
+
+  const v = verifySwapMessageLocal(built.messageBytes, {
+    signer,
+    market: marketPda,
+    collateralMint: MAINNET_USDC_MINT,
+    yesMint: mktDec.yesMint,
+    noMint: mktDec.noMint,
+    vault: mktDec.vault,
+    expectedAccounts: built.accounts,
+    dirByte: 1,
+    amountInRaw: 500_000,
+    minOutputRaw: 900_000,
+    allowedAtaOwners: [signer, PROTOCOL_DAO, mktDec.authority],
+    allowedAtaMints: [MAINNET_USDC_MINT, mktDec.yesMint, mktDec.noMint],
+  });
+  assert.equal(v.market, marketPda);
+
+  // Mock injected Phantom/Solflare legacy signing flow
+  const shim = buildLegacyTxShim(built.messageBytes, signer, "11111111111111111111111111111111");
+  assert.equal("version" in shim, false);
+  assert.throws(() => shim.serialize(), /missing required signature/i);
+  const sig = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, shim.serializeMessage()));
+  shim.addSignature(shim.feePayer, sig);
+  const signedWire = shim.serialize();
+  assert.equal(await verifySignedWireLocal(signedWire, built.messageBytes, signer), true);
+
+  const tampered = new Uint8Array(signedWire);
+  tampered[tampered.length - 1] ^= 0xff;
+  await assert.rejects(() => verifySignedWireLocal(tampered, built.messageBytes, signer), /altered transaction message/i);
 });

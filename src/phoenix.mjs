@@ -16,7 +16,21 @@ export class HttpError extends Error {
   }
 }
 
+const MAX_CACHE_ENTRIES = 100;
 const memCache = new Map();
+
+function pruneCache(now) {
+  for (const [k, v] of memCache.entries()) {
+    if (now - v.fetchedAtMs >= (v.ttlMs ?? 60_000)) {
+      memCache.delete(k);
+    }
+  }
+  while (memCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = memCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    memCache.delete(oldestKey);
+  }
+}
 
 function parseRetryAfter(headerVal) {
   if (!headerVal) return null;
@@ -32,8 +46,9 @@ function parseRetryAfter(headerVal) {
 
 async function fetchJsonCached(url, ttlSec = 15) {
   const now = Date.now();
+  const ttlMs = ttlSec * 1000;
   const hit = memCache.get(url);
-  if (hit && now - hit.fetchedAtMs < ttlSec * 1000) {
+  if (hit && now - hit.fetchedAtMs < ttlMs) {
     return {
       data: hit.data,
       fetchedAt: new Date(hit.fetchedAtMs).toISOString(),
@@ -68,7 +83,9 @@ async function fetchJsonCached(url, ttlSec = 15) {
   }
 
   const data = await res.json();
-  memCache.set(url, { data, fetchedAtMs: now });
+  pruneCache(now);
+  memCache.delete(url);
+  memCache.set(url, { data, fetchedAtMs: now, ttlMs });
   return {
     data,
     fetchedAt: new Date(now).toISOString(),
@@ -141,7 +158,8 @@ export async function fetchMarketOrderbook(symbol = "AVGO", ttlSec = 10) {
 export async function fetchMarketCandles(symbol = "AVGO", { timeframe = "1m", fromMs, toMs, includePartial = false, ttlSec = 10 } = {}) {
   const sym = assertSupportedSymbol(symbol);
   const now = Date.now();
-  const to = toMs ?? now;
+  const bucketMs = Math.max(1_000, ttlSec * 1_000);
+  const to = toMs ?? Math.floor(now / bucketMs) * bucketMs;
   const from = fromMs ?? to - (timeframe === "15m" ? 4 * 15 * 60_000 : 12 * 60_000);
   const url = `${PHOENIX_API}/v1/candles_v2/${sym}?timeframe=${encodeURIComponent(timeframe)}&from=${Math.floor(from)}&to=${Math.floor(to)}&includePartial=${includePartial ? "true" : "false"}`;
   const res = await fetchJsonCached(url, ttlSec);

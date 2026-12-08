@@ -6,6 +6,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { execSync } from "node:child_process";
+import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   decodeBase64,
   decodeMarketAccount,
@@ -112,15 +114,18 @@ async function main() {
   const targetUrl = BASE_URL || manifest.deploymentUrl;
   if (!targetUrl) throw new Error("Missing --url or CLEARLINE_SUBMISSION_URL");
 
-  // 1. Live HTTP Endpoint Checks
+  // 1. Live HTTP Endpoint Checks + Build Commit Parity
+  let localHeadSha = null;
+  if (!args.includes("--skip-head-check")) {
+    try {
+      localHeadSha = execSync("git rev-parse HEAD", { cwd: ROOT, encoding: "utf8" }).trim();
+    } catch {
+      localHeadSha = null;
+    }
+  }
+
   const healthRes = await fetch(`${targetUrl}/health`);
   const health = await healthRes.json();
-  record(
-    "Live /health + programId",
-    healthRes.ok && health.ok && health.programId === PM_AMM_PROGRAM_ID,
-    `HTTP ${healthRes.status}, commit=${(health.commitSha || "").slice(0, 10)}, program=${health.programId}`,
-  );
-
   const [deskRes, proofRes, proofJsonRes, mktsRes] = await Promise.all([
     fetch(`${targetUrl}/`),
     fetch(`${targetUrl}/proof`),
@@ -132,11 +137,21 @@ async function main() {
   const proofJson = await proofJsonRes.json();
   const mktsJson = await mktsRes.json();
 
+  const shaParityOk =
+    Boolean(health.buildCommitSha) &&
+    health.buildCommitSha === proofJson.buildCommitSha &&
+    (!localHeadSha || health.buildCommitSha === localHeadSha);
+  record(
+    "Live /health + programId + HEAD Build SHA Parity",
+    healthRes.ok && health.ok && health.programId === PM_AMM_PROGRAM_ID && shaParityOk,
+    `HTTP ${healthRes.status}, liveBuild=${(health.buildCommitSha || "").slice(0, 10)}, head=${(localHeadSha || "skipped").slice(0, 10)}, proofCaptured=${(health.proofCapturedCommit || "").slice(0, 10)}`,
+  );
+
   record("Live / Desk HTML", deskRes.ok && deskHtml.includes("ClearLine") && deskHtml.includes("GV1FMGHR"), `HTTP ${deskRes.status}, ${deskHtml.length} bytes`);
   record(
     "Live /proof HTML + /api/proof.json",
     proofRes.ok && proofJsonRes.ok && proofHtml.includes(manifest.markets.avgoPractice.marketPda.slice(0, 6)) && proofJson.programId === PM_AMM_PROGRAM_ID,
-    `HTTP ${proofRes.status}/${proofJsonRes.status}, devnetSlot=${proofJson.liveRpcCheck?.devnetSlot}`,
+    `HTTP ${proofRes.status}/${proofJsonRes.status}, devnetSlot=${proofJson.liveRpcCheck?.devnetSlot}, mainnetSlot=${proofJson.liveMainnetRpcCheck?.mainnetSlot}`,
   );
 
   const pract = mktsJson.markets?.practice;
@@ -146,15 +161,21 @@ async function main() {
     `PDA=${pract?.marketPda}, endIso=${pract?.endIso}, L_eff=${pract?.lEffUi}, YES=$${pract?.spotPriceYes}`,
   );
 
-  // 2. Live Phoenix Decision (Active auto-pick + Closed 0-position stop + Mainnet SOL 5-Strike Ladder)
-  const [decActiveRes, decClosedRes, decSolRes] = await Promise.all([
+  // 2. Live Phoenix Decision (Active auto-pick + Closed 0-position stop + Mainnet SOL 5-Strike Shared-Grid Ladder)
+  const [decActiveRes, decClosedRes, decSolRes, decSol50LooseRes, decSol70LooseRes, decSolMissingSubRes] = await Promise.all([
     fetch(`${targetUrl}/api/decision?asset=AVGO`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=9neW5s72WUe4CvJH48eiB6FSwnJihFXJcvoH5inXjAxf`),
     fetch(`${targetUrl}/api/decision?asset=SOL`),
+    fetch(`${targetUrl}/api/decision?asset=SOL&market=sol_50&maxLoss=100`),
+    fetch(`${targetUrl}/api/decision?asset=SOL&market=sol_70&maxLoss=100`),
+    fetch(`${targetUrl}/api/decision?asset=SOL&sub=99999`),
   ]);
   const decActive = await decActiveRes.json();
   const decClosed = await decClosedRes.json();
   const decSol = await decSolRes.json();
+  const decSol50Loose = await decSol50LooseRes.json();
+  const decSol70Loose = await decSol70LooseRes.json();
+  const decSolMissingSub = await decSolMissingSubRes.json();
   record(
     "Live Phoenix AVGO L2 + Active Trader Decision (Strict status=OK)",
     decActiveRes.ok &&
@@ -166,12 +187,25 @@ async function main() {
     `L2 slot=${decActive.snapshots?.phoenixOrderbook?.slot}, wallet=${decActive.snapshots?.phoenixTrader?.wallet?.slice(0, 8)}…, side=${decActive.decision?.trader?.side}, status=${decActive.decision?.status}, verdict=${decActive.decision?.verdict}`,
   );
   record(
-    "Zero-Position Wallet Stops Recommendations",
-    decClosedRes.ok && decClosed.decision?.status === "NO_ACTIVE_POSITION" && decClosed.decision?.verdict === "NO_RECOMMENDATION",
-    `status=${decClosed.decision?.status}, verdict=${decClosed.decision?.verdict}`,
+    "Zero-Position Wallet & Missing Subaccount Stop Recommendations",
+    decClosedRes.ok &&
+      decClosed.decision?.status === "NO_ACTIVE_POSITION" &&
+      decClosed.decision?.verdict === "NO_RECOMMENDATION" &&
+      decSolMissingSubRes.ok &&
+      decSolMissingSub.decision?.status === "SUBACCOUNT_NOT_FOUND" &&
+      decSolMissingSub.decision?.verdict === "NO_RECOMMENDATION",
+    `closed=${decClosed.decision?.status}, sub99999=${decSolMissingSub.decision?.status}`,
   );
+  const sharedGridInvariant =
+    decSol50LooseRes.ok &&
+    decSol70LooseRes.ok &&
+    decSol50Loose.decision?.verdict === "HOLD" &&
+    decSol70Loose.decision?.verdict === "HOLD" &&
+    decSol50Loose.decision?.autoBestStrikeUsd === null &&
+    decSol50Loose.decision?.strategies?.hold?.favorablePnl === decSol70Loose.decision?.strategies?.hold?.favorablePnl &&
+    decSol50Loose.decision?.strategies?.hold?.worstCaseLossUsd === decSol70Loose.decision?.strategies?.hold?.worstCaseLossUsd;
   record(
-    "Mode 1: Live Mainnet SOL 5-Strike Ladder (Real USDC EPjFWdd5…)",
+    "Mode 1: Live Mainnet SOL 5-Strike Ladder & Shared-Grid Invariance",
     decSolRes.ok &&
       decSol.asset === "SOL" &&
       decSol.cluster === "mainnet-beta" &&
@@ -179,16 +213,18 @@ async function main() {
       decSol.decision?.unitCluster === "mainnet-beta" &&
       Array.isArray(decSol.decision?.ladderComparison) &&
       decSol.decision.ladderComparison.length === 5 &&
-      decSol.selectedMarket?.collateralMint === MAINNET_USDC_MINT,
-    `slot=${decSol.snapshots?.mainnetPmAmm?.slot}, strikes=5, bestStrike=$${decSol.decision?.autoBestStrikeUsd}, verdict=${decSol.decision?.verdict}`,
+      decSol.selectedMarket?.collateralMint === MAINNET_USDC_MINT &&
+      sharedGridInvariant,
+    `slot=${decSol.snapshots?.mainnetPmAmm?.slot}, strikes=5, bestStrike=${decSol.decision?.autoBestStrikeUsd ?? "null"}, holdFav50==70=${decSol50Loose.decision?.strategies?.hold?.favorablePnl}/${decSol70Loose.decision?.strategies?.hold?.favorablePnl}`,
   );
 
   // 2b. Strict Validation & Anti-Silent-Fallback Regression Checks (all must return HTTP 400, zero HTTP 500)
-  const [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, badSwapEnumRes, tinySwapRes, nanSlipRes] = await Promise.all([
+  const [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, subLotStressRes, badSwapEnumRes, tinySwapRes, nanSlipRes] = await Promise.all([
     fetch(`${targetUrl}/api/decision?asset=AVGO&strike=350`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&minExp=NaN`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=`),
     fetch(`${targetUrl}/api/decision?asset=AVGO&wallet=not-a-pubkey`),
+    fetch(`${targetUrl}/api/decision?asset=SOL&stressMode=1&stressQty=0.001`),
     fetch(`${targetUrl}/api/swap/prepare`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -205,15 +241,21 @@ async function main() {
       body: JSON.stringify({ signer: "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs", marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: "NaN" }),
     }),
   ]);
-  const all400 = [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, badSwapEnumRes, tinySwapRes, nanSlipRes].every((r) => r.status === 400);
+  const all400 = [badStrikeRes, nanMinExpRes, emptyWalRes, badWalRes, subLotStressRes, badSwapEnumRes, tinySwapRes, nanSlipRes].every((r) => r.status === 400);
   record(
-    "Strict 400 Validation (Strike Lock, minExp=NaN, Empty/Bad Wallet, Swap Enums/Bounds)",
+    "Strict 400 Validation (Strike Lock, minExp=NaN, Wallet, SOL Sub-Lot, Swap Bounds)",
     all400,
-    `statuses=[strike350:${badStrikeRes.status}, minExpNaN:${nanMinExpRes.status}, emptyWal:${emptyWalRes.status}, badWal:${badWalRes.status}, badEnum:${badSwapEnumRes.status}, tinyAmt:${tinySwapRes.status}, nanSlip:${nanSlipRes.status}]`,
+    `statuses=[strike350:${badStrikeRes.status}, minExpNaN:${nanMinExpRes.status}, emptyWal:${emptyWalRes.status}, badWal:${badWalRes.status}, solSubLot:${subLotStressRes.status}, badEnum:${badSwapEnumRes.status}, tinyAmt:${tinySwapRes.status}, nanSlip:${nanSlipRes.status}]`,
   );
 
-  // 3. RPC Proxy Security Allowlist + Full-Instruction Relay Block + Fresh Devnet & Mainnet Swap Preparation/Simulation
-  const [badRpcRes, badRelayRes] = await Promise.all([
+  // 3. RPC Proxy Security Allowlist + Full-Length Signed Non-Allowlisted Wire TX Relay Block (Devnet & Mainnet)
+  const probeKp = Keypair.generate();
+  const sysTx = new Transaction({ feePayer: probeKp.publicKey, recentBlockhash: "11111111111111111111111111111111" });
+  sysTx.add(SystemProgram.transfer({ fromPubkey: probeKp.publicKey, toPubkey: probeKp.publicKey, lamports: 1000 }));
+  sysTx.sign(probeKp);
+  const forgedWireB64 = Buffer.from(sysTx.serialize()).toString("base64");
+
+  const [badRpcRes, badDevRelayRes, badMnRelayRes] = await Promise.all([
     fetch(`${targetUrl}/api/rpc/devnet`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -222,26 +264,46 @@ async function main() {
     fetch(`${targetUrl}/api/rpc/devnet`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: ["AAAA", { encoding: "base64" }] }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [forgedWireB64, { encoding: "base64" }] }),
+    }),
+    fetch(`${targetUrl}/api/rpc/mainnet`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [forgedWireB64, { encoding: "base64" }] }),
     }),
   ]);
   record(
-    "RPC Proxy Blocks Non-Allowlisted Method & Unverified sendTransaction",
-    badRpcRes.status === 403 && badRelayRes.status === 403,
-    `getProgramAccounts -> HTTP ${badRpcRes.status}, arbitrary sendTransaction -> HTTP ${badRelayRes.status}`,
+    "RPC Proxy Blocks Non-Allowlisted Method & Full-Length Forged Wire TX (Devnet + Mainnet)",
+    badRpcRes.status === 403 && badDevRelayRes.status === 403 && badMnRelayRes.status === 403,
+    `getProgramAccounts -> ${badRpcRes.status}, forgedDevnetTx(${forgedWireB64.length}b) -> ${badDevRelayRes.status}, forgedMainnetTx -> ${badMnRelayRes.status}`,
   );
 
-  const dummySigner = "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs";
+  // Pick a live funded Mainnet canonical-ATA holder for honest GV1FMGHR::swap dry-run simulation (sigVerify=false)
+  const devSigner = "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs";
+  const nonCreatorCand = "HgjKjXRXoeaSNkRN8NWtmjp757J8QzHmG5egoCrXjny1";
+  const fallbackFundedCand = "5tiDSgjjgi5nWKmxRbE5Rej138KD6RpNPhf2MQmgUH9N";
+  let mnSimSigner = fallbackFundedCand;
+  let mnSimAmount = 0.1;
+  let mnSimRole = "creator_funded_ata";
+  try {
+    const balCheck = await (await fetch(`${targetUrl}/api/wallet/balances?cluster=mainnet-beta&wallet=${nonCreatorCand}`)).json();
+    if (balCheck?.ok && balCheck.ataUsdcUi >= 0.02 && balCheck.solUi >= 0.006) {
+      mnSimSigner = nonCreatorCand;
+      mnSimAmount = 0.02;
+      mnSimRole = "non_creator_funded_ata";
+    }
+  } catch {}
+
   const [prepRes, mnPrepRes] = await Promise.all([
     fetch(`${targetUrl}/api/swap/prepare`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cluster: "devnet", signer: dummySigner, marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100, mode: "normal" }),
+      body: JSON.stringify({ cluster: "devnet", signer: devSigner, marketKey: "practice", direction: "usdcToYes", amountInUsdc: 2, slippageBps: 100, mode: "normal" }),
     }),
     fetch(`${targetUrl}/api/swap/prepare`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cluster: "mainnet-beta", signer: dummySigner, marketPda: MAINNET_SOL_LADDER_POOLS[2].marketPda, direction: "usdcToNo", amountInUsdc: 0.5, slippageBps: 100 }),
+      body: JSON.stringify({ cluster: "mainnet-beta", signer: mnSimSigner, marketPda: MAINNET_SOL_LADDER_POOLS[2].marketPda, direction: "usdcToNo", amountInUsdc: mnSimAmount, slippageBps: 100 }),
     }),
   ]);
   const prep = await prepRes.json();
@@ -250,7 +312,7 @@ async function main() {
   let verifiedMnMsg = null;
   if (prepRes.ok && prep.messageBase64) {
     verifiedMsg = verifySwapMessageBytes(decodeBase64(prep.messageBase64), {
-      signer: dummySigner,
+      signer: devSigner,
       market: prep.preSignCard.marketPda,
       collateralMint: MUSDC_MINT,
       amountInRaw: prep.preSignCard.amountInRaw,
@@ -259,31 +321,39 @@ async function main() {
   }
   if (mnPrepRes.ok && mnPrep.messageBase64) {
     verifiedMnMsg = verifySwapMessageBytes(decodeBase64(mnPrep.messageBase64), {
-      signer: dummySigner,
+      signer: mnSimSigner,
       market: mnPrep.preSignCard.marketPda,
       collateralMint: MAINNET_USDC_MINT,
       amountInRaw: mnPrep.preSignCard.amountInRaw,
       minOutputRaw: mnPrep.preSignCard.minOutputRaw,
     });
   }
-  let mnSimOk = false;
-  let mnSimSlot = null;
+  let simJson = null;
   if (verifiedMnMsg) {
     const simRes = await fetch(`${targetUrl}/api/swap/simulate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cluster: "mainnet-beta", messageBase64: mnPrep.messageBase64 }),
     });
-    const simJson = await simRes.json();
-    mnSimOk = simRes.ok && simJson.ok === true && simJson.simulationOnly === true && simJson.slot > 0;
-    mnSimSlot = simJson.slot;
+    simJson = await simRes.json();
   }
+  const mnSimPassed = Boolean(
+    simJson &&
+      simJson.ok === true &&
+      simJson.rpcResponded === true &&
+      simJson.simulationOnly === true &&
+      simJson.simulationPassed === true &&
+      simJson.err === null &&
+      simJson.unitsConsumed > 0 &&
+      simJson.pmAmmSucceeded === true &&
+      simJson.slot > 0,
+  );
   record(
-    "Fresh Unsigned Swap Build (Devnet + Mainnet USDC) & Local Byte Verification",
-    Boolean(verifiedMsg && verifiedMnMsg && mnSimOk),
-    verifiedMsg && verifiedMnMsg
-      ? `devnet=${verifiedMsg.market.slice(0, 8)}…(amt=${verifiedMsg.amountInRaw}), mainnet=${verifiedMnMsg.market.slice(0, 8)}…(mint=EPjFWdd5…, simSlot=${mnSimSlot})`
-      : JSON.stringify({ prep, mnPrep }),
+    "Fresh Swap Build + Live Mainnet GV1FMGHR::swap Simulation (err=null, CU>0, pmAmmSuccess)",
+    Boolean(verifiedMsg && verifiedMnMsg && mnSimPassed),
+    verifiedMsg && verifiedMnMsg && simJson
+      ? `devnet=${verifiedMsg.market.slice(0, 8)}…, mainnet=${verifiedMnMsg.market.slice(0, 8)}… (${mnSimRole}, err=${JSON.stringify(simJson.err)}, CU=${simJson.unitsConsumed}, pmAmmSuccess=${simJson.pmAmmSucceeded}, slot=${simJson.slot})`
+      : JSON.stringify({ prep: prep?.error, mnPrep: mnPrep?.error, simJson }),
   );
 
   // 4. Independent Solana Devnet RPC Verification of Markets + Short Lifecycle Receipts
@@ -355,8 +425,11 @@ async function main() {
     `sig=${lc.receipts.claimWinnings.signature.slice(0, 12)}…, mUSDC=+${Number(claimGain) / 1e6} (${claimGain} raw)`,
   );
 
-  // 4b. Verify clean-browser E2E Practice Market live swap & 6007 receipts
-  if (manifest.browserE2e?.receipts) {
+  // 4b. Mandatory clean-browser E2E Practice Market live swap, 6007, & fresh 0-SOL burner receipts
+  if (!manifest.browserE2e?.receipts) {
+    record("RPC Proof: Browser Burner Live Practice Swap & UI 6007", false, "browserE2e receipts missing from submission manifest");
+    record("RPC Proof: Fresh 0-SOL Browser Burner 0.007 SOL Top-Up + Swap", false, "browserE2e receipts missing from submission manifest");
+  } else {
     const b = manifest.browserE2e;
     const txBSwap = await rpcGetTx(b.receipts.livePracticeSwap.signature);
     const txB6007 = await rpcGetTx(b.receipts.liveBrowser6007.signature);
@@ -368,11 +441,41 @@ async function main() {
       "RPC Proof: Browser Burner Live Practice Swap & UI 6007",
       txBSwap?.meta?.err === null &&
         txTouchesAccounts(txBSwap, [PM_AMM_PROGRAM_ID, b.practiceMarketPda]) &&
+        txSigners(txBSwap).includes(b.burnerPubkey) &&
         bNoDelta >= BigInt(b.receipts.livePracticeSwap.minOutputRaw) &&
         JSON.stringify(txB6007?.meta?.err || "").includes("6007") &&
+        txSigners(txB6007).includes(b.burnerPubkey) &&
         b6007Zero,
       `swap=${b.receipts.livePracticeSwap.signature.slice(0, 10)}… (NO=+${bNoDelta}), 6007=${b.receipts.liveBrowser6007.signature.slice(0, 10)}… (zeroDelta=${b6007Zero})`,
     );
+
+    const fresh = b.receipts.freshZeroSolBurnerSwap;
+    if (!fresh?.signature || !fresh?.fundingSignature) {
+      record("RPC Proof: Fresh 0-SOL Browser Burner 0.007 SOL Top-Up + Swap", false, "freshZeroSolBurnerSwap missing from browserE2e manifest");
+    } else {
+      const txFund = await rpcGetTx(fresh.fundingSignature);
+      const txFreshSwap = await rpcGetTx(fresh.signature);
+      const fundKeys = (txFund?.transaction?.message?.accountKeys || []).map((k) => (typeof k === "string" ? k : k.pubkey));
+      const recipIdx = fundKeys.indexOf(fresh.signer);
+      const preLam = recipIdx >= 0 ? txFund?.meta?.preBalances?.[recipIdx] : -1;
+      const postLam = recipIdx >= 0 ? txFund?.meta?.postBalances?.[recipIdx] : -1;
+      const fDeltas = txTokenDeltasForOwner(txFreshSwap, fresh.signer);
+      const fMusdc = fDeltas[MUSDC_MINT] ?? 0n;
+      const fNo = fDeltas[manifest.markets.avgoPractice.noMint] ?? 0n;
+      record(
+        "RPC Proof: Fresh 0-SOL Browser Burner 0.007 SOL Top-Up + Swap",
+        txFund?.meta?.err === null &&
+          preLam === 0 &&
+          postLam === 7_000_000 &&
+          txFreshSwap?.meta?.err === null &&
+          txFreshSwap?.slot === fresh.slot &&
+          txTouchesAccounts(txFreshSwap, [PM_AMM_PROGRAM_ID, b.practiceMarketPda]) &&
+          txSigners(txFreshSwap).includes(fresh.signer) &&
+          fMusdc === -BigInt(fresh.amountInRaw) &&
+          fNo === BigInt(fresh.actualNoOutRaw),
+        `fund=${fresh.fundingSignature.slice(0, 10)}… (${preLam}->${postLam} lamports), swap=${fresh.signature.slice(0, 10)}… (slot=${txFreshSwap?.slot}, mUSDC=${fMusdc}, NO=+${fNo})`,
+      );
+    }
   }
 
   // 5. Required Gate 2 Timelock Controller verification (strict exact codes, create tx, window timing, inner CPI, claim ix)

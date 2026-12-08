@@ -17,6 +17,7 @@ import {
 } from "../src/pm-amm-core.mjs";
 import {
   buildScenarioGrid,
+  buildSharedLadderBounds,
   doesCoverTrigger,
   evaluateDecision,
   evaluateLadderDecision,
@@ -440,4 +441,82 @@ test("Audit #4 regressions: strict gt (>) SOL above $K rule, invalid NaN/sub gua
   assert.equal(ladderRes.decision.ladderComparison.length, 5);
   assert.equal(ladderRes.decision.ladderComparison.filter((r) => r.selected).length, 1);
   assert.ok(ladderRes.decision.ladderComparison.every((r) => typeof r.reason === "string" && r.reason.length > 10));
+
+  // 5. Round-2 P0 regression: shared ladder scenario bounds keep HOLD & TRIM 100% invariant across all 5 strikes,
+  //    and loose maxLoss=100 returns autoBest=null (no fake BEST STRIKE badge when HOLD wins everywhere!)
+  const bounds = buildSharedLadderBounds({ S0: 60.31, strikes: [50, 55, 60, 65, 70], side: "LONG", tickSizeUsd: 0.01, comparison: "gt" });
+  assert.equal(bounds.favPrice, 70.1);
+  assert.equal(bounds.farAdversePrice, 46);
+  const loose50 = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    preferredMarketPda: ladderSpecs[0].marketPda,
+    nowTs,
+    maxAcceptableLossUsd: 100,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  const loose70 = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: ladderSpecs,
+    preferredMarketPda: ladderSpecs[4].marketPda,
+    nowTs,
+    maxAcceptableLossUsd: 100,
+    minExposureRatio: 0.6,
+    slippageBps: 100,
+  });
+  assert.equal(loose50.decision.verdict, "HOLD");
+  assert.equal(loose70.decision.verdict, "HOLD");
+  assert.equal(loose50.decision.autoBestStrikeUsd, null);
+  assert.equal(loose70.decision.autoBestStrikeUsd, null);
+  assert.equal(loose50.decision.strategies.hold.favorablePnl, loose70.decision.strategies.hold.favorablePnl);
+  assert.equal(loose50.decision.strategies.hold.worstCaseLossUsd, loose70.decision.strategies.hold.worstCaseLossUsd);
+  assert.equal(loose50.decision.strategies.trim.favorablePnl, loose70.decision.strategies.trim.favorablePnl);
+  assert.equal(loose50.decision.strategies.trim.worstCaseLossUsd, loose70.decision.strategies.trim.worstCaseLossUsd);
+  assert.ok(loose50.decision.ladderComparison.every((r) => r.autoBest === false));
+
+  // 6. Round-2 P1 regression: closed/resolved pool ($70) is NEVER selected as autoBest or inspected by default
+  const withResolved70 = ladderSpecs.map((m, idx) =>
+    idx === 4
+      ? { ...m, tradable: false, liveStatus: "RESOLVED_YES", _state: { ...m._state, resolved: true, winner: "yes" } }
+      : m,
+  );
+  const tightRes = evaluateLadderDecision({
+    trader: solTrader,
+    orderbook: solOb,
+    ladderMarkets: withResolved70,
+    nowTs,
+    maxAcceptableLossUsd: 0.01,
+    minExposureRatio: 0.9,
+    slippageBps: 100,
+  });
+  assert.equal(tightRes.decision.autoBestStrikeUsd, null);
+  assert.notEqual(tightRes.selectedMarket.strikeUsd, 70);
+  const row70 = tightRes.decision.ladderComparison.find((r) => r.strikeUsd === 70);
+  assert.equal(row70.autoBest, false);
+  assert.match(row70.reason, /not tradable/i);
+
+  // 7. Round-2 P1 regression: nonexistent subaccount returns SUBACCOUNT_NOT_FOUND (distinct from FLAT)
+  const missingSubTrader = parsePhoenixTrader(
+    { authority: "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm", slot: 1, snapshot: { subaccounts: [{ subaccountIndex: 0, positions: [], margin: {} }] } },
+    { symbol: "SOL", baseLotsDecimals: 2, takerFee: 0.00035 },
+    99999,
+    "SOL",
+  );
+  assert.equal(missingSubTrader.subaccountExists, false);
+  assert.equal(missingSubTrader.positionState, "SUBACCOUNT_NOT_FOUND");
+  const missingSubDec = evaluateDecision({
+    trader: missingSubTrader,
+    orderbook: solOb,
+    pmMarket: pool,
+    nowTs,
+    strike: 60,
+    comparison: "gt",
+    maxAcceptableLossUsd: 1,
+    minExposureRatio: 0.6,
+  });
+  assert.equal(missingSubDec.status, "SUBACCOUNT_NOT_FOUND");
+  assert.equal(missingSubDec.verdict, "NO_RECOMMENDATION");
 });

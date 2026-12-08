@@ -32,6 +32,21 @@
       "metaErr": { "InstructionError": [6, { "Custom": 6007 }] },
       "allTokenDeltasZero": true,
       "signature": "bWk7s5MWdk7f8gz78WN8vYMfpTm99iyYSo6bmUacXwFfyfTbz6QAdmyHEf23ejSKsTARPH5SJqFoiyPVh9EGRVc"
+    },
+    "freshZeroSolBurnerSwap": {
+      "label": "internal_fresh_0sol_burner_e2e_swap",
+      "signer": "9YEqu5b7yg4K49VkvZvFPgugibf2wDL1XtDkJ2ZXTVWu",
+      "fundingSignature": "eMT2fV8PYZiKpEMKxAF3bmkNhvEdJ8YZSyr4vxbBbz5ahzPaKUv5S5Cf8MoPPg32uH6kvKS8fS9vu47zdu8R9Mn",
+      "fundingSlot": 530784136,
+      "fundingPreLamports": 0,
+      "fundingPostLamports": 7000000,
+      "direction": "usdcToNo",
+      "amountInRaw": 2000000,
+      "actualNoOutRaw": 5098142,
+      "actualNoOutUi": 5.098142,
+      "slot": 530784333,
+      "signature": "MG8yvRCTGPAenMfcqPeM4fULFSaHsn8UyxPb5LMSjUiHA2jRd2c7gK2j29N2fB9XZZA8f3vjR8b6F5LWkcpXjQh",
+      "note": "Brand-new 0-SOL WebCrypto Ed25519 burner funded 0 -> 0.007 SOL + 15 mUSDC via /api/faucet and swapped on AVGO Practice with zero ATA rent error (labeled internal QA)."
     }
   }
 }

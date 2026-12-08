@@ -36,11 +36,56 @@ const SWAP_DIR_INDEX = {
   noToYes: 5,
 };
 
+const SYSTEM_PROGRAM_ID_STR = SystemProgram.programId.toBase58();
+const TOKEN_PROGRAM_ID_STR = TOKEN_PROGRAM_ID.toBase58();
+const ATA_PROGRAM_ID_STR = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const COMPUTE_BUDGET_PROGRAM_ID_STR = "ComputeBudget111111111111111111111111111111";
+
 export const ALLOWLISTED_SWAP_PROGRAMS = new Set([
-  "ComputeBudget111111111111111111111111111111",
-  "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+  COMPUTE_BUDGET_PROGRAM_ID_STR,
+  ATA_PROGRAM_ID_STR,
   PM_AMM_PROGRAM_ID,
 ]);
+
+export function getCanonicalAtaAddress(mintStr, ownerStr, allowOwnerOffCurve = false) {
+  return getAssociatedTokenAddressSync(new PublicKey(mintStr), new PublicKey(ownerStr), allowOwnerOffCurve).toBase58();
+}
+
+export function deriveExpectedSwapAccounts({ signerPubkeyStr, marketPdaStr, marketDecoded }) {
+  const programId = new PublicKey(PM_AMM_PROGRAM_ID);
+  const signer = new PublicKey(signerPubkeyStr);
+  const market = new PublicKey(marketPdaStr);
+  const collateralMint = new PublicKey(marketDecoded.collateralMint || MUSDC_MINT);
+  const yesMint = new PublicKey(marketDecoded.yesMint);
+  const noMint = new PublicKey(marketDecoded.noMint);
+  const vault = new PublicKey(marketDecoded.vault);
+  const authority = new PublicKey(marketDecoded.authority);
+  const dao = new PublicKey(PROTOCOL_DAO);
+
+  const userCollateral = getAssociatedTokenAddressSync(collateralMint, signer, false);
+  const userYes = getAssociatedTokenAddressSync(yesMint, signer, false);
+  const userNo = getAssociatedTokenAddressSync(noMint, signer, false);
+  const daoUsdc = getAssociatedTokenAddressSync(collateralMint, dao, true);
+  const isCreator = authority.equals(signer);
+  const creatorUsdc = isCreator ? programId : getAssociatedTokenAddressSync(collateralMint, authority, true);
+
+  return {
+    signer: signer.toBase58(),
+    market: market.toBase58(),
+    collateralMint: collateralMint.toBase58(),
+    yesMint: yesMint.toBase58(),
+    noMint: noMint.toBase58(),
+    vault: vault.toBase58(),
+    authority: authority.toBase58(),
+    userCollateral: userCollateral.toBase58(),
+    userYes: userYes.toBase58(),
+    userNo: userNo.toBase58(),
+    daoUsdc: daoUsdc.toBase58(),
+    creatorUsdc: creatorUsdc.toBase58(),
+    isCreator,
+    tokenProgram: TOKEN_PROGRAM_ID_STR,
+  };
+}
 
 function encodeU64LE(n) {
   const bn = BigInt(n);
@@ -219,7 +264,8 @@ function readCompactU16(bytes, pos) {
 
 /**
  * Pure-JS Legacy Message verifier: ensures a transaction message contains ONLY
- * allowlisted programs and exact expected `GV1FMGHR::swap` parameters before signing.
+ * allowlisted programs, bounded instruction counts, canonical ATAs, and all 12
+ * verified `GV1FMGHR::swap` account metas + quote bounds before signing or relaying.
  */
 export function verifySwapMessageBytes(messageBytes, expected = {}) {
   const bytes = messageBytes instanceof Uint8Array ? messageBytes : new Uint8Array(messageBytes);
@@ -234,8 +280,11 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
   [numKeys, pos] = readCompactU16(bytes, pos);
   if (pos + numKeys * 32 + 32 > bytes.length) throw new Error("Truncated account keys or blockhash");
   const keys = [];
+  const rawKeys = [];
   for (let i = 0; i < numKeys; i++) {
-    keys.push(encodeBase58(bytes.subarray(pos, pos + 32)));
+    const slice = bytes.subarray(pos, pos + 32);
+    rawKeys.push(slice);
+    keys.push(encodeBase58(slice));
     pos += 32;
   }
   if (expected.signer && keys[0] !== expected.signer) {
@@ -245,8 +294,14 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
 
   let numIxs;
   [numIxs, pos] = readCompactU16(bytes, pos);
+  if (numIxs < 1 || numIxs > 7) {
+    throw new Error(`Unexpected instruction count: ${numIxs} (expected 1..7)`);
+  }
+
   let swapFound = null;
   let swapCount = 0;
+  let computeBudgetCount = 0;
+  const ataInstructions = [];
 
   for (let i = 0; i < numIxs; i++) {
     if (pos >= bytes.length) throw new Error("Truncated instruction header");
@@ -260,6 +315,9 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
     [acctLen, pos] = readCompactU16(bytes, pos);
     if (pos + acctLen > bytes.length) throw new Error("Truncated instruction accounts");
     const acctIndices = Array.from(bytes.subarray(pos, pos + acctLen));
+    for (const idx of acctIndices) {
+      if (idx >= keys.length) throw new Error("Instruction account index out of bounds");
+    }
     pos += acctLen;
     let dataLen;
     [dataLen, pos] = readCompactU16(bytes, pos);
@@ -267,57 +325,107 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
     const data = bytes.subarray(pos, pos + dataLen);
     pos += dataLen;
 
-    if (programId === "ComputeBudget111111111111111111111111111111") {
+    if (programId === COMPUTE_BUDGET_PROGRAM_ID_STR) {
+      computeBudgetCount++;
+      if (computeBudgetCount > 1) throw new Error("Multiple ComputeBudget instructions not allowed");
+      if (acctIndices.length !== 0) throw new Error("ComputeBudget instruction must have 0 accounts");
       if (data.length !== 5 || data[0] !== 2) {
         throw new Error("Only ComputeBudget SetComputeUnitLimit (tag 2) is allowed");
       }
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const units = dv.getUint32(1, true);
       if (units === 0 || units > 1_400_000) throw new Error(`Invalid compute unit limit: ${units}`);
-    } else if (programId === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL") {
+    } else if (programId === ATA_PROGRAM_ID_STR) {
+      if (ataInstructions.length >= 5) throw new Error("Too many ATA instructions in swap tx");
       if (data.length !== 1 || data[0] !== 1) {
         throw new Error("Only ATA CreateIdempotent ([1]) is allowed");
       }
-      if (acctIndices.length < 4 || acctIndices[0] !== 0) {
-        throw new Error("ATA instruction payer must be fee payer (signer index 0)");
+      if (acctIndices.length !== 6 || acctIndices[0] !== 0) {
+        throw new Error("ATA instruction must have 6 accounts with fee payer at index 0");
       }
+      if (keys[acctIndices[4]] !== SYSTEM_PROGRAM_ID_STR || keys[acctIndices[5]] !== TOKEN_PROGRAM_ID_STR) {
+        throw new Error("ATA instruction has invalid System/Token program accounts");
+      }
+      const ataAddr = keys[acctIndices[1]];
       const ataOwner = keys[acctIndices[2]];
       const ataMint = keys[acctIndices[3]];
+      const canonicalAta = getCanonicalAtaAddress(ataMint, ataOwner, true);
+      if (ataAddr !== canonicalAta) {
+        throw new Error(`Non-canonical ATA address ${ataAddr} (expected ${canonicalAta})`);
+      }
       if (expected.allowedAtaOwners && !expected.allowedAtaOwners.includes(ataOwner)) {
         throw new Error(`Unexpected ATA owner in swap tx: ${ataOwner}`);
       }
       if (expected.allowedAtaMints && !expected.allowedAtaMints.includes(ataMint)) {
         throw new Error(`Unexpected ATA mint in swap tx: ${ataMint}`);
       }
+      ataInstructions.push({ ataAddr, ataOwner, ataMint });
     } else if (programId === PM_AMM_PROGRAM_ID) {
       swapCount++;
       if (swapCount > 1) throw new Error("Multiple pm-AMM instructions not allowed");
       if (data.length !== 25) throw new Error(`Unexpected pm-AMM ix data length: ${data.length}`);
-      if (acctIndices.length < 12) throw new Error(`Unexpected pm-AMM swap account count: ${acctIndices.length}`);
+      if (acctIndices.length !== 12) throw new Error(`Unexpected pm-AMM swap account count: ${acctIndices.length} (expected 12)`);
       for (let d = 0; d < 8; d++) {
         if (data[d] !== SWAP_DISCRIMINATOR[d]) throw new Error("pm-AMM instruction is not swap");
       }
       if (acctIndices[0] !== 0) throw new Error("Swap signer account must be fee payer (index 0)");
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const dirByte = data[8];
+      if (dirByte !== 0 && dirByte !== 1) {
+        throw new Error(`Disallowed swap direction byte: ${dirByte} (only 0=usdcToYes, 1=usdcToNo allowed)`);
+      }
       const amountInRaw = BigInt(dv.getUint32(9, true)) | (BigInt(dv.getUint32(13, true)) << 32n);
       const minOutputRaw = BigInt(dv.getUint32(17, true)) | (BigInt(dv.getUint32(21, true)) << 32n);
-      const marketKey = keys[acctIndices[1]];
-      const collateralMintKey = keys[acctIndices[2]];
+      if (amountInRaw < 10_000n || amountInRaw > 200_000_000n) {
+        throw new Error(`Swap amountInRaw out of bounds [10000, 200000000]: ${amountInRaw}`);
+      }
+      if (minOutputRaw <= 0n) {
+        throw new Error(`Swap minOutputRaw must be positive, got ${minOutputRaw}`);
+      }
+      const swapAccounts = {
+        signer: keys[acctIndices[0]],
+        market: keys[acctIndices[1]],
+        collateralMint: keys[acctIndices[2]],
+        yesMint: keys[acctIndices[3]],
+        noMint: keys[acctIndices[4]],
+        vault: keys[acctIndices[5]],
+        userCollateral: keys[acctIndices[6]],
+        userYes: keys[acctIndices[7]],
+        userNo: keys[acctIndices[8]],
+        daoUsdc: keys[acctIndices[9]],
+        creatorUsdc: keys[acctIndices[10]],
+        tokenProgram: keys[acctIndices[11]],
+      };
+      if (swapAccounts.tokenProgram !== TOKEN_PROGRAM_ID_STR) {
+        throw new Error(`Invalid token program in swap ix: ${swapAccounts.tokenProgram}`);
+      }
       swapFound = {
         programId,
-        signer: keys[0],
-        market: marketKey,
-        collateralMint: collateralMintKey,
+        signer: swapAccounts.signer,
+        market: swapAccounts.market,
+        collateralMint: swapAccounts.collateralMint,
         dirByte,
         amountInRaw: amountInRaw.toString(),
         minOutputRaw: minOutputRaw.toString(),
+        accounts: swapAccounts,
       };
+      Object.defineProperty(swapFound, "signerRawBytes", { value: rawKeys[0], enumerable: false });
     }
   }
 
   if (pos !== bytes.length) throw new Error("Trailing unexpected bytes in transaction message");
   if (!swapFound || swapCount !== 1) throw new Error("Expected exactly 1 GV1FMGHR::swap instruction");
+
+  // Always verify signer + DAO canonical ATAs even when full marketDecoded is omitted
+  const expUserCol = getCanonicalAtaAddress(swapFound.accounts.collateralMint, swapFound.signer, false);
+  const expUserYes = getCanonicalAtaAddress(swapFound.accounts.yesMint, swapFound.signer, false);
+  const expUserNo = getCanonicalAtaAddress(swapFound.accounts.noMint, swapFound.signer, false);
+  const expDaoUsdc = getCanonicalAtaAddress(swapFound.accounts.collateralMint, PROTOCOL_DAO, true);
+  if (swapFound.accounts.userCollateral !== expUserCol) throw new Error("Swap userCollateral is not signer canonical ATA");
+  if (swapFound.accounts.userYes !== expUserYes) throw new Error("Swap userYes is not signer canonical ATA");
+  if (swapFound.accounts.userNo !== expUserNo) throw new Error("Swap userNo is not signer canonical ATA");
+  if (swapFound.accounts.daoUsdc !== expDaoUsdc) throw new Error("Swap daoUsdc is not protocol DAO canonical ATA");
+
   if (expected.market && swapFound.market !== expected.market) {
     throw new Error(`Market mismatch: got ${swapFound.market}, expected ${expected.market}`);
   }
@@ -336,16 +444,66 @@ export function verifySwapMessageBytes(messageBytes, expected = {}) {
   if (expected.minOutputRaw != null && swapFound.minOutputRaw !== String(expected.minOutputRaw)) {
     throw new Error(`minOutput mismatch: got ${swapFound.minOutputRaw}, expected ${expected.minOutputRaw}`);
   }
+
+  // Full 12-account + exact ATA binding against decoded on-chain market metadata
+  const marketDecoded =
+    expected.marketDecoded ||
+    (expected.marketMap instanceof Map
+      ? expected.marketMap.get(swapFound.market)
+      : expected.marketMap?.[swapFound.market]) ||
+    null;
+
+  if (marketDecoded) {
+    const exp = deriveExpectedSwapAccounts({
+      signerPubkeyStr: swapFound.signer,
+      marketPdaStr: swapFound.market,
+      marketDecoded,
+    });
+    const metaChecks = [
+      ["collateralMint", exp.collateralMint],
+      ["yesMint", exp.yesMint],
+      ["noMint", exp.noMint],
+      ["vault", exp.vault],
+      ["userCollateral", exp.userCollateral],
+      ["userYes", exp.userYes],
+      ["userNo", exp.userNo],
+      ["daoUsdc", exp.daoUsdc],
+      ["creatorUsdc", exp.creatorUsdc],
+      ["tokenProgram", exp.tokenProgram],
+    ];
+    for (const [field, expAddr] of metaChecks) {
+      if (swapFound.accounts[field] !== expAddr) {
+        throw new Error(`Swap account '${field}' mismatch: got ${swapFound.accounts[field]}, expected ${expAddr}`);
+      }
+    }
+    const allowedAtas = new Set([
+      `${exp.userCollateral}|${exp.signer}|${exp.collateralMint}`,
+      `${exp.userYes}|${exp.signer}|${exp.yesMint}`,
+      `${exp.userNo}|${exp.signer}|${exp.noMint}`,
+      `${exp.daoUsdc}|${PROTOCOL_DAO}|${exp.collateralMint}`,
+    ]);
+    if (!exp.isCreator) {
+      allowedAtas.add(`${exp.creatorUsdc}|${exp.authority}|${exp.collateralMint}`);
+    }
+    for (const ata of ataInstructions) {
+      const tuple = `${ata.ataAddr}|${ata.ataOwner}|${ata.ataMint}`;
+      if (!allowedAtas.has(tuple)) {
+        throw new Error(`ATA instruction targets non-allowlisted account/owner/mint: ${ata.ataAddr}`);
+      }
+    }
+  }
+
   return swapFound;
 }
 
 /**
- * Full-instruction verifier for serialized base64 Solana Legacy wire transactions
- * submitted to `/api/rpc/devnet` or `/api/rpc/mainnet` (`sendTransaction`).
- * Rejects any transaction containing non-allowlisted programs, arbitrary transfers,
- * wrong cluster collateral mint, or non-allowlisted markets.
+ * Parse a serialized base64 Solana Legacy wire transaction and verify all instructions,
+ * canonical ATAs, and (when `marketMap` is passed) all 12 on-chain market account metas.
  */
-export function verifyWireTransactionForRelay(base64WireTx, { cluster = "devnet", allowedMarkets = null } = {}) {
+export function verifyWireTransactionForRelay(
+  base64WireTx,
+  { cluster = "devnet", allowedMarkets = null, marketMap = null, requireNonZeroSig = false } = {},
+) {
   let wire;
   try {
     wire = decodeBase64(base64WireTx);
@@ -355,12 +513,51 @@ export function verifyWireTransactionForRelay(base64WireTx, { cluster = "devnet"
   if (wire.length < 1 + 64 + 36) throw new Error("Serialized wire transaction too short");
   const [sigCount, posAfterCount] = readCompactU16(wire, 0);
   if (sigCount !== 1) throw new Error(`Expected exactly 1 signature on wire tx, got ${sigCount}`);
-  const msgStart = posAfterCount + sigCount * 64;
+  const sigStart = posAfterCount;
+  const msgStart = sigStart + 64;
   if (msgStart >= wire.length) throw new Error("Wire transaction missing message bytes");
+  const signatureBytes = wire.subarray(sigStart, msgStart);
+  if (requireNonZeroSig && !signatureBytes.some((b) => b !== 0)) {
+    throw new Error("Transaction signature is empty (all zeros)");
+  }
   const messageBytes = wire.subarray(msgStart);
   const expectedMint = cluster === "mainnet-beta" ? MAINNET_USDC_MINT : MUSDC_MINT;
-  return verifySwapMessageBytes(messageBytes, {
+  const verified = verifySwapMessageBytes(messageBytes, {
     collateralMint: expectedMint,
     allowedMarkets,
+    marketMap,
   });
+  const out = {
+    ...verified,
+    signatureBytes,
+    messageBytes,
+  };
+  Object.defineProperty(out, "signerRawBytes", { value: verified.signerRawBytes, enumerable: false });
+  return out;
+}
+
+/**
+ * Full cryptographic + structural verification for signed wire transactions relayed via
+ * `/api/rpc/devnet` or `/api/rpc/mainnet`: verifies all 12 accounts, canonical ATAs,
+ * cluster mint, allowlisted market, AND Ed25519 signature via WebCrypto before forwarding.
+ */
+export async function verifySignedWireTransactionForRelay(base64WireTx, opts = {}) {
+  const verified = verifyWireTransactionForRelay(base64WireTx, { ...opts, requireNonZeroSig: true });
+  const pubKey = await crypto.subtle.importKey(
+    "raw",
+    verified.signerRawBytes,
+    { name: "Ed25519" },
+    false,
+    ["verify"],
+  );
+  const sigValid = await crypto.subtle.verify(
+    "Ed25519",
+    pubKey,
+    verified.signatureBytes,
+    verified.messageBytes,
+  );
+  if (!sigValid) {
+    throw new Error("Invalid Ed25519 signature on serialized wire transaction");
+  }
+  return verified;
 }

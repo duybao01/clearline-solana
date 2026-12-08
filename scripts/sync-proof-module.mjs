@@ -27,6 +27,7 @@ const submission = {
   project: "ClearLine",
   repoUrl: "https://github.com/duybao01/clearline-solana",
   deploymentUrl: "https://clearline-solana.tranduybaocloud2026.workers.dev",
+  proofCapturedCommit: commitSha,
   commitSha,
   cluster: "devnet",
   phoenixSourceCluster: "mainnet-beta (read-only REST)",

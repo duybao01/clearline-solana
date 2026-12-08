@@ -72,7 +72,10 @@ export function parsePhoenixTrader(rawTrader, marketConfig, preferredSubaccount 
   }
 
   let selected = null;
+  let subaccountExists = subs.length > 0;
   if (explicitSub) {
+    const rawSubExists = subs.some((s) => s.subaccountIndex === parsedSubIdx);
+    subaccountExists = rawSubExists;
     selected = symbolSubs.find((s) => s.subaccountIndex === parsedSubIdx) || null;
   } else {
     selected = symbolSubs.find((s) => s.basePositionLots !== 0) || symbolSubs[0] || null;
@@ -80,6 +83,12 @@ export function parsePhoenixTrader(rawTrader, marketConfig, preferredSubaccount 
 
   const walletTakerMult = snap.takerFeeOverrideMultiplier ?? 1;
   const qtyBase = selected ? selected.qtyBase : 0;
+  const positionState =
+    explicitSub && !subaccountExists
+      ? "SUBACCOUNT_NOT_FOUND"
+      : selected && selected.basePositionLots !== 0
+        ? "ACTIVE"
+        : "FLAT";
   return {
     symbol,
     authority: rawTrader?.authority ?? null,
@@ -94,6 +103,8 @@ export function parsePhoenixTrader(rawTrader, marketConfig, preferredSubaccount 
         ? `Base Phoenix taker fee ${(baseTakerFee * 10_000).toFixed(2)} bps applied conservatively (wallet snapshot has takerFeeOverrideMultiplier=${walletTakerMult}).`
         : `Phoenix base taker fee ${(baseTakerFee * 10_000).toFixed(2)} bps applied on filled notional (referral/builder fee may vary).`,
     subaccountCount: subs.length,
+    subaccountExists,
+    positionState,
     symbolSubaccounts: symbolSubs,
     avgoSubaccounts: symbolSubs, // backward-compat alias
     activePosition: selected && selected.basePositionLots !== 0 ? selected : null,
@@ -204,9 +215,65 @@ export function doesCoverTrigger({ ST, strike, coverSide, comparison = "gte" }) 
 }
 
 /**
+ * Compute shared ladder scenario bounds (`favPrice`, `farAdversePrice`, plus union of
+ * all strike pin/boundary prices) so every strike in a multi-strike ladder is ranked
+ * on the EXACT same underlying price grid and HOLD/TRIM are invariant across strikes.
+ */
+export function buildSharedLadderBounds({
+  S0,
+  strikes,
+  side,
+  tickSizeUsd = 0.01,
+  moveFarPct = 0.15,
+  moveFavPct = 0.10,
+  comparison = "gt",
+}) {
+  const validStrikes = (strikes || []).map(Number).filter((k) => Number.isFinite(k) && k > 0);
+  if (!validStrikes.length) throw new Error("buildSharedLadderBounds requires at least 1 positive strike");
+  const minStrike = Math.min(...validStrikes);
+  const maxStrike = Math.max(...validStrikes);
+  const coverSide = protectiveCoverSide(side);
+
+  const favPrice =
+    side === "SHORT"
+      ? round6(roundTick(Math.min(S0 * (1 - moveFavPct), minStrike - tickSizeUsd * 10), tickSizeUsd))
+      : round6(roundTick(Math.max(S0 * (1 + moveFavPct), maxStrike + tickSizeUsd * 10), tickSizeUsd));
+
+  const farAdversePrice =
+    side === "SHORT"
+      ? round6(roundTick(Math.max(S0 * (1 + moveFarPct), maxStrike * 1.08), tickSizeUsd))
+      : round6(roundTick(Math.min(S0 * (1 - moveFarPct), minStrike * 0.92), tickSizeUsd));
+
+  const boundarySet = new Set([round6(S0), favPrice, farAdversePrice]);
+  for (const k of validStrikes) {
+    const exactK = round6(k);
+    if (comparison === "gt") {
+      boundarySet.add(exactK);
+      boundarySet.add(round6(exactK + tickSizeUsd));
+    } else {
+      boundarySet.add(exactK);
+      boundarySet.add(round6(exactK - tickSizeUsd));
+    }
+  }
+
+  return {
+    S0: round6(S0),
+    side,
+    coverSide,
+    minStrike: round6(minStrike),
+    maxStrike: round6(maxStrike),
+    favPrice,
+    farAdversePrice,
+    unionPrices: [...boundarySet].sort((a, b) => a - b),
+  };
+}
+
+/**
  * Build mandatory 6-scenario grid anchored to exact S0 and exact strike K, including
  * Pin-Risk (exact 1-tick cliff where binary Cover pays $0) and Touch-and-Revert.
  * Supports both `gte` (`>=`, e.g. AVGO) and `gt` (`>`, e.g. "SOL above $K").
+ * Optional `favPriceOverride` and `farAdversePriceOverride` lock multi-strike ladders
+ * onto one shared stress/favorable price grid.
  */
 export function buildScenarioGrid({
   S0,
@@ -216,6 +283,8 @@ export function buildScenarioGrid({
   moveFarPct = 0.15,
   moveFavPct = 0.10,
   comparison = "gte",
+  favPriceOverride = null,
+  farAdversePriceOverride = null,
 }) {
   const coverSide = protectiveCoverSide(side);
   const exactStrike = round6(strike);
@@ -251,14 +320,18 @@ export function buildScenarioGrid({
   }
 
   const favPrice =
-    side === "SHORT"
-      ? round6(roundTick(Math.min(S0 * (1 - moveFavPct), exactStrike - tickSizeUsd * 10), tickSizeUsd))
-      : round6(roundTick(Math.max(S0 * (1 + moveFavPct), exactStrike + tickSizeUsd * 10), tickSizeUsd));
+    favPriceOverride != null && Number.isFinite(favPriceOverride)
+      ? round6(favPriceOverride)
+      : side === "SHORT"
+        ? round6(roundTick(Math.min(S0 * (1 - moveFavPct), exactStrike - tickSizeUsd * 10), tickSizeUsd))
+        : round6(roundTick(Math.max(S0 * (1 + moveFavPct), exactStrike + tickSizeUsd * 10), tickSizeUsd));
 
   const farAdversePrice =
-    side === "SHORT"
-      ? round6(roundTick(Math.max(S0 * (1 + moveFarPct), exactStrike * 1.08), tickSizeUsd))
-      : round6(roundTick(Math.min(S0 * (1 - moveFarPct), exactStrike * 0.92), tickSizeUsd));
+    farAdversePriceOverride != null && Number.isFinite(farAdversePriceOverride)
+      ? round6(farAdversePriceOverride)
+      : side === "SHORT"
+        ? round6(roundTick(Math.max(S0 * (1 + moveFarPct), exactStrike * 1.08), tickSizeUsd))
+        : round6(roundTick(Math.min(S0 * (1 - moveFarPct), exactStrike * 0.92), tickSizeUsd));
 
   const fmtPct = (p) => {
     const pct = ((p / S0) - 1) * 100;
@@ -328,6 +401,7 @@ export function evaluateStrategy({
   coverQuote = null,
   coverSide,
   scenarios,
+  extraCheckPrices = null,
   comparison = "gte",
   fundingAssumptionUsd = 0,
   useConservativeMinOutput = true,
@@ -343,8 +417,7 @@ export function evaluateStrategy({
   const conservativeShares = coverQuote ? (useConservativeMinOutput ? coverQuote.minOutputUi : coverQuote.outUi) : 0;
   const expectedShares = coverQuote ? coverQuote.outUi : 0;
 
-  const rows = scenarios.map((sc) => {
-    const ST = sc.price;
+  const calcAtPrice = (ST) => {
     const perpOpenPnlUsd = sign * remainingQty * (ST - S0);
     const perpNetUsd = trimRealizedPnlUsd + perpOpenPnlUsd - trimFeeUsd - fundingAssumptionUsd;
     const coverTriggers = doesCoverTrigger({ ST, strike, coverSide, comparison });
@@ -352,22 +425,39 @@ export function evaluateStrategy({
     const coverNetMusdc = coverPayoutMusdc - premiumMusdc;
     const combinedPnl = perpNetUsd + coverNetMusdc;
     return {
-      id: sc.id,
-      label: sc.label,
-      kind: sc.kind,
-      price: ST,
-      intradayTouchPrice: sc.intradayTouchPrice ?? null,
       coverTriggers,
       perpNetUsd: round6(perpNetUsd),
       coverPayoutMusdc: round6(coverPayoutMusdc),
       coverNetMusdc: round6(coverNetMusdc),
       combinedPnl: round6(combinedPnl),
     };
+  };
+
+  const rows = scenarios.map((sc) => {
+    const ST = sc.price;
+    const calc = calcAtPrice(ST);
+    return {
+      id: sc.id,
+      label: sc.label,
+      kind: sc.kind,
+      price: ST,
+      intradayTouchPrice: sc.intradayTouchPrice ?? null,
+      ...calc,
+    };
   });
 
   let worstRow = rows[0];
   for (const r of rows) {
     if (r.combinedPnl < worstRow.combinedPnl) worstRow = r;
+  }
+  if (Array.isArray(extraCheckPrices)) {
+    for (const p of extraCheckPrices) {
+      if (!Number.isFinite(p)) continue;
+      const calc = calcAtPrice(p);
+      if (calc.combinedPnl < worstRow.combinedPnl - 1e-9) {
+        worstRow = { id: `ladder_grid_${p.toFixed(2)}`, price: p, combinedPnl: calc.combinedPnl };
+      }
+    }
   }
   const favRow = rows.find((r) => r.id === "favorable") || rows[0];
   const pinRow = rows.find((r) => r.id === "pin_risk") || rows[0];
@@ -471,6 +561,8 @@ export function evaluateDecision({
   unitCluster = "devnet",
   curveSizesUsdc = null,
   settlementDisclosure = null,
+  sharedBounds = null,
+  precomputedTrimMap = null,
 }) {
   if (!Number.isFinite(strike) || strike <= 0) {
     throw new Error(`Invalid strike: ${strike}`);
@@ -515,6 +607,22 @@ export function evaluateDecision({
     };
   }
 
+  if (trader?.positionState === "SUBACCOUNT_NOT_FOUND") {
+    return {
+      status: "SUBACCOUNT_NOT_FOUND",
+      verdict: "NO_RECOMMENDATION",
+      reason: `Subaccount #${trader.subaccountIndex} does not exist on this Phoenix wallet snapshot. Recommendations stopped.`,
+      symbol,
+      S0,
+      S0Source,
+      strike,
+      comparison,
+      orderbookSlot: orderbook?.slot ?? null,
+      traderSlot: trader?.slot ?? null,
+      trader,
+    };
+  }
+
   const qtyBase = trader?.qtyBase ?? trader?.qtyAvgo ?? 0;
   if (!trader || trader.side === "FLAT" || !qtyBase || qtyBase <= 0) {
     return {
@@ -540,9 +648,20 @@ export function evaluateDecision({
   const coverSide = protectiveCoverSide(side);
   const direction = coverSwapDirection(coverSide);
 
-  const scenarios = buildScenarioGrid({ S0, strike, side, tickSizeUsd, comparison });
+  const scenarios = buildScenarioGrid({
+    S0,
+    strike,
+    side,
+    tickSizeUsd,
+    comparison,
+    favPriceOverride: sharedBounds?.favPrice ?? null,
+    farAdversePriceOverride: sharedBounds?.farAdversePrice ?? null,
+  });
+  const extraCheckPrices = sharedBounds?.unionPrices || null;
   const pmState = pmMarket ? marketState(pmMarket, nowTs) : null;
   const pmTradable = Boolean(pmState && !pmState.resolved && !pmState.expired && pmState.lEff > 0);
+  const zeroTrimResult =
+    precomputedTrimMap?.get(0) || walkOrderbookTrim({ side, trimQty: 0, bids, asks, takerFeeRate, S0 });
 
   // 1. HOLD
   const holdEval = evaluateStrategy({
@@ -552,10 +671,11 @@ export function evaluateDecision({
     qtyAvgo: qtyBase,
     S0,
     strike,
-    trimResult: walkOrderbookTrim({ side, trimQty: 0, bids, asks, takerFeeRate, S0 }),
+    trimResult: zeroTrimResult,
     coverQuote: null,
     coverSide,
     scenarios,
+    extraCheckPrices,
     comparison,
     fundingAssumptionUsd,
   });
@@ -566,12 +686,15 @@ export function evaluateDecision({
     ? null
     : `Worst-case loss $${holdEval.worstCaseLossUsd.toFixed(4)} at ${holdEval.worstScenarioId} ($${holdEval.worstScenarioPrice.toFixed(2)}) exceeds max loss $${maxAcceptableLossUsd.toFixed(4)}.`;
 
-  // 2. BEST PURE TRIM (discrete real lots)
+  // 2. BEST PURE TRIM (discrete real lots — reuses precomputed L2 sweep when in ladder mode)
   const bookSideLevels = side === "LONG" ? bids : asks;
   const trimLotsGrid = buildDiscreteTrimLots(totalLots, baseLotsDiv, bookSideLevels);
+  const getTrimResult = (lots) => {
+    if (precomputedTrimMap?.has(lots)) return precomputedTrimMap.get(lots);
+    return walkOrderbookTrim({ side, trimQty: lots / baseLotsDiv, bids, asks, takerFeeRate, S0 });
+  };
   const trimEvals = trimLotsGrid.map((lots) => {
-    const trimQty = lots / baseLotsDiv;
-    const tr = walkOrderbookTrim({ side, trimQty, bids, asks, takerFeeRate, S0 });
+    const tr = getTrimResult(lots);
     const ev = evaluateStrategy({
       name: `Trim ${lots} lots (${(tr.filledQty / qtyBase * 100).toFixed(0)}%)`,
       kind: "TRIM",
@@ -583,6 +706,7 @@ export function evaluateDecision({
       coverQuote: null,
       coverSide,
       scenarios,
+      extraCheckPrices,
       comparison,
       fundingAssumptionUsd,
     });
@@ -647,10 +771,11 @@ export function evaluateDecision({
           qtyAvgo: qtyBase,
           S0,
           strike,
-          trimResult: walkOrderbookTrim({ side, trimQty: 0, bids, asks, takerFeeRate, S0 }),
+          trimResult: zeroTrimResult,
           coverQuote: q,
           coverSide,
           scenarios,
+          extraCheckPrices,
           comparison,
           fundingAssumptionUsd,
         });
@@ -696,7 +821,7 @@ export function evaluateDecision({
 
     const eligibleBlends = [];
     for (const lots of sampledTrimLots) {
-      const tr = walkOrderbookTrim({ side, trimQty: lots / baseLotsDiv, bids, asks, takerFeeRate, S0 });
+      const tr = getTrimResult(lots);
       for (const q of sampledQuotes) {
         blendTestedCount++;
         const ev = evaluateStrategy({
@@ -710,6 +835,7 @@ export function evaluateDecision({
           coverQuote: q,
           coverSide,
           scenarios,
+          extraCheckPrices,
           comparison,
           fundingAssumptionUsd,
         });
@@ -891,6 +1017,49 @@ export function evaluateLadderDecision({
     throw new Error("evaluateLadderDecision requires at least 1 ladder market");
   }
 
+  const bids = orderbook?.bids || [];
+  const asks = orderbook?.asks || [];
+  const topBid = bids[0]?.[0] ?? null;
+  const topAsk = asks[0]?.[0] ?? null;
+  const midPrice = topBid != null && topAsk != null ? round6((topBid + topAsk) / 2) : null;
+  const S0Pre = trader?.activePosition?.derivedMarkUsd ?? midPrice;
+  const hasActivePos =
+    trader &&
+    trader.positionState !== "SUBACCOUNT_NOT_FOUND" &&
+    trader.side !== "FLAT" &&
+    (trader.qtyBase ?? trader.qtyAvgo ?? 0) > 0 &&
+    S0Pre != null &&
+    Number.isFinite(S0Pre) &&
+    S0Pre > 0;
+
+  let sharedBounds = null;
+  let precomputedTrimMap = null;
+  if (hasActivePos) {
+    const strikes = ladderMarkets.map((m) => m.strikeUsd);
+    const comp = ladderMarkets[0]?.comparison || "gt";
+    sharedBounds = buildSharedLadderBounds({
+      S0: S0Pre,
+      strikes,
+      side: trader.side,
+      tickSizeUsd,
+      comparison: comp,
+    });
+    const baseLotsDecimals = trader.baseLotsDecimals ?? 2;
+    const baseLotsDiv = 10 ** baseLotsDecimals;
+    const totalLots = Math.abs(trader.basePositionLots);
+    const takerFeeRate = trader.baseTakerFee ?? 0.00035;
+    const bookSideLevels = trader.side === "LONG" ? bids : asks;
+    const lotsGrid = buildDiscreteTrimLots(totalLots, baseLotsDiv, bookSideLevels);
+    precomputedTrimMap = new Map();
+    precomputedTrimMap.set(0, walkOrderbookTrim({ side: trader.side, trimQty: 0, bids, asks, takerFeeRate, S0: S0Pre }));
+    for (const lots of lotsGrid) {
+      precomputedTrimMap.set(
+        lots,
+        walkOrderbookTrim({ side: trader.side, trimQty: lots / baseLotsDiv, bids, asks, takerFeeRate, S0: S0Pre }),
+      );
+    }
+  }
+
   const evals = ladderMarkets.map((mkt) => {
     const dec = evaluateDecision({
       trader,
@@ -906,20 +1075,32 @@ export function evaluateLadderDecision({
       tickSizeUsd,
       unitCluster: "mainnet-beta",
       curveSizesUsdc: [0.25, 1, 5],
+      sharedBounds,
+      precomputedTrimMap,
       settlementDisclosure:
         `${mkt.settlementNote || "Settled off-chain by PREDICT authority; no on-chain oracle integrated."} Binary Cover does NOT prevent Phoenix margin liquidation.`,
     });
-    return { mkt, dec };
+    const pmSt = mkt._state ? marketState(mkt._state, nowTs) : null;
+    const isTradable = Boolean(mkt.tradable && pmSt && !pmSt.resolved && !pmSt.expired && pmSt.lEff > 0);
+    return { mkt, dec, isTradable };
   });
 
-  // If trader is FLAT or missing market data, pick ATM / preferred pool and return cleanly
+  // If trader is FLAT, subaccount missing, or missing market data, pick tradable ATM / preferred pool and return cleanly
   if (evals[0].dec.status !== "OK") {
-    const fallback = (preferredMarketPda && evals.find((e) => e.mkt.marketPda === preferredMarketPda)) || evals[Math.floor(evals.length / 2)];
+    const tradableFallback = evals.filter((e) => e.isTradable);
+    const fallbackPool = tradableFallback.length ? tradableFallback : evals;
+    const fallback =
+      (preferredMarketPda && evals.find((e) => e.mkt.marketPda === preferredMarketPda)) ||
+      fallbackPool[Math.floor(fallbackPool.length / 2)];
     return {
       selectedMarket: fallback.mkt,
+      autoBestMarketPda: null,
       decision: {
         ...fallback.dec,
-        ladderComparison: evals.map(({ mkt }) => ({
+        ladderMode: true,
+        autoBestStrikeUsd: null,
+        sharedLadderBounds: null,
+        ladderComparison: evals.map(({ mkt, isTradable }) => ({
           key: mkt.key,
           marketPda: mkt.marketPda,
           name: mkt.name,
@@ -929,67 +1110,84 @@ export function evaluateLadderDecision({
           spotPriceNo: mkt.spotPriceNo,
           lEffUi: mkt.lEffUi,
           vaultUsdcUi: mkt.vaultUsdcUi ?? null,
-          tradable: mkt.tradable,
+          tradable: isTradable,
           selected: mkt.marketPda === fallback.mkt.marketPda,
+          autoBest: false,
           status: fallback.dec.status,
           verdict: fallback.dec.verdict,
-          reason: "Wallet has 0 open SOL position; ladder evaluation stopped.",
+          reason: fallback.dec.reason || "No active SOL position; ladder evaluation stopped.",
         })),
       },
     };
   }
 
   const S0 = evals[0].dec.baseline.S0;
-  // Rank strikes:
-  // 1) Eligible strategy exists (recommendedStrategy != null)
-  // 2) Higher favorablePnl on recommendedStrategy (or best available cover/blend when Cover/Blend wins)
-  // 3) Higher remainingExposureRatio
-  // 4) Lower immediateCostUsd
-  // 5) Closest strike to S0
-  const ranked = [...evals].sort((a, b) => {
+  const isHedgeVerdict = (v) => v === "COVER" || v === "TRIM_AND_COVER_BLEND";
+
+  // Filter strictly to tradable pools where a binary hedge (COVER or TRIM_AND_COVER_BLEND) actually wins
+  const hedgeWinners = evals.filter((e) => e.isTradable && isHedgeVerdict(e.dec.verdict) && e.dec.recommendedStrategy);
+  hedgeWinners.sort((a, b) => {
     const aRec = a.dec.recommendedStrategy;
     const bRec = b.dec.recommendedStrategy;
-    if (Boolean(aRec) !== Boolean(bRec)) return aRec ? -1 : 1;
-    if (aRec && bRec) {
-      if (Math.abs(bRec.favorablePnl - aRec.favorablePnl) > 1e-6) return bRec.favorablePnl - aRec.favorablePnl;
-      if (Math.abs(bRec.remainingExposureRatio - aRec.remainingExposureRatio) > 1e-6) {
-        return bRec.remainingExposureRatio - aRec.remainingExposureRatio;
-      }
-      if (Math.abs(aRec.immediateCostUsd - bRec.immediateCostUsd) > 1e-6) {
-        return aRec.immediateCostUsd - bRec.immediateCostUsd;
-      }
+    if (Math.abs(bRec.favorablePnl - aRec.favorablePnl) > 1e-6) return bRec.favorablePnl - aRec.favorablePnl;
+    if (Math.abs(bRec.remainingExposureRatio - aRec.remainingExposureRatio) > 1e-6) {
+      return bRec.remainingExposureRatio - aRec.remainingExposureRatio;
     }
-    // Compare best cover worstCaseLoss when neither has a recommendedStrategy
-    const aWorst = a.dec.strategies.cover?.worstCaseLossUsd ?? Infinity;
-    const bWorst = b.dec.strategies.cover?.worstCaseLossUsd ?? Infinity;
-    if (Math.abs(aWorst - bWorst) > 1e-6) return aWorst - bWorst;
+    if (Math.abs(aRec.immediateCostUsd - bRec.immediateCostUsd) > 1e-6) {
+      return aRec.immediateCostUsd - bRec.immediateCostUsd;
+    }
+    if (Math.abs(aRec.worstCaseLossUsd - bRec.worstCaseLossUsd) > 1e-6) {
+      return aRec.worstCaseLossUsd - bRec.worstCaseLossUsd;
+    }
     return Math.abs(a.mkt.strikeUsd - S0) - Math.abs(b.mkt.strikeUsd - S0);
   });
 
-  const autoBest = ranked[0];
-  const chosen = (preferredMarketPda && evals.find((e) => e.mkt.marketPda === preferredMarketPda)) || autoBest;
-  const bestRec = autoBest.dec.recommendedStrategy;
+  const autoBest = hedgeWinners[0] || null;
+  const tradableByAtm = [...evals.filter((e) => e.isTradable)].sort(
+    (a, b) => Math.abs(a.mkt.strikeUsd - S0) - Math.abs(b.mkt.strikeUsd - S0),
+  );
+  const defaultInspect = autoBest || tradableByAtm[0] || evals[0];
+  const chosen = (preferredMarketPda && evals.find((e) => e.mkt.marketPda === preferredMarketPda)) || defaultInspect;
+  const bestRec = autoBest?.dec?.recommendedStrategy || null;
 
-  const ladderComparison = evals.map(({ mkt, dec }) => {
+  const ladderComparison = evals.map(({ mkt, dec, isTradable }) => {
     const isChosen = mkt.marketPda === chosen.mkt.marketPda;
-    const isAutoBest = mkt.marketPda === autoBest.mkt.marketPda;
+    const isAutoBest = Boolean(autoBest && mkt.marketPda === autoBest.mkt.marketPda);
     const rec = dec.recommendedStrategy;
     const cov = dec.strategies.cover;
     const bld = dec.strategies.blend;
 
     let reason;
-    if (!mkt.tradable) {
-      reason = `Rejected: Pool not tradable (${mkt.liveStatus}).`;
+    if (!isTradable) {
+      reason = `Rejected: Pool not tradable (${mkt.liveStatus || "CLOSED"}).`;
     } else if (isAutoBest && rec) {
-      reason = `Optimal Strike ($${mkt.strikeUsd}): ${dec.verdict} (worst loss $${rec.worstCaseLossUsd.toFixed(4)}, favorable ${rec.favorablePnl >= 0 ? "+" : ""}$${rec.favorablePnl.toFixed(4)}).`;
+      reason = `Optimal Hedge Strike ($${mkt.strikeUsd}): ${dec.verdict} (worst loss $${rec.worstCaseLossUsd.toFixed(4)}, favorable ${rec.favorablePnl >= 0 ? "+" : ""}$${rec.favorablePnl.toFixed(4)}, cost $${rec.immediateCostUsd.toFixed(4)}).`;
     } else if (!cov?.eligible && !bld?.eligible) {
-      reason = `Cover/Blend rejected: ${cov?.blockingReason || "Pool depth or Pin-Risk cliff failed max-loss limit."}`;
-    } else if (rec && bestRec) {
+      if (dec.verdict === "HOLD" || dec.verdict === "TRIM") {
+        reason = `${dec.verdict} passes without binary Cover (Cover/Blend blocked: ${cov?.blockingReason || "failed max-loss limit"}).`;
+      } else {
+        reason = `Cover/Blend rejected: ${cov?.blockingReason || "Pool depth or Pin-Risk cliff failed max-loss limit."}`;
+      }
+    } else if (!isHedgeVerdict(dec.verdict)) {
+      const alt = cov?.eligible ? cov : bld;
+      const diff = rec && alt ? round6(rec.favorablePnl - alt.favorablePnl) : 0;
+      reason = `Hedge eligible, but pure ${dec.verdict} dominates here (${diff > 1e-6 ? `+$${diff.toFixed(4)} higher favorable P&L` : "equal/better exposure & lower cost"}).`;
+    } else if (rec && bestRec && autoBest) {
       const diffFav = round6(bestRec.favorablePnl - rec.favorablePnl);
-      reason =
-        diffFav > 1e-6
-          ? `Ranked lower: Eligible (${dec.verdict}), but $${autoBest.mkt.strikeUsd} strike gives +$${diffFav.toFixed(4)} better favorable P&L.`
-          : `Ranked lower: Eligible (${dec.verdict}), higher immediate cost or further from ATM than $${autoBest.mkt.strikeUsd}.`;
+      const diffExp = round6(bestRec.remainingExposureRatio - rec.remainingExposureRatio);
+      const diffCost = round6(rec.immediateCostUsd - bestRec.immediateCostUsd);
+      const diffWorst = round6(rec.worstCaseLossUsd - bestRec.worstCaseLossUsd);
+      if (diffFav > 1e-6) {
+        reason = `Ranked lower: Eligible (${dec.verdict}), but $${autoBest.mkt.strikeUsd} gives +$${diffFav.toFixed(4)} higher favorable P&L on the same shared grid.`;
+      } else if (diffExp > 1e-6) {
+        reason = `Ranked lower: Tied on favorable P&L, but $${autoBest.mkt.strikeUsd} keeps ${(diffExp * 100).toFixed(1)}% more exposure.`;
+      } else if (diffCost > 1e-6) {
+        reason = `Ranked lower: Tied on favorable P&L & exposure, but $${autoBest.mkt.strikeUsd} costs $${diffCost.toFixed(4)} less upfront.`;
+      } else if (diffWorst > 1e-6) {
+        reason = `Ranked lower: Tied on P&L/exposure/cost, but $${autoBest.mkt.strikeUsd} has $${diffWorst.toFixed(4)} lower worst-case loss.`;
+      } else {
+        reason = `Ranked lower: Tied on strategy metrics; $${autoBest.mkt.strikeUsd} strike is closer to S0 ($${S0.toFixed(2)}).`;
+      }
     } else {
       reason = `No eligible strategy under current limits (closest cover worst loss $${(cov?.worstCaseLossUsd ?? 0).toFixed(4)}).`;
     }
@@ -1005,7 +1203,7 @@ export function evaluateLadderDecision({
       spotPriceNo: mkt.spotPriceNo,
       lEffUi: mkt.lEffUi,
       vaultUsdcUi: mkt.vaultUsdcUi ?? null,
-      tradable: mkt.tradable,
+      tradable: isTradable,
       selected: isChosen,
       autoBest: isAutoBest,
       verdict: dec.verdict,
@@ -1023,11 +1221,12 @@ export function evaluateLadderDecision({
 
   return {
     selectedMarket: chosen.mkt,
-    autoBestMarketPda: autoBest.mkt.marketPda,
+    autoBestMarketPda: autoBest ? autoBest.mkt.marketPda : null,
     decision: {
       ...chosen.dec,
       ladderMode: true,
-      autoBestStrikeUsd: autoBest.mkt.strikeUsd,
+      autoBestStrikeUsd: autoBest ? autoBest.mkt.strikeUsd : null,
+      sharedLadderBounds: sharedBounds,
       ladderComparison,
     },
   };

@@ -303,7 +303,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         </div>
         <div class="field" style="width:120px;">
           <label>Min Exposure (%)</label>
-          <input id="inMinExp" type="number" step="5" min="0" max="100" value="60" />
+          <input id="inMinExp" type="number" step="0.5" min="0" max="100" value="60" />
         </div>
         <div class="field" style="width:105px;">
           <label>Slippage (bps)</label>
@@ -344,7 +344,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     <section class="card" id="ladderSection" style="display:none;border-color:rgba(16,185,129,0.4);">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
         <h2 style="margin:0;">1B. Live Solana Mainnet 5-Strike SOL Ladder (<span class="mono">EPjFWdd5… USDC</span> · Dec 15 20:00 UTC)</h2>
-        <span class="badge pass">OPTIMAL STRIKE AUTO-SELECTED</span>
+        <span class="badge pass" id="ladderHeaderBadge">OPTIMAL STRIKE AUTO-SELECTED</span>
       </div>
       <div class="xs muted" style="margin-bottom:10px;">
         All 5 official PREDICT Mainnet pools batch-read via <span class="mono">getMultipleAccounts</span>. ClearLine picks the single best strike under your risk limits and shows exactly why the other 4 pools were rejected or ranked lower (live Mainnet vault depth impact vs Pin-Risk Cliff).
@@ -441,10 +441,11 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               <div class="v" id="mnWalletSol">—</div>
             </div>
             <div class="kpi">
-              <div class="k">Mainnet USDC</div>
+              <div class="k">Spendable USDC (ATA)</div>
               <div class="v" id="mnWalletUsdc">—</div>
             </div>
           </div>
+          <div id="mnBalanceNote" style="margin-bottom:8px;"></div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
             <button class="btn primary" id="btnConnectWallet" type="button">Connect Phantom / Solflare (Mainnet)</button>
             <button class="btn ghost" id="btnRefreshMnBal" type="button" style="display:none;">Refresh Mainnet Balances</button>
@@ -475,6 +476,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           </div>
         </div>
 
+        <div id="execSyncBanner"></div>
+
         <div class="form-row">
           <div class="field" style="flex:1;min-width:170px;">
             <label id="execMarketLabel">Execution Market</label>
@@ -487,9 +490,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
               <option value="usdcToNo">Buy NO</option>
             </select>
           </div>
-          <div class="field" style="width:100px;">
+          <div class="field" style="width:108px;">
             <label id="execSpendLabel">Spend (USDC)</label>
-            <input id="execSpend" type="number" step="0.25" min="0.01" max="200" value="0.5" />
+            <input id="execSpend" type="number" step="0.01" min="0.01" max="200" value="0.5" />
           </div>
           <div class="field" style="width:92px;">
             <label>Slip (bps)</label>
@@ -516,14 +519,20 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     const MANIFEST = ${safeManifest};
 
     const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    const B58_MAP = (() => {
+      const m = new Int16Array(128).fill(-1);
+      for (let i = 0; i < B58.length; i++) m[B58.charCodeAt(i)] = i;
+      return m;
+    })();
     const B58_PK_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
     const PM_AMM_ID = MANIFEST.programId;
+    const SYSTEM_PROG_ID = "11111111111111111111111111111111";
+    const TOKEN_PROG_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    const ATA_PROG_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+    const COMPUTE_PROG_ID = "ComputeBudget111111111111111111111111111111";
+    const PROTOCOL_DAO_ID = "4qXyczAr5DuBVaHUwmZT5Xt6hgQ6RwqBYcFGtrv8QEph";
     const SWAP_DISC = [248, 198, 158, 145, 225, 117, 135, 200];
-    const ALLOW_PROGS = new Set([
-      "ComputeBudget111111111111111111111111111111",
-      "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-      PM_AMM_ID,
-    ]);
+    const ALLOW_PROGS = new Set([COMPUTE_PROG_ID, ATA_PROG_ID, PM_AMM_ID]);
 
     function encodeBase58(bytes) {
       let zeros = 0;
@@ -542,6 +551,35 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       let out = "1".repeat(zeros);
       for (let i = digits.length - 1; i >= 0; i--) out += B58[digits[i]];
       return out;
+    }
+
+    function decodeBase58(str) {
+      if (typeof str !== "string" || !str.length) throw new Error("Invalid base58");
+      let zeros = 0;
+      while (zeros < str.length && str[zeros] === "1") zeros++;
+      const bytes = [0];
+      for (let i = zeros; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        const val = c < 128 ? B58_MAP[c] : -1;
+        if (val < 0) throw new Error("Invalid base58 char");
+        let carry = val;
+        for (let j = 0; j < bytes.length; j++) {
+          carry += bytes[j] * 58;
+          bytes[j] = carry & 0xff;
+          carry >>= 8;
+        }
+        while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
+      }
+      const out = new Uint8Array(zeros + bytes.length);
+      for (let i = 0; i < bytes.length; i++) out[zeros + i] = bytes[bytes.length - 1 - i];
+      if (out.length === 33 && out[0] === 0 && zeros === 0) return out.subarray(1);
+      return out;
+    }
+
+    function bytesEqual(a, b) {
+      if (!a || !b || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
     }
 
     function b64ToBytes(b64) {
@@ -579,14 +617,17 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         .replace(/'/g, "&#39;");
     }
 
-    // Local raw-byte Solana Legacy Message verifier (shared by Mainnet Wallet Standard & Devnet Burner)
+    // Local raw-byte Solana Legacy Message verifier (12-account swap + bounded ixs + ATA checks)
     function verifySwapMessageLocal(messageBytes, expected) {
+      if (!(messageBytes instanceof Uint8Array) || messageBytes.length < 36) throw new Error("Transaction message too short");
       let pos = 0;
       const reqSigs = messageBytes[pos++];
+      if ((reqSigs & 0x80) !== 0) throw new Error("Versioned v0 transactions not supported");
       pos += 2;
       if (reqSigs !== 1) throw new Error("Expected 1 signer");
       let nKeys;
       [nKeys, pos] = readCompactU16(messageBytes, pos);
+      if (pos + nKeys * 32 + 32 > messageBytes.length) throw new Error("Truncated account keys or blockhash");
       const keys = [];
       for (let i = 0; i < nKeys; i++) {
         keys.push(encodeBase58(messageBytes.subarray(pos, pos + 32)));
@@ -596,25 +637,37 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       pos += 32; // blockhash
       let nIxs;
       [nIxs, pos] = readCompactU16(messageBytes, pos);
+      if (nIxs < 1 || nIxs > 7) throw new Error("Unexpected instruction count: " + nIxs);
       let found = null;
       let swapCount = 0;
+      let cbCount = 0;
+      let ataCount = 0;
       for (let i = 0; i < nIxs; i++) {
-        const prog = keys[messageBytes[pos++]];
+        const progIdx = messageBytes[pos++];
+        if (progIdx >= keys.length) throw new Error("Program index out of bounds");
+        const prog = keys[progIdx];
         if (!ALLOW_PROGS.has(prog)) throw new Error("Blocked non-allowlisted program: " + prog);
         let aLen, dLen;
         [aLen, pos] = readCompactU16(messageBytes, pos);
+        if (pos + aLen > messageBytes.length) throw new Error("Truncated ix accounts");
         const aIdx = Array.from(messageBytes.subarray(pos, pos + aLen));
+        for (const idx of aIdx) if (idx >= keys.length) throw new Error("Account index out of bounds");
         pos += aLen;
         [dLen, pos] = readCompactU16(messageBytes, pos);
+        if (pos + dLen > messageBytes.length) throw new Error("Truncated ix data");
         const data = messageBytes.subarray(pos, pos + dLen);
         pos += dLen;
-        if (prog === "ComputeBudget111111111111111111111111111111") {
-          if (data.length !== 5 || data[0] !== 2) throw new Error("Unexpected ComputeBudget ix");
+        if (prog === COMPUTE_PROG_ID) {
+          cbCount++;
+          if (cbCount > 1 || aIdx.length !== 0 || data.length !== 5 || data[0] !== 2) throw new Error("Unexpected ComputeBudget ix");
           const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
           const units = dv.getUint32(1, true);
           if (units === 0 || units > 1400000) throw new Error("ComputeBudget units out of range");
-        } else if (prog === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL") {
-          if (data.length !== 1 || data[0] !== 1 || aIdx.length < 4 || aIdx[0] !== 0) throw new Error("Unexpected ATA instruction");
+        } else if (prog === ATA_PROG_ID) {
+          ataCount++;
+          if (ataCount > 5 || data.length !== 1 || data[0] !== 1 || aIdx.length !== 6 || aIdx[0] !== 0) throw new Error("Unexpected ATA instruction");
+          if (keys[aIdx[4]] !== SYSTEM_PROG_ID || keys[aIdx[5]] !== TOKEN_PROG_ID) throw new Error("Invalid ATA System/Token program");
+          const ataAddr = keys[aIdx[1]];
           const ataOwner = keys[aIdx[2]];
           const ataMint = keys[aIdx[3]];
           if (expected.allowedAtaOwners && !expected.allowedAtaOwners.includes(ataOwner)) {
@@ -623,25 +676,134 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           if (expected.allowedAtaMints && !expected.allowedAtaMints.includes(ataMint)) {
             throw new Error("Blocked ATA creation for unexpected mint: " + ataMint);
           }
+          if (expected.allowedAtaAddresses && !expected.allowedAtaAddresses.includes(ataAddr)) {
+            throw new Error("Blocked non-expected ATA address: " + ataAddr);
+          }
         } else if (prog === PM_AMM_ID) {
           swapCount++;
           if (swapCount > 1) throw new Error("Multiple pm-AMM instructions blocked");
-          if (data.length !== 25 || aIdx[0] !== 0) throw new Error("Invalid pm-AMM ix shape");
+          if (data.length !== 25 || aIdx.length !== 12 || aIdx[0] !== 0) throw new Error("Invalid pm-AMM ix shape");
           for (let k = 0; k < 8; k++) if (data[k] !== SWAP_DISC[k]) throw new Error("Not pm-AMM swap disc");
           const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+          const dirByte = data[8];
+          if (dirByte !== 0 && dirByte !== 1) throw new Error("Disallowed swap direction byte");
           const amt = BigInt(dv.getUint32(9, true)) | (BigInt(dv.getUint32(13, true)) << 32n);
           const minO = BigInt(dv.getUint32(17, true)) | (BigInt(dv.getUint32(21, true)) << 32n);
-          found = { market: keys[aIdx[1]], collateralMint: keys[aIdx[2]], dirByte: data[8], amountInRaw: amt.toString(), minOutputRaw: minO.toString() };
+          if (amt < 10000n || amt > 200000000n) throw new Error("Swap amount out of bounds");
+          const accts = {
+            signer: keys[aIdx[0]],
+            market: keys[aIdx[1]],
+            collateralMint: keys[aIdx[2]],
+            yesMint: keys[aIdx[3]],
+            noMint: keys[aIdx[4]],
+            vault: keys[aIdx[5]],
+            userCollateral: keys[aIdx[6]],
+            userYes: keys[aIdx[7]],
+            userNo: keys[aIdx[8]],
+            daoUsdc: keys[aIdx[9]],
+            creatorUsdc: keys[aIdx[10]],
+            tokenProgram: keys[aIdx[11]],
+          };
+          if (accts.tokenProgram !== TOKEN_PROG_ID) throw new Error("Invalid swap tokenProgram");
+          found = { market: accts.market, collateralMint: accts.collateralMint, dirByte, amountInRaw: amt.toString(), minOutputRaw: minO.toString(), accounts: accts };
         }
       }
+      if (pos !== messageBytes.length) throw new Error("Trailing unexpected bytes in tx message");
       if (!found || swapCount !== 1) throw new Error("Expected exactly 1 GV1FMGHR::swap instruction");
       if (found.market !== expected.market) throw new Error("Market PDA mismatch vs local selection");
       if (found.collateralMint !== expected.collateralMint) throw new Error("Collateral mint mismatch");
+      if (expected.yesMint && found.accounts.yesMint !== expected.yesMint) throw new Error("YES mint mismatch in swap ix");
+      if (expected.noMint && found.accounts.noMint !== expected.noMint) throw new Error("NO mint mismatch in swap ix");
+      if (expected.vault && found.accounts.vault !== expected.vault) throw new Error("Vault account mismatch in swap ix");
+      if (expected.expectedAccounts) {
+        const ea = expected.expectedAccounts;
+        if (ea.userCollateral && found.accounts.userCollateral !== ea.userCollateral) throw new Error("userCollateral ATA mismatch");
+        if (ea.userYes && found.accounts.userYes !== ea.userYes) throw new Error("userYes ATA mismatch");
+        if (ea.userNo && found.accounts.userNo !== ea.userNo) throw new Error("userNo ATA mismatch");
+        if (ea.daoUsdc && found.accounts.daoUsdc !== ea.daoUsdc) throw new Error("daoUsdc ATA mismatch");
+        const expCreator = ea.creatorUsdc || PM_AMM_ID;
+        if (found.accounts.creatorUsdc !== expCreator) throw new Error("creatorUsdc account mismatch");
+      }
       if (found.dirByte !== expected.dirByte) throw new Error("Direction mismatch vs local selection");
       if (found.amountInRaw !== String(expected.amountInRaw)) throw new Error("amountInRaw mismatch vs local input");
-      if (expected.mode === "normal" && BigInt(found.minOutputRaw) <= 0n) throw new Error("minOutputRaw must be positive");
+      if (BigInt(found.minOutputRaw) <= 0n) throw new Error("minOutputRaw must be positive");
       if (found.minOutputRaw !== String(expected.minOutputRaw)) throw new Error("minOutputRaw mismatch");
       return found;
+    }
+
+    // Post-sign verification: ensures wallet returned an exact valid signature over the EXACT approved messageBytes
+    async function verifySignedWireLocal(wireBytes, expectedMsgBytes, expectedSignerPubkey) {
+      if (!(wireBytes instanceof Uint8Array) || wireBytes.length < 1 + 64 + 36) {
+        throw new Error("Signed wire transaction is malformed or truncated");
+      }
+      const [sigCount, posAfter] = readCompactU16(wireBytes, 0);
+      if (sigCount !== 1) throw new Error("Expected 1 signature on signed wire tx, got " + sigCount);
+      const sigBytes = wireBytes.subarray(posAfter, posAfter + 64);
+      const signedMsg = wireBytes.subarray(posAfter + 64);
+      if (!sigBytes.some((b) => b !== 0)) throw new Error("Wallet returned an empty (all-zero) signature");
+      if (!bytesEqual(signedMsg, expectedMsgBytes)) {
+        throw new Error("BLOCKED: Wallet altered transaction message bytes during signing!");
+      }
+      if (crypto?.subtle?.importKey && crypto?.subtle?.verify) {
+        const pubBytes = decodeBase58(expectedSignerPubkey);
+        if (pubBytes.length !== 32) throw new Error("Invalid 32-byte signer public key");
+        const pubKey = await crypto.subtle.importKey("raw", pubBytes, { name: "Ed25519" }, false, ["verify"]);
+        const valid = await crypto.subtle.verify("Ed25519", pubKey, sigBytes, signedMsg);
+        if (!valid) throw new Error("BLOCKED: Cryptographic Ed25519 signature verification failed!");
+      }
+      return true;
+    }
+
+    // Legacy Transaction-compatible shim for injected Phantom/Solflare fallback (NO .version property!)
+    function buildLegacyTxShim(msgBytes, signerPubkeyStr, blockhashStr) {
+      const pkBytes = decodeBase58(signerPubkeyStr);
+      const feePayerObj = {
+        toBase58: () => signerPubkeyStr,
+        toString: () => signerPubkeyStr,
+        toBytes: () => new Uint8Array(pkBytes),
+        toBuffer: () => new Uint8Array(pkBytes),
+        equals: (other) => {
+          const s = typeof other?.toBase58 === "function" ? other.toBase58() : String(other || "");
+          return s === signerPubkeyStr;
+        },
+      };
+      const tx = {
+        feePayer: feePayerObj,
+        recentBlockhash: blockhashStr,
+        signatures: [{ publicKey: feePayerObj, signature: null }],
+        serializeMessage() {
+          return new Uint8Array(msgBytes);
+        },
+        compileMessage() {
+          return { serialize: () => new Uint8Array(msgBytes) };
+        },
+        addSignature(pubkey, sig) {
+          const sigArr = new Uint8Array(sig);
+          if (sigArr.length !== 64) throw new Error("Invalid 64-byte signature");
+          const pkStr = typeof pubkey?.toBase58 === "function" ? pubkey.toBase58() : String(pubkey || "");
+          if (pkStr && pkStr !== signerPubkeyStr) throw new Error("Unexpected signer pubkey in addSignature");
+          tx.signatures[0].signature = sigArr;
+        },
+        serialize(cfg = {}) {
+          const s0 = tx.signatures?.[0];
+          const rawSig = s0 instanceof Uint8Array ? s0 : (s0?.signature ? new Uint8Array(s0.signature) : null);
+          if (!rawSig || rawSig.length !== 64) {
+            if (cfg && cfg.requireAllSignatures === false) {
+              const out = new Uint8Array(1 + 64 + msgBytes.length);
+              out[0] = 1;
+              out.set(msgBytes, 65);
+              return out;
+            }
+            throw new Error("Transaction is missing required signature");
+          }
+          const out = new Uint8Array(1 + 64 + msgBytes.length);
+          out[0] = 1;
+          out.set(rawSig, 1);
+          out.set(msgBytes, 65);
+          return out;
+        },
+      };
+      return tx;
     }
 
     const $ = (id) => document.getElementById(id);
@@ -655,8 +817,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     let currentAsset = (INITIAL_PAYLOAD?.asset === "AVGO" || new URLSearchParams(location.search).get("asset")?.toUpperCase() === "AVGO" || ["earnings","practice"].includes(new URLSearchParams(location.search).get("market"))) ? "AVGO" : "SOL";
     let currentData = INITIAL_PAYLOAD?.error ? null : INITIAL_PAYLOAD;
+    let currentFundingUsd = Number(new URLSearchParams(location.search).get("funding") || INITIAL_PAYLOAD?.decision?.constraints?.fundingAssumptionUsd || 0) || 0;
+    let lastEvaluatedQueryString = INITIAL_PAYLOAD?.error ? null : (location.search.replace(/^\\?/, "") || null);
+    let evalRequestSeq = 0;
+    let evalAbortController = null;
+    let execFormVersion = 0;
+    let prepareSeq = 0;
+    let quoteIdCounter = 0;
+    let isExecutingSwap = false;
     let burner = null;
-    let connectedMainnetWallet = null; // { provider, pubkey, name }
+    let connectedMainnetWallet = null; // { kind, wallet?, account?, provider?, pubkey, name, cleanup? }
     let pendingPrepared = null;
 
     function currentCluster() {
@@ -672,6 +842,12 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       }
     }
 
+    function bumpExecForm(reason = null) {
+      execFormVersion++;
+      prepareSeq++;
+      clearPendingQuote(reason);
+    }
+
     function setExportEnabled(enabled) {
       $("btnDownloadJson").disabled = !enabled;
       $("btnCopyUrl").disabled = !enabled;
@@ -679,13 +855,21 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     function renderErrorState(message, meta = {}) {
       currentData = null;
+      lastEvaluatedQueryString = null;
       setExportEnabled(false);
+      bumpExecForm("evaluation error");
       $("positionModeBanner").innerHTML = "";
       $("positionKpis").innerHTML = "";
       $("snapshotMeta").textContent = "";
       $("strategyCards").innerHTML = "";
       $("ladderSection").style.display = "none";
       $("scenariosSection").style.display = "none";
+      $("pinRiskChartWrap").innerHTML = "";
+      $("scenarioTbody").innerHTML = "";
+      $("curveTbody").innerHTML = '<tr><td colspan="7" class="muted">Cleared — fix evaluation error above to load live curve.</td></tr>';
+      $("poolStatsLine").textContent = "";
+      $("execSyncBanner").innerHTML = "";
+      $("earningsClosedBanner").innerHTML = "";
       const retryNote = meta.retryAfterSeconds ? " · Retry after ~" + escHtml(meta.retryAfterSeconds) + "s" : "";
       const ageNote = meta.lastSnapshotAgeSeconds != null ? " · Previous snapshot age: " + escHtml(meta.lastSnapshotAgeSeconds) + "s (cleared to prevent stale export)" : "";
       const statusBadge = meta.status ? '<span class="badge fail">HTTP ' + escHtml(meta.status) + '</span> ' : '<span class="badge fail">ERROR</span> ';
@@ -707,6 +891,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("modeHint").textContent = "Live Phoenix Mainnet SOL Perp × 5 Live PREDICT Mainnet USDC Pools ($50–$70, Dec 15)";
         $("inMarketLabel").textContent = "Mainnet SOL Strike Pool";
         $("stressAssetLabel").textContent = "SOL";
+        $("inStressQty").min = "0.01";
+        $("inStressQty").step = "0.01";
         $("thCoverCol").textContent = "Cover (Perp + USDC)";
         $("thBlendCol").textContent = "Blend (Perp + USDC)";
         $("thSpendCol").textContent = "Spend (USDC)";
@@ -714,7 +900,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("execCardTitle").textContent = "4. Live Solana Mainnet Execution";
         $("execClusterBadge").className = "badge pass";
         $("execClusterBadge").textContent = "REAL MAINNET USDC";
-        $("execSubtitle").innerHTML = 'Connect Phantom/Solflare to sign a real <span class="mono">EPjFWdd5… USDC</span> swap on PREDICT Mainnet (verified locally byte-for-byte before signing), OR run a zero-wallet Mainnet RPC dry-run simulation (<span class="mono">sigVerify=false</span>).';
+        $("execSubtitle").innerHTML = 'Connect Phantom/Solflare to sign a real <span class="mono">EPjFWdd5… USDC</span> swap on PREDICT Mainnet (verified locally byte-for-byte before &amp; after signing), OR run a zero-wallet Mainnet RPC dry-run simulation (<span class="mono">sigVerify=false</span>).';
         $("mainnetWalletPanel").style.display = "block";
         $("devnetBurnerPanel").style.display = "none";
         $("execMarketLabel").textContent = "Mainnet SOL Pool (Dec 15)";
@@ -724,7 +910,10 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
         inMkt.innerHTML = '<option value="auto">Auto Best Strike ($50–$70)</option>' +
           (MAINNET_POOLS || []).map((p) => '<option value="' + escHtml(p.key) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (Dec 15 · ' + escHtml((p.spotPriceYes ?? 0).toFixed(2)) + ' YES)</option>').join("");
-        execMkt.innerHTML = (MAINNET_POOLS || []).map((p) => '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (Dec 15 · ' + escHtml(p.vaultUsdcUi ?? 5) + ' USDC vault)</option>').join("");
+        execMkt.innerHTML = (MAINNET_POOLS || []).map((p) => {
+          const vTxt = p.vaultUsdcUi != null ? (p.vaultUsdcUi + " USDC vault") : "vault n/a";
+          return '<option value="' + escHtml(p.marketPda) + '">SOL &gt; $' + escHtml(p.strikeUsd) + ' (Dec 15 · ' + escHtml(vTxt) + ')</option>';
+        }).join("");
       } else {
         $("btnModeSol").className = "mode-btn";
         $("btnModeAvgo").className = "mode-btn active-dev";
@@ -733,6 +922,8 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("modeHint").textContent = "Live Phoenix Mainnet AVGO Perp × Zero-Wallet Devnet WebCrypto Ed25519 Burner (Earnings + Practice)";
         $("inMarketLabel").textContent = "Quote Pool (Devnet)";
         $("stressAssetLabel").textContent = "AVGO";
+        $("inStressQty").min = "0.001";
+        $("inStressQty").step = "0.01";
         $("thCoverCol").textContent = "Cover (Perp + mUSDC)";
         $("thBlendCol").textContent = "Blend (Perp + mUSDC)";
         $("thSpendCol").textContent = "Spend (mUSDC)";
@@ -740,7 +931,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("execCardTitle").textContent = "4. Live Solana Devnet Burner Execution";
         $("execClusterBadge").className = "badge warn";
         $("execClusterBadge").textContent = "DEVNET mUSDC ONLY";
-        $("execSubtitle").innerHTML = 'Zero wallet extension needed. Browser generates a local WebCrypto <span class="mono">Ed25519</span> Devnet burner, verifies raw <span class="mono">GV1FMGHR::swap</span> bytes locally, and broadcasts directly to Solana Devnet.';
+        $("execSubtitle").innerHTML = 'Zero wallet extension needed. Browser generates a local WebCrypto <span class="mono">Ed25519</span> Devnet burner, verifies raw <span class="mono">GV1FMGHR::swap</span> bytes locally before &amp; after signing, and broadcasts directly to Solana Devnet.';
         $("mainnetWalletPanel").style.display = "none";
         $("devnetBurnerPanel").style.display = "block";
         $("execMarketLabel").textContent = "Execution Market (Devnet)";
@@ -751,6 +942,23 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         inMkt.innerHTML = '<option value="earnings">AVGO Earnings (Dec 9 AMC)</option><option value="practice">AVGO Practice (Open to Dec 20)</option>';
         execMkt.innerHTML = '<option value="practice">AVGO Practice Market (Open past Dec 15)</option><option value="earnings">AVGO Earnings Market (Cutoff Dec 9 AMC)</option>';
       }
+    }
+
+    function normalizeMarketSelectValue(rawMarket, rawStrike, asset) {
+      if (asset === "SOL") {
+        if (rawMarket && rawMarket !== "auto") {
+          const hit = (MAINNET_POOLS || []).find((p) => p.key === rawMarket || p.marketPda === rawMarket);
+          if (hit) return hit.key;
+        }
+        if (rawStrike != null && String(rawStrike).trim() !== "") {
+          const kNum = Number(rawStrike);
+          const hit = (MAINNET_POOLS || []).find((p) => p.strikeUsd === kNum);
+          if (hit) return hit.key;
+        }
+        return "auto";
+      }
+      if (rawMarket === "practice" || rawMarket === "earnings") return rawMarket;
+      return "earnings";
     }
 
     function initPresetWallets() {
@@ -780,18 +988,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       $("inSub").value = sp.get("sub") || "";
       if (data?.decision?.constraints?.maxAcceptableLossUsd != null) {
         $("inMaxLoss").value = data.decision.constraints.maxAcceptableLossUsd;
+      } else if (sp.get("maxLoss")) {
+        $("inMaxLoss").value = sp.get("maxLoss");
       }
       if (data?.decision?.constraints?.minExposureRatio != null) {
-        $("inMinExp").value = Math.round(data.decision.constraints.minExposureRatio * 100);
+        $("inMinExp").value = String(Number((data.decision.constraints.minExposureRatio * 100).toFixed(4)));
+      } else if (sp.get("minExp")) {
+        const me = Number(sp.get("minExp"));
+        if (Number.isFinite(me)) $("inMinExp").value = String(Number((me * 100).toFixed(4)));
       }
       if (data?.decision?.constraints?.slippageBps != null) {
         $("inSlippage").value = data.decision.constraints.slippageBps;
       } else if (sp.get("slippageBps")) {
         $("inSlippage").value = sp.get("slippageBps");
       }
-      if (sp.get("market")) {
-        $("inMarket").value = sp.get("market");
+      if (data?.decision?.constraints?.fundingAssumptionUsd != null) {
+        currentFundingUsd = Number(data.decision.constraints.fundingAssumptionUsd) || 0;
+      } else if (sp.get("funding")) {
+        const f = Number(sp.get("funding"));
+        if (Number.isFinite(f)) currentFundingUsd = f;
       }
+      $("inMarket").value = normalizeMarketSelectValue(sp.get("market"), sp.get("strike"), currentAsset);
       if (sp.get("stressMode") === "1") {
         $("chkStress").checked = true;
         $("stressInputs").style.display = "inline-flex";
@@ -827,7 +1044,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       if (!Number.isFinite(minExpPct) || minExpPct < 0 || minExpPct > 100) {
         throw new Error("Min Exposure (%) must be between 0 and 100.");
       }
-      sp.set("minExp", String(minExpPct / 100));
+      sp.set("minExp", String(Number((minExpPct / 100).toFixed(6))));
 
       const slipRaw = $("inSlippage").value.trim();
       const slipVal = slipRaw === "" ? 100 : Number(slipRaw);
@@ -835,12 +1052,20 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         throw new Error("Slippage (bps) must be an integer between 10 and 2000.");
       }
       sp.set("slippageBps", String(slipVal));
-      sp.set("market", $("inMarket").value);
+
+      const mktVal = normalizeMarketSelectValue($("inMarket").value, null, currentAsset);
+      $("inMarket").value = mktVal;
+      sp.set("market", mktVal);
+
+      if (Number.isFinite(currentFundingUsd) && currentFundingUsd !== 0) {
+        sp.set("funding", String(currentFundingUsd));
+      }
 
       if ($("chkStress").checked) {
+        const minLot = currentAsset === "SOL" ? 0.01 : 0.001;
         const sq = Number($("inStressQty").value);
-        if (!Number.isFinite(sq) || sq < 0.001 || sq > 500) {
-          throw new Error("Stress Test Qty must be between 0.001 and 500.");
+        if (!Number.isFinite(sq) || sq < minLot || sq > 500) {
+          throw new Error("Stress Test Qty for " + currentAsset + " must be between " + minLot + " (1 lot) and 500.");
         }
         sp.set("stressMode", "1");
         sp.set("stressSide", $("inStressSide").value);
@@ -850,15 +1075,26 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     }
 
     async function runEvaluate({ allowAutoWallet = false } = {}) {
+      const reqId = ++evalRequestSeq;
+      if (evalAbortController) {
+        try { evalAbortController.abort(); } catch {}
+      }
+      const controller = new AbortController();
+      evalAbortController = controller;
+      const requestedAsset = currentAsset;
+
       const btn = $("btnEvaluate");
       btn.disabled = true;
       btn.textContent = "Loading Live...";
       $("copyFallbackWrap").style.display = "none";
       try {
         const sp = buildQueryParams({ allowAutoWallet });
-        history.replaceState(null, "", "/?" + sp.toString());
-        const res = await fetch("/api/decision?" + sp.toString());
+        const qs = sp.toString();
+        history.replaceState(null, "", "/?" + qs);
+        const res = await fetch("/api/decision?" + qs, { signal: controller.signal });
+        if (reqId !== evalRequestSeq || requestedAsset !== currentAsset) return;
         const data = await res.json().catch(() => ({ error: "Invalid JSON response (HTTP " + res.status + ")" }));
+        if (reqId !== evalRequestSeq || requestedAsset !== currentAsset) return;
         if (!res.ok || data.error) {
           renderErrorState(data.error || ("HTTP " + res.status), {
             status: res.status,
@@ -870,22 +1106,29 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         currentData = data;
         if (data?.snapshots?.phoenixTrader?.wallet && !$("inWallet").value.trim()) {
           $("inWallet").value = data.snapshots.phoenixTrader.wallet;
+          sp.set("wallet", data.snapshots.phoenixTrader.wallet);
         }
         if (data?.decision?.constraints?.maxAcceptableLossUsd != null) {
           $("inMaxLoss").value = data.decision.constraints.maxAcceptableLossUsd;
+          sp.set("maxLoss", String(data.decision.constraints.maxAcceptableLossUsd));
         }
         if (data?.decision?.constraints?.minExposureRatio != null) {
-          $("inMinExp").value = Math.round(data.decision.constraints.minExposureRatio * 100);
+          $("inMinExp").value = String(Number((data.decision.constraints.minExposureRatio * 100).toFixed(4)));
         }
         if (data?.decision?.constraints?.slippageBps != null) {
           $("inSlippage").value = data.decision.constraints.slippageBps;
         }
+        lastEvaluatedQueryString = sp.toString();
+        history.replaceState(null, "", "/?" + lastEvaluatedQueryString);
         renderAll(data);
       } catch (err) {
+        if (err?.name === "AbortError" || reqId !== evalRequestSeq) return;
         renderErrorState(String(err?.message || err));
       } finally {
-        btn.disabled = false;
-        btn.textContent = "Re-Evaluate Live";
+        if (reqId === evalRequestSeq) {
+          btn.disabled = false;
+          btn.textContent = "Re-Evaluate Live";
+        }
       }
     }
 
@@ -1017,33 +1260,85 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("earningsClosedBanner").innerHTML = "";
       }
 
-      // Sync recommended market & direction into Section 4 (without overwriting if user has an active quote — invalidate cleanly instead)
-      if (dec?.baseline?.coverDirection && $("execDir").value !== dec.baseline.coverDirection) {
-        $("execDir").value = dec.baseline.coverDirection;
-        clearPendingQuote();
+      // Sync recommended market, direction, AND recommended cover spend into Section 4!
+      function syncExecutionFormFromDecision() {
+        let changed = false;
+        if (dec?.baseline?.coverDirection && $("execDir").value !== dec.baseline.coverDirection) {
+          $("execDir").value = dec.baseline.coverDirection;
+          changed = true;
+        }
+        const targetExecVal = data.cluster === "mainnet-beta"
+          ? (data.executionMarket?.marketPda || data.selectedMarket?.marketPda)
+          : (data.earningsClosedRedirect ? "practice" : (data.executionMarket?.key || "practice"));
+        if (targetExecVal && $("execMarket").value !== targetExecVal) {
+          $("execMarket").value = targetExecVal;
+          changed = true;
+        }
+
+        const rec = dec?.recommendedStrategy;
+        const isCoverOrBlend = dec?.status === "OK" && (dec?.verdict === "COVER" || dec?.verdict === "TRIM_AND_COVER_BLEND") && rec?.coverSpendMusdc > 0;
+        if (isCoverOrBlend) {
+          const recSpend = Number(rec.coverSpendMusdc);
+          const clampedSpend = Number(Math.min(200, Math.max(0.01, recSpend)).toFixed(4));
+          if (Math.abs(Number($("execSpend").value) - clampedSpend) > 1e-6) {
+            $("execSpend").value = String(clampedSpend);
+            changed = true;
+          }
+          const clampNote = recSpend < 0.01
+            ? '<div class="xs warn-txt" style="margin-top:4px;">Note: Recommended cover spend ($' + escHtml(recSpend.toFixed(4)) + ') is below $0.01 minimum order; clamped to $0.01 — inspect Pre-Sign Card carefully.</div>'
+            : "";
+          if (dec.verdict === "TRIM_AND_COVER_BLEND") {
+            $("execSyncBanner").innerHTML =
+              '<div class="notice warn">'
+              + '<strong>2-LEG BLEND — PHOENIX TRIM STILL REQUIRED:</strong> Section 4 executes ONLY the PREDICT Cover leg ('
+              + '<strong>' + escHtml(clampedSpend.toFixed(4)) + ' ' + escHtml(unitLbl) + ' → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide) + '</strong>).'
+              + ' You MUST also trim <strong>' + escHtml(rec.trimQty) + ' ' + escHtml(sym) + ' (' + escHtml(rec.trimLots || "—") + ' lots)</strong> on Phoenix Perpetuals L2 (est. VWAP ' + escHtml(fmtUsd(rec.trimVwap, 2)) + ', fee ' + escHtml(fmtUsd(rec.trimFeeUsd)) + ') to stay within your ' + escHtml(fmtUsd(dec.constraints.maxAcceptableLossUsd)) + ' max-loss bound.'
+              + clampNote + '</div>';
+          } else {
+            $("execSyncBanner").innerHTML =
+              '<div class="notice ok">'
+              + '<strong>Synced to Recommended COVER:</strong> '
+              + escHtml(clampedSpend.toFixed(4)) + ' ' + escHtml(unitLbl) + ' → min ' + escHtml(rec.coverMinOutputShares.toFixed(4)) + ' ' + escHtml(rec.coverSide)
+              + ' on ' + escHtml(data.executionMarket?.name || data.selectedMarket?.name || "pool")
+              + clampNote + '</div>';
+          }
+        } else {
+          $("execSyncBanner").innerHTML =
+            '<div class="notice xs">'
+            + '<strong>Manual Quote Mode:</strong> Current verdict is <span class="mono">' + escHtml(dec?.verdict || "NONE") + '</span> (no PREDICT Cover leg required). You can still preview or dry-run a custom size below.'
+            + '</div>';
+        }
+        if (changed) bumpExecForm("synced execution form to live decision");
       }
-      if (data.cluster === "mainnet-beta" && data.selectedMarket?.marketPda && $("execMarket").value !== data.selectedMarket.marketPda) {
-        $("execMarket").value = data.selectedMarket.marketPda;
-        clearPendingQuote();
-      }
+      syncExecutionFormFromDecision();
 
       // Render 5-Strike SOL Mainnet Ladder Table when in SOL mode
       if (data.cluster === "mainnet-beta" && Array.isArray(dec?.ladderComparison) && dec.ladderComparison.length) {
         $("ladderSection").style.display = "block";
+        const hdrBadge = $("ladderHeaderBadge");
+        if (dec.autoBestStrikeUsd != null) {
+          hdrBadge.className = "badge pass";
+          hdrBadge.textContent = "OPTIMAL HEDGE STRIKE: $" + dec.autoBestStrikeUsd;
+        } else {
+          hdrBadge.className = "badge info";
+          hdrBadge.textContent = "NO HEDGE STRIKE REQUIRED (" + (dec.verdict || "NONE") + ")";
+        }
         $("ladderTbody").innerHTML = dec.ladderComparison.map((row) => {
           const rowCls = row.selected ? "highlight-best" : "";
-          const badge = row.autoBest
-            ? '<span class="badge pass">BEST STRIKE</span>'
-            : row.selected
-              ? '<span class="badge info">INSPECTING</span>'
-              : row.coverEligible || row.blendEligible
-                ? '<span class="badge info">ELIGIBLE</span>'
-                : '<span class="badge fail">REJECTED</span>';
+          const badge = !row.tradable
+            ? '<span class="badge fail">CLOSED</span>'
+            : row.autoBest
+              ? '<span class="badge pass">BEST STRIKE</span>'
+              : row.selected
+                ? '<span class="badge info">INSPECTING</span>'
+                : row.coverEligible || row.blendEligible
+                  ? '<span class="badge info">ELIGIBLE</span>'
+                  : '<span class="badge fail">REJECTED</span>';
           return '<tr class="' + rowCls + '">'
             + '<td class="mono"><strong>&gt; $' + escHtml(row.strikeUsd) + '</strong> ' + badge + '</td>'
             + '<td class="mono xs"><a href="https://solscan.io/account/' + encodeURIComponent(row.marketPda) + '" target="_blank">' + escHtml(row.marketPda.slice(0, 6) + "…" + row.marketPda.slice(-4)) + '</a></td>'
             + '<td class="mono xs">YES $' + escHtml((row.spotPriceYes ?? 0).toFixed(2)) + ' / NO $' + escHtml((row.spotPriceNo ?? 0).toFixed(2)) + '</td>'
-            + '<td class="mono xs">' + escHtml(row.vaultUsdcUi ?? "—") + ' USDC · L=' + escHtml(row.lEffUi ?? "—") + '</td>'
+            + '<td class="mono xs">' + escHtml(row.vaultUsdcUi != null ? row.vaultUsdcUi : "—") + ' USDC · L=' + escHtml(row.lEffUi ?? "—") + '</td>'
             + '<td class="mono xs"><strong>' + escHtml(row.verdict || "—") + '</strong></td>'
             + '<td class="xs">' + escHtml(row.reason || "") + '</td>'
             + '<td><button type="button" class="btn ghost tiny" data-pick-strike="' + escHtml(row.key) + '">Select</button></td>'
@@ -1201,15 +1496,41 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       return j.result;
     }
 
-    // ---- MAINNET WALLET CONNECTION (WALLET STANDARD + PHANTOM / SOLFLARE INJECTED) ----
-    const registeredStandardWallets = [];
+    // ---- MAINNET WALLET CONNECTION (WALLET STANDARD SPEC + PHANTOM / SOLFLARE INJECTED) ----
+    const registeredStandardWallets = new Set();
+    function supportsSolanaMainnetLegacy(wallet) {
+      if (!wallet?.features?.["standard:connect"] || !wallet?.features?.["solana:signTransaction"]) return false;
+      if (Array.isArray(wallet.chains) && wallet.chains.length > 0 && !wallet.chains.includes("solana:mainnet")) return false;
+      const versions = wallet.features["solana:signTransaction"]?.supportedTransactionVersions;
+      if (Array.isArray(versions) && versions.length > 0 && !versions.includes("legacy")) return false;
+      return true;
+    }
+
+    function pickStandardSolanaAccount(accounts) {
+      const list = Array.isArray(accounts) ? accounts : [];
+      return (
+        list.find((a) =>
+          B58_PK_RE.test(a?.address || "")
+          && (!Array.isArray(a.chains) || !a.chains.length || a.chains.includes("solana:mainnet"))
+          && (!Array.isArray(a.features) || !a.features.length || a.features.includes("solana:signTransaction"))
+        ) ||
+        list.find((a) => B58_PK_RE.test(a?.address || "")) ||
+        null
+      );
+    }
+
     function initWalletStandardDiscovery() {
-      const register = (wallet) => {
-        if (wallet?.features?.["standard:connect"] && wallet?.features?.["solana:signTransaction"]) {
-          if (!registeredStandardWallets.some((w) => w.name === wallet.name)) {
-            registeredStandardWallets.push(wallet);
+      const register = (...wallets) => {
+        const added = [];
+        for (const w of wallets) {
+          if (w && typeof w === "object" && !registeredStandardWallets.has(w)) {
+            registeredStandardWallets.add(w);
+            added.push(w);
           }
         }
+        return () => {
+          for (const w of added) registeredStandardWallets.delete(w);
+        };
       };
       window.addEventListener("wallet-standard:register-wallet", (ev) => {
         if (typeof ev?.detail === "function") ev.detail({ register });
@@ -1219,14 +1540,33 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     initWalletStandardDiscovery();
 
     function detectBrowserSolanaWallet() {
-      if (registeredStandardWallets.length > 0) {
-        const preferred = registeredStandardWallets.find((w) => /phantom|solflare|backpack/i.test(w.name)) || registeredStandardWallets[0];
-        return { kind: "standard", wallet: preferred, name: preferred.name };
+      const compatible = [...registeredStandardWallets].filter(supportsSolanaMainnetLegacy);
+      if (compatible.length > 0) {
+        const preferred = compatible.find((w) => /phantom|solflare|backpack/i.test(w.name || "")) || compatible[0];
+        return { kind: "standard", wallet: preferred, name: preferred.name || "Standard Wallet" };
       }
       if (window.phantom?.solana?.isPhantom) return { kind: "injected", provider: window.phantom.solana, name: "Phantom" };
       if (window.solflare?.isSolflare) return { kind: "injected", provider: window.solflare, name: "Solflare" };
       if (window.solana?.isPhantom || window.solana?.signTransaction) return { kind: "injected", provider: window.solana, name: "Solana Wallet" };
       return null;
+    }
+
+    function detachMainnetWalletListeners() {
+      if (typeof connectedMainnetWallet?.cleanup === "function") {
+        try { connectedMainnetWallet.cleanup(); } catch {}
+      }
+    }
+
+    function updateMainnetWalletUiDisconnected(reason) {
+      detachMainnetWalletListeners();
+      connectedMainnetWallet = null;
+      bumpExecForm(reason || "Mainnet wallet disconnected");
+      $("mnWalletPub").textContent = "Not connected (Dry-run ready)";
+      $("mnWalletPub").title = "";
+      $("mnWalletSol").textContent = "—";
+      $("mnWalletUsdc").textContent = "—";
+      $("mnBalanceNote").innerHTML = "";
+      $("btnRefreshMnBal").style.display = "none";
     }
 
     async function connectMainnetWallet() {
@@ -1237,20 +1577,62 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         return;
       }
       try {
-        clearPendingQuote("connecting Mainnet wallet");
+        detachMainnetWalletListeners();
+        bumpExecForm("connecting Mainnet wallet");
         let pk = "";
         let account = null;
+        let cleanup = null;
         if (found.kind === "standard") {
           const res = await found.wallet.features["standard:connect"].connect();
-          account = (res?.accounts || found.wallet.accounts || [])[0] || null;
+          account = pickStandardSolanaAccount(res?.accounts || found.wallet.accounts || []);
           pk = account?.address || "";
-          if (!B58_PK_RE.test(pk)) throw new Error("Wallet Standard connect did not return a valid Solana address");
-          connectedMainnetWallet = { kind: "standard", wallet: found.wallet, account, pubkey: pk, name: found.name };
+          if (!B58_PK_RE.test(pk)) throw new Error("Wallet Standard connect did not return a valid solana:mainnet account");
+          if (found.wallet.features?.["standard:events"]?.on) {
+            cleanup = found.wallet.features["standard:events"].on("change", (props) => {
+              const nextAcc = pickStandardSolanaAccount(props?.accounts ?? found.wallet.accounts ?? []);
+              if (!nextAcc) {
+                logExec(found.name + " disconnected via Wallet Standard event.");
+                updateMainnetWalletUiDisconnected("wallet disconnected");
+                return;
+              }
+              if (nextAcc.address !== connectedMainnetWallet?.pubkey) {
+                bumpExecForm("wallet account switched to " + nextAcc.address.slice(0, 8) + "…");
+                connectedMainnetWallet = { ...connectedMainnetWallet, account: nextAcc, pubkey: nextAcc.address };
+                $("mnWalletPub").textContent = nextAcc.address.slice(0, 8) + "…" + nextAcc.address.slice(-6) + " (" + found.name + ")";
+                $("mnWalletPub").title = nextAcc.address;
+                refreshMainnetBalances();
+              }
+            });
+          }
+          connectedMainnetWallet = { kind: "standard", wallet: found.wallet, account, pubkey: pk, name: found.name, cleanup };
         } else {
           const resp = await found.provider.connect();
           pk = resp?.publicKey?.toBase58 ? resp.publicKey.toBase58() : String(resp?.publicKey || found.provider.publicKey || "");
           if (!B58_PK_RE.test(pk)) throw new Error("Wallet did not return a valid Solana public key");
-          connectedMainnetWallet = { kind: "injected", provider: found.provider, pubkey: pk, name: found.name };
+          const onAccChanged = (nextPkObj) => {
+            const nextPk = nextPkObj?.toBase58 ? nextPkObj.toBase58() : (nextPkObj ? String(nextPkObj) : "");
+            if (!B58_PK_RE.test(nextPk)) {
+              updateMainnetWalletUiDisconnected("injected wallet disconnected");
+              return;
+            }
+            if (nextPk !== connectedMainnetWallet?.pubkey) {
+              bumpExecForm("injected wallet account switched to " + nextPk.slice(0, 8) + "…");
+              connectedMainnetWallet = { ...connectedMainnetWallet, pubkey: nextPk };
+              $("mnWalletPub").textContent = nextPk.slice(0, 8) + "…" + nextPk.slice(-6) + " (" + found.name + ")";
+              $("mnWalletPub").title = nextPk;
+              refreshMainnetBalances();
+            }
+          };
+          const onDisc = () => updateMainnetWalletUiDisconnected("injected wallet disconnected");
+          found.provider.on?.("accountChanged", onAccChanged);
+          found.provider.on?.("disconnect", onDisc);
+          cleanup = () => {
+            found.provider.off?.("accountChanged", onAccChanged);
+            found.provider.off?.("disconnect", onDisc);
+            found.provider.removeListener?.("accountChanged", onAccChanged);
+            found.provider.removeListener?.("disconnect", onDisc);
+          };
+          connectedMainnetWallet = { kind: "injected", provider: found.provider, pubkey: pk, name: found.name, cleanup };
         }
         $("mnWalletPub").textContent = pk.slice(0, 8) + "…" + pk.slice(-6) + " (" + found.name + ")";
         $("mnWalletPub").title = pk;
@@ -1264,14 +1646,24 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
 
     async function refreshMainnetBalances() {
       if (!connectedMainnetWallet) return;
+      const pk = connectedMainnetWallet.pubkey;
       try {
-        const [bal, toks] = await Promise.all([
-          rpcCluster("mainnet-beta", "getBalance", [connectedMainnetWallet.pubkey, { commitment: "confirmed" }]),
-          rpcCluster("mainnet-beta", "getTokenAccountsByOwner", [connectedMainnetWallet.pubkey, { mint: MANIFEST.mainnetCollateralMint }, { encoding: "jsonParsed", commitment: "confirmed" }]),
-        ]);
-        $("mnWalletSol").textContent = (Number(bal?.value || 0) / 1e9).toFixed(5) + " SOL";
-        const usdcRaw = (toks?.value || []).reduce((a, t) => a + Number(t.account?.data?.parsed?.info?.tokenAmount?.amount || 0), 0);
-        $("mnWalletUsdc").textContent = (usdcRaw / 1e6).toFixed(2) + " USDC";
+        const r = await fetch("/api/wallet/balances?cluster=mainnet-beta&wallet=" + encodeURIComponent(pk));
+        const j = await r.json();
+        if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+        if (connectedMainnetWallet?.pubkey !== pk) return;
+        $("mnWalletSol").textContent = Number(j.solUi || 0).toFixed(5) + " SOL";
+        $("mnWalletUsdc").textContent = Number(j.ataUsdcUi || 0).toFixed(4) + " USDC";
+        const notes = [];
+        if (Number(j.nonAtaUsdcUi || 0) > 0) {
+          notes.push("+" + Number(j.nonAtaUsdcUi).toFixed(2) + " USDC is in non-ATA token account(s) and NOT spendable by pm-AMM swap (canonical ATA only: " + escHtml(String(j.canonicalAta || "").slice(0, 8)) + "…).");
+        }
+        if (Number(j.solUi || 0) < Number(j.minRecommendedSolUi || 0.006)) {
+          notes.push("Low SOL (" + Number(j.solUi || 0).toFixed(5) + "): first swap needs ~0.005 SOL for tx fee + YES/NO ATA rent.");
+        }
+        $("mnBalanceNote").innerHTML = notes.length
+          ? '<div class="notice warn xs" style="margin-bottom:0;">' + notes.join(" ") + '</div>'
+          : "";
       } catch (err) {
         logExec("Mainnet balance refresh error: " + (err?.message || err));
       }
@@ -1280,7 +1672,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     // ---- WEBCRYPTO ED25519 DEVNET BURNER ----
     async function loadOrCreateBurner(forceNew = false) {
       const KEY = "clearline_devnet_burner_jwk_v1";
-      if (forceNew) clearPendingQuote("generated new burner keypair");
+      if (forceNew) bumpExecForm("generated new burner keypair");
       if (!forceNew && localStorage.getItem(KEY)) {
         try {
           const saved = JSON.parse(localStorage.getItem(KEY));
@@ -1403,6 +1795,9 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       const isMainnetDryRunOnly = cluster === "mainnet-beta" && !connectedMainnetWallet;
 
       clearPendingQuote();
+      const myPrepareSeq = ++prepareSeq;
+      const myFormVersion = execFormVersion;
+      const myCluster = cluster;
       $("execReceiptWrap").innerHTML = "";
       const bNorm = $("btnPrepareNormal");
       const b6007 = $("btnPrepare6007");
@@ -1423,6 +1818,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           body: JSON.stringify(payload),
         });
         const j = await r.json();
+
+        // Discard stale response if user edited form, switched wallet/mode, or triggered another Preview while in-flight!
+        const currentSignerNow = myCluster === "mainnet-beta"
+          ? (connectedMainnetWallet?.pubkey || $("inWallet").value.trim() || "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm")
+          : burner?.pubkey;
+        if (myPrepareSeq !== prepareSeq || myFormVersion !== execFormVersion || myCluster !== currentCluster() || currentSignerNow !== activeSigner) {
+          logExec("Discarded stale prepare response (form/wallet/mode changed while in-flight).");
+          return;
+        }
+
         if (!r.ok || !j.ok) {
           logExec("Prepare blocked: " + (j.error || ("HTTP " + r.status)));
           $("execReceiptWrap").innerHTML = '<div class="notice err">' + escHtml(j.error || "Prepare failed") + '</div>';
@@ -1443,31 +1848,62 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const localExpectedMinOut = mode === "test_6007"
           ? quotedOutRaw * 2
           : Math.floor((quotedOutRaw * (10000 - slippageBps)) / 10000);
-        const allowedAtaOwners = [activeSigner, "4qXyczAr5DuBVaHUwmZT5Xt6hgQ6RwqBYcFGtrv8QEph", localMkt.authority].filter(Boolean);
+        const allowedAtaOwners = [activeSigner, PROTOCOL_DAO_ID, localMkt.authority].filter(Boolean);
         const allowedAtaMints = [expectedMint, localMkt.yesMint, localMkt.noMint].filter(Boolean);
+        const allowedAtaAddresses = j.accounts
+          ? [j.accounts.userCollateral, j.accounts.userYes, j.accounts.userNo, j.accounts.daoUsdc, j.accounts.creatorUsdc].filter(Boolean)
+          : null;
 
         const verified = verifySwapMessageLocal(msgBytes, {
           signer: activeSigner,
           market: localMkt.marketPda,
           collateralMint: expectedMint,
+          yesMint: localMkt.yesMint,
+          noMint: localMkt.noMint,
+          vault: localMkt.vault,
+          expectedAccounts: j.accounts || null,
           dirByte: expectedDirByte,
           amountInRaw: expectedAmountRaw,
           minOutputRaw: localExpectedMinOut,
           allowedAtaOwners,
           allowedAtaMints,
+          allowedAtaAddresses,
           mode,
         });
 
         pendingPrepared = {
+          id: ++quoteIdCounter,
+          formVersion: myFormVersion,
           cluster,
           signerPubkey: activeSigner,
           data: j,
           msgBytes,
+          blockhash: j.blockhash || "",
           preparedAtMs: Date.now(),
           mode,
         };
         const c = j.preSignCard;
         const unitLbl = c.unitLabel || (cluster === "mainnet-beta" ? "USDC" : "mUSDC");
+
+        // Check if fresh live quote drifted below the decision's recommended coverMinOutputShares
+        let driftNotice = "";
+        const rec = currentData?.decision?.recommendedStrategy;
+        if (
+          mode === "normal" &&
+          rec?.coverSpendMusdc > 0 &&
+          (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND") &&
+          Math.abs(amountInUsdc - rec.coverSpendMusdc) < 0.0005 &&
+          direction === currentData?.decision?.baseline?.coverDirection
+        ) {
+          const freshMinOutUi = localExpectedMinOut / 1e6;
+          if (freshMinOutUi + 1e-6 < rec.coverMinOutputShares) {
+            driftNotice =
+              '<div class="notice warn xs" style="margin-top:8px;margin-bottom:4px;">'
+              + '<strong>Quote Drift Detected:</strong> Fresh live minOut (' + escHtml(freshMinOutUi.toFixed(4))
+              + ' shares) is below decision estimate (' + escHtml(rec.coverMinOutputShares.toFixed(4))
+              + '). Click <strong>Re-Evaluate Live</strong> to verify max-loss compliance still holds.</div>';
+          }
+        }
 
         let actionButtons = "";
         if (cluster === "mainnet-beta") {
@@ -1486,7 +1922,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         $("preSignCardWrap").style.display = "block";
         $("preSignCardWrap").innerHTML =
           '<div class="presign-box">'
-          + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong>PRE-SIGN VERIFICATION CARD (' + escHtml(cluster === "mainnet-beta" ? "SOLANA MAINNET USDC" : (mode === "test_6007" ? "DELIBERATE 6007 TEST" : "DEVNET SWAP")) + ')</strong><span class="badge pass">✓ LOCAL BYTES VERIFIED</span></div>'
+          + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong>PRE-SIGN VERIFICATION CARD (' + escHtml(cluster === "mainnet-beta" ? "SOLANA MAINNET USDC" : (mode === "test_6007" ? "DELIBERATE 6007 TEST" : "DEVNET SWAP")) + ')</strong><span class="badge pass">✓ ALL 12 ACCOUNTS VERIFIED</span></div>'
           + '<div class="presign-grid">'
           + '<div>Cluster: <strong>' + escHtml(c.cluster) + '</strong></div>'
           + '<div>Program: <strong>' + escHtml(c.programId.slice(0, 10)) + '…</strong></div>'
@@ -1499,6 +1935,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           + '<div>Min Out (6007 Cap): <strong class="' + (mode === "test_6007" ? "warn-txt" : "pos") + '">' + escHtml((localExpectedMinOut / 1e6).toFixed(4)) + ' ' + escHtml(c.tokenSide) + '</strong></div>'
           + '<div>Price/Share · Cap: <strong>$' + escHtml((c.pricePerShare ?? 0).toFixed(4)) + ' · $' + escHtml((localExpectedMinOut > 0 ? expectedAmountRaw / localExpectedMinOut : 0).toFixed(4)) + '</strong></div>'
           + '</div>'
+          + driftNotice
           + '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">'
           + actionButtons
           + '<button class="btn danger" id="btnCancelSign" type="button">Cancel / Discard Quote</button>'
@@ -1508,22 +1945,27 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         if ($("btnSimulateSwap")) $("btnSimulateSwap").onclick = () => simulatePreparedSwap();
         if ($("btnConnectFromCard")) $("btnConnectFromCard").onclick = () => connectMainnetWallet();
         $("btnCancelSign").onclick = () => {
-          clearPendingQuote();
+          bumpExecForm();
           logExec("User cancelled signing. Quote discarded; 0 transactions sent.");
           $("execReceiptWrap").innerHTML = '<div class="notice">Cancelled cleanly before signing. Zero transactions broadcast.</div>';
         };
-        logExec("Local message byte check PASSED (" + cluster + "): market=" + verified.market.slice(0, 8) + "… mint=" + verified.collateralMint.slice(0, 8) + "… amt=" + verified.amountInRaw + " minOut=" + verified.minOutputRaw);
+        logExec("Local 12-account message check PASSED (" + cluster + "): market=" + verified.market.slice(0, 8) + "… mint=" + verified.collateralMint.slice(0, 8) + "… amt=" + verified.amountInRaw + " minOut=" + verified.minOutputRaw);
       } catch (err) {
-        logExec("Local verification/prepare error: " + (err?.message || err));
-        $("execReceiptWrap").innerHTML = '<div class="notice err">' + escHtml(err?.message || err) + '</div>';
+        if (myPrepareSeq === prepareSeq) {
+          logExec("Local verification/prepare error: " + (err?.message || err));
+          $("execReceiptWrap").innerHTML = '<div class="notice err">' + escHtml(err?.message || err) + '</div>';
+        }
       } finally {
-        bNorm.disabled = false;
-        b6007.disabled = false;
+        if (myPrepareSeq === prepareSeq) {
+          bNorm.disabled = false;
+          b6007.disabled = false;
+        }
       }
     }
 
     async function simulatePreparedSwap() {
       if (!pendingPrepared) return;
+      const snap = { ...pendingPrepared };
       const btn = $("btnSimulateSwap");
       btn.disabled = true;
       btn.textContent = "Simulating on Mainnet RPC...";
@@ -1531,17 +1973,19 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
         const r = await fetch("/api/swap/simulate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cluster: pendingPrepared.cluster, messageBase64: pendingPrepared.data.messageBase64 }),
+          body: JSON.stringify({ cluster: snap.cluster, messageBase64: snap.data.messageBase64 }),
         });
         const j = await r.json();
         if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
-        const okSim = j.err === null;
-        logExec("Mainnet simulateTransaction (SIMULATION_ONLY): slot=" + j.slot + " CU=" + j.unitsConsumed + " err=" + JSON.stringify(j.err));
+        const passed = j.simulationPassed === true;
+        const lastLog = Array.isArray(j.logs) && j.logs.length ? j.logs[j.logs.length - 1] : "no program logs";
+        logExec("Mainnet simulateTransaction (SIMULATION_ONLY): passed=" + passed + " slot=" + j.slot + " CU=" + j.unitsConsumed + " pmAmmSuccess=" + j.pmAmmSucceeded + " err=" + JSON.stringify(j.err));
         $("execReceiptWrap").innerHTML =
-          '<div class="notice ' + (okSim ? "ok" : "warn") + '">'
-          + '<strong>Mainnet RPC Dry-Run Simulation (SIMULATION_ONLY — NOT an on-chain signed receipt):</strong><br/>'
-          + '<span class="mono xs">Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed ?? "—") + ' · err=' + escHtml(JSON.stringify(j.err)) + '</span>'
-          + (!okSim ? '<div class="xs" style="margin-top:4px;">Note: Simulation with an unfunded wallet or missing Mainnet USDC balance returns an expected balance/rent error. Connect Phantom/Solflare with SOL + USDC to sign live.</div>' : '')
+          '<div class="notice ' + (passed ? "ok" : "warn") + '">'
+          + '<strong>Mainnet RPC Dry-Run Simulation — ' + (passed ? 'GV1FMGHR::swap PASSED' : 'DID NOT COMPLETE SWAP') + ' (SIMULATION_ONLY, NOT signed):</strong><br/>'
+          + '<span class="mono xs">Slot ' + escHtml(j.slot) + ' · CU ' + escHtml(j.unitsConsumed ?? 0) + ' · pmAmmInvoked=' + escHtml(j.pmAmmInvoked) + ' · pmAmmSucceeded=' + escHtml(j.pmAmmSucceeded) + ' · err=' + escHtml(JSON.stringify(j.err)) + '</span>'
+          + '<div class="mono xs muted" style="margin-top:4px;">Last log: ' + escHtml(lastLog) + '</div>'
+          + (!passed ? '<div class="xs" style="margin-top:4px;">Note: Swap simulation requires SOL for fee/ATA rent and USDC inside the signer&apos;s canonical ATA (not a non-ATA collateral account). Connect Phantom/Solflare with SOL + ATA USDC to sign live.</div>' : '')
           + '</div>';
       } catch (err) {
         logExec("Simulation error: " + (err?.message || err));
@@ -1553,90 +1997,122 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     }
 
     async function executePreparedSwap() {
-      if (!pendingPrepared) return;
-      const cluster = pendingPrepared.cluster;
-      if (cluster !== currentCluster()) {
-        clearPendingQuote("cluster changed");
-        return;
-      }
-      const activeSigner = cluster === "mainnet-beta" ? connectedMainnetWallet?.pubkey : burner?.pubkey;
-      if (!activeSigner || pendingPrepared.signerPubkey !== activeSigner) {
-        clearPendingQuote("signer changed before signing");
-        $("execReceiptWrap").innerHTML = '<div class="notice warn">Active wallet changed after quote preparation. Please click Preview &amp; Verify again.</div>';
+      if (isExecutingSwap || !pendingPrepared) return;
+      // Capture an immutable snapshot of quote, formVersion, and signer before any await!
+      const snap = {
+        id: pendingPrepared.id,
+        formVersion: pendingPrepared.formVersion,
+        cluster: pendingPrepared.cluster,
+        signerPubkey: pendingPrepared.signerPubkey,
+        mode: pendingPrepared.mode,
+        preparedAtMs: pendingPrepared.preparedAtMs,
+        blockhash: pendingPrepared.blockhash,
+        msgBytes: new Uint8Array(pendingPrepared.msgBytes),
+        mainnetWallet: connectedMainnetWallet ? { ...connectedMainnetWallet } : null,
+        devnetBurner: burner ? { ...burner } : null,
+      };
+
+      const checkSnapStillValid = () => {
+        if (snap.cluster !== currentCluster()) return "cluster changed";
+        if (snap.formVersion !== execFormVersion) return "execution form modified";
+        if (!pendingPrepared || pendingPrepared.id !== snap.id) return "quote superseded or cancelled";
+        const curSigner = snap.cluster === "mainnet-beta" ? connectedMainnetWallet?.pubkey : burner?.pubkey;
+        if (!curSigner || curSigner !== snap.signerPubkey) return "active wallet changed";
+        const ageSec = (Date.now() - snap.preparedAtMs) / 1000;
+        if (ageSec > 45) return "quote expired (" + ageSec.toFixed(0) + "s old)";
+        return null;
+      };
+
+      const preErr = checkSnapStillValid();
+      if (preErr) {
+        clearPendingQuote(preErr);
+        $("execReceiptWrap").innerHTML = '<div class="notice warn">Signing halted (' + escHtml(preErr) + '). Please click Preview &amp; Verify again.</div>';
         return;
       }
 
-      const ageSec = (Date.now() - pendingPrepared.preparedAtMs) / 1000;
-      if (ageSec > 45) {
-        clearPendingQuote("quote expired");
-        $("execReceiptWrap").innerHTML = '<div class="notice warn">Quote expired (' + escHtml(ageSec.toFixed(0)) + 's old). Click Preview &amp; Verify again for a fresh quote &amp; blockhash.</div>';
-        return;
-      }
-
+      isExecutingSwap = true;
       const btn = $("btnConfirmSign");
       const origLabel = btn.textContent;
       btn.disabled = true;
-      btn.textContent = "Signing & Broadcasting...";
+      btn.textContent = "Signing & Verifying...";
       try {
         let wireBytes;
-        if (cluster === "mainnet-beta") {
-          const unsignedWire = new Uint8Array(1 + 64 + pendingPrepared.msgBytes.length);
-          unsignedWire[0] = 1;
-          unsignedWire.set(pendingPrepared.msgBytes, 65);
-          if (connectedMainnetWallet.kind === "standard") {
-            const [signedOut] = await connectedMainnetWallet.wallet.features["solana:signTransaction"].signTransaction({
+        if (snap.cluster === "mainnet-beta") {
+          if (!snap.mainnetWallet) throw new Error("No Mainnet wallet connected");
+          if (snap.mainnetWallet.kind === "standard") {
+            const unsignedWire = new Uint8Array(1 + 64 + snap.msgBytes.length);
+            unsignedWire[0] = 1;
+            unsignedWire.set(snap.msgBytes, 65);
+            const [signedOut] = await snap.mainnetWallet.wallet.features["solana:signTransaction"].signTransaction({
               transaction: unsignedWire,
-              account: connectedMainnetWallet.account,
+              account: snap.mainnetWallet.account,
               chain: "solana:mainnet",
             });
+            if (!signedOut?.signedTransaction) throw new Error("Wallet Standard did not return signedTransaction bytes");
             wireBytes = new Uint8Array(signedOut.signedTransaction);
           } else {
-            const signedObj = await connectedMainnetWallet.provider.signTransaction({
-              version: "legacy",
-              signatures: [new Uint8Array(64)],
-              serializeMessage: () => pendingPrepared.msgBytes,
-              serialize: () => unsignedWire,
-            });
-            wireBytes = signedObj?.serialize ? new Uint8Array(signedObj.serialize()) : new Uint8Array(signedObj);
+            const legacyTx = buildLegacyTxShim(snap.msgBytes, snap.signerPubkey, snap.blockhash);
+            const signedObj = await snap.mainnetWallet.provider.signTransaction(legacyTx);
+            if (signedObj instanceof Uint8Array) {
+              wireBytes = new Uint8Array(signedObj);
+            } else if (typeof signedObj?.serialize === "function") {
+              wireBytes = new Uint8Array(signedObj.serialize());
+            } else if (signedObj?.signatures?.[0] instanceof Uint8Array && signedObj.signatures[0].length === 64) {
+              wireBytes = new Uint8Array(1 + 64 + snap.msgBytes.length);
+              wireBytes[0] = 1;
+              wireBytes.set(signedObj.signatures[0], 1);
+              wireBytes.set(snap.msgBytes, 65);
+            } else {
+              throw new Error("Injected wallet returned unrecognized signed transaction format");
+            }
           }
         } else {
-          const sigBuf = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, burner.privKey, pendingPrepared.msgBytes));
-          wireBytes = new Uint8Array(1 + 64 + pendingPrepared.msgBytes.length);
+          if (!snap.devnetBurner) throw new Error("Devnet burner missing");
+          const sigBuf = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, snap.devnetBurner.privKey, snap.msgBytes));
+          wireBytes = new Uint8Array(1 + 64 + snap.msgBytes.length);
           wireBytes[0] = 1;
           wireBytes.set(sigBuf, 1);
-          wireBytes.set(pendingPrepared.msgBytes, 65);
+          wireBytes.set(snap.msgBytes, 65);
         }
 
-        const skipPreflight = cluster === "devnet" && pendingPrepared.mode === "test_6007";
-        logExec("Signed locally (" + cluster + "). Broadcasting via verified relay...");
-        const txSig = await rpcCluster(cluster, "sendTransaction", [bytesToB64(wireBytes), { encoding: "base64", skipPreflight, preflightCommitment: "confirmed" }]);
+        // Re-check state AFTER await sign AND verify signed message bytes + Ed25519 signature BEFORE broadcasting!
+        const postErr = checkSnapStillValid();
+        if (postErr) {
+          throw new Error("Broadcast aborted after signing because " + postErr + ". Zero transactions sent.");
+        }
+        await verifySignedWireLocal(wireBytes, snap.msgBytes, snap.signerPubkey);
+
+        btn.textContent = "Broadcasting...";
+        const skipPreflight = snap.cluster === "devnet" && snap.mode === "test_6007";
+        logExec("Signed & post-sign verified locally (" + snap.cluster + "). Broadcasting via verified relay...");
+        const txSig = await rpcCluster(snap.cluster, "sendTransaction", [bytesToB64(wireBytes), { encoding: "base64", skipPreflight, preflightCommitment: "confirmed" }]);
         logExec("Broadcast TX: " + txSig + " — polling confirmation...");
 
         let txInfo = null;
         for (let i = 0; i < 25; i++) {
           await new Promise((r) => setTimeout(r, 1200));
-          const st = await rpcCluster(cluster, "getSignatureStatuses", [[txSig], { searchTransactionHistory: true }]);
+          const st = await rpcCluster(snap.cluster, "getSignatureStatuses", [[txSig], { searchTransactionHistory: true }]);
           const status = st?.value?.[0];
           if (status && (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized")) {
-            txInfo = await rpcCluster(cluster, "getTransaction", [txSig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
+            txInfo = await rpcCluster(snap.cluster, "getTransaction", [txSig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
             break;
           }
         }
 
-        const linkHtml = renderTxVerificationLinks(txSig, cluster);
-        const expectedMint = cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
-        const unitLbl = cluster === "mainnet-beta" ? "USDC" : "mUSDC";
+        const linkHtml = renderTxVerificationLinks(txSig, snap.cluster);
+        const expectedMint = snap.cluster === "mainnet-beta" ? MANIFEST.mainnetCollateralMint : MANIFEST.collateralMint;
+        const unitLbl = snap.cluster === "mainnet-beta" ? "USDC" : "mUSDC";
 
         if (!txInfo || !txInfo.meta) {
           logExec("UNCONFIRMED / PENDING: RPC did not return confirmed metadata within 30s for " + txSig);
           $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Unconfirmed / Pending Receipt:</strong> ' + linkHtml + '<br/><span class="mono xs">Verify status on RPC before retrying.</span></div>';
-        } else if (pendingPrepared.mode === "test_6007") {
+        } else if (snap.mode === "test_6007") {
           const errStr = JSON.stringify(txInfo.meta.err);
           const customCode = Array.isArray(txInfo.meta.err?.InstructionError) ? txInfo.meta.err.InstructionError[1]?.Custom : null;
           const ok6007 = customCode === 6007;
           const pre = {}, post = {};
-          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === activeSigner) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === activeSigner) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === snap.signerPubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === snap.signerPubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
           const zeroDelta = [...new Set([...Object.keys(pre), ...Object.keys(post)])].every((m) => (post[m] ?? 0n) === (pre[m] ?? 0n));
           logExec("On-chain 6007 test confirmed: err=" + errStr + " zeroDelta=" + zeroDelta);
           $("execReceiptWrap").innerHTML = '<div class="notice ' + (ok6007 && zeroDelta ? "ok" : "warn") + '"><strong>' + (ok6007 && zeroDelta ? "On-Chain 6007 Rejection Verified:" : "Unexpected 6007 Outcome:") + '</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · meta.err = ' + escHtml(errStr) + ' · zeroTokenDelta=' + escHtml(zeroDelta) + '</span></div>';
@@ -1645,34 +2121,38 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
           $("execReceiptWrap").innerHTML = '<div class="notice err">Transaction failed on-chain: ' + linkHtml + ' · ' + escHtml(JSON.stringify(txInfo.meta.err)) + '</div>';
         } else {
           const pre = {}, post = {};
-          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === activeSigner) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === activeSigner) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === snap.signerPubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === snap.signerPubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
           const nonZeroMints = [...new Set([...Object.keys(pre), ...Object.keys(post)])].filter((m) => (post[m] ?? 0n) !== (pre[m] ?? 0n));
           const deltas = nonZeroMints.map((m) => {
             const d = Number((post[m] ?? 0n) - (pre[m] ?? 0n)) / 1e6;
             const lbl = m === expectedMint ? unitLbl : "Outcome Shares";
             return (d >= 0 ? "+" : "") + d.toFixed(6) + " " + lbl;
           }).join(" · ");
-          logExec("CONFIRMED " + cluster + " Swap! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + (deltas || "none"));
-          $("execReceiptWrap").innerHTML = '<div class="notice ' + (nonZeroMints.length > 0 ? "ok" : "warn") + '"><strong>CONFIRMED Live ' + escHtml(cluster === "mainnet-beta" ? "Mainnet USDC" : "Devnet") + ' Swap!</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "no non-zero delta parsed") + '</span></div>';
+          logExec("CONFIRMED " + snap.cluster + " Swap! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + (deltas || "none"));
+          $("execReceiptWrap").innerHTML = '<div class="notice ' + (nonZeroMints.length > 0 ? "ok" : "warn") + '"><strong>CONFIRMED Live ' + escHtml(snap.cluster === "mainnet-beta" ? "Mainnet USDC" : "Devnet") + ' Swap!</strong> ' + linkHtml + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "no non-zero delta parsed") + '</span></div>';
         }
         wireCopySigButtons($("execReceiptWrap"));
-        clearPendingQuote();
-        if (cluster === "mainnet-beta") refreshMainnetBalances();
+        if (pendingPrepared && pendingPrepared.id === snap.id) clearPendingQuote();
+        if (snap.cluster === "mainnet-beta") refreshMainnetBalances();
         else refreshBalances();
       } catch (err) {
         logExec("Broadcast error: " + (err?.message || err));
         $("execReceiptWrap").innerHTML = '<div class="notice err">Broadcast error: ' + escHtml(err?.message || err) + '</div>';
       } finally {
-        btn.disabled = false;
-        btn.textContent = origLabel;
+        isExecutingSwap = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
       }
     }
 
     function switchMode(asset) {
       if (currentAsset === asset) return;
       currentAsset = asset;
-      clearPendingQuote("switched mode to " + asset);
+      currentFundingUsd = 0;
+      bumpExecForm("switched mode to " + asset);
       $("execReceiptWrap").innerHTML = "";
       $("inMaxLoss").value = "";
       $("chkStress").checked = false;
@@ -1689,6 +2169,7 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
     if (INITIAL_PAYLOAD?.error) {
       renderErrorState(INITIAL_PAYLOAD.error, INITIAL_PAYLOAD);
     } else {
+      try { lastEvaluatedQueryString = buildQueryParams({ allowAutoWallet: true }).toString(); } catch {}
       renderAll(INITIAL_PAYLOAD);
     }
     if (currentAsset === "AVGO") loadOrCreateBurner().then(refreshBalances);
@@ -1722,17 +2203,16 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       runEvaluate();
     };
 
-    // Truthful Clipboard copy (never lies if clipboard-write is denied)
+    // Snapshot-locked truthful Clipboard copy (exports exact query that produced currentData)
     $("btnCopyUrl").onclick = async () => {
-      if (!currentData) return;
+      if (!currentData || !lastEvaluatedQueryString) return;
+      const u = location.origin + "/?" + lastEvaluatedQueryString;
       try {
-        const u = location.origin + "/?" + buildQueryParams().toString();
         if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
         await navigator.clipboard.writeText(u);
         $("btnCopyUrl").textContent = "Copied URL ✓";
         setTimeout(() => ($("btnCopyUrl").textContent = "Copy Shareable Case URL"), 1800);
       } catch {
-        const u = location.href;
         $("copyFallbackWrap").style.display = "block";
         $("copyFallbackWrap").innerHTML = '<div class="notice warn xs">Clipboard permission blocked — copy URL manually: <input type="text" readonly value="' + escHtml(u) + '" style="width:100%;margin-top:4px;font-size:11.5px;" onclick="this.select()" /></div>';
       }
@@ -1747,10 +2227,25 @@ export function renderDeskPage(manifest, initialPayload, liveDevnetMarkets, live
       a.click();
     };
 
-    // Auto-invalidate pending quote whenever execution form inputs change!
+    // Auto-invalidate pending quote AND in-flight prepare requests whenever execution form inputs change!
     ["execMarket", "execDir", "execSpend", "execSlip"].forEach((id) => {
-      $(id).addEventListener("change", () => clearPendingQuote("execution form modified (" + id + ")"));
-      $(id).addEventListener("input", () => clearPendingQuote("execution form modified (" + id + ")"));
+      const onExecEdit = () => {
+        bumpExecForm("execution form modified (" + id + ")");
+        const rec = currentData?.decision?.recommendedStrategy;
+        if (rec?.coverSpendMusdc > 0 && (currentData?.decision?.verdict === "COVER" || currentData?.decision?.verdict === "TRIM_AND_COVER_BLEND")) {
+          const recSpend = Number(Math.min(200, Math.max(0.01, Number(rec.coverSpendMusdc))).toFixed(4));
+          const curSpend = Number($("execSpend").value);
+          if (Math.abs(curSpend - recSpend) > 1e-6 || $("execDir").value !== currentData?.decision?.baseline?.coverDirection) {
+            $("execSyncBanner").innerHTML =
+              '<div class="notice warn xs"><strong>Manual Override:</strong> Form inputs differ from recommended '
+              + escHtml(currentData.decision.verdict) + ' (' + escHtml(recSpend.toFixed(4)) + ' ' + escHtml(currentData.decision.coverUnit || "USDC") + '). '
+              + '<button type="button" class="btn ghost tiny" id="btnResetExecRec">Reset to Recommended</button></div>';
+            if ($("btnResetExecRec")) $("btnResetExecRec").onclick = () => renderAll(currentData);
+          }
+        }
+      };
+      $(id).addEventListener("change", onExecEdit);
+      $(id).addEventListener("input", onExecEdit);
     });
 
     $("btnConnectWallet").onclick = connectMainnetWallet;
@@ -1873,6 +2368,16 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
       sig: b.liveBrowser6007.signature,
       proof: `meta.err=${JSON.stringify(b.liveBrowser6007.metaErr)} · Token delta = 0`,
     });
+    if (b.freshZeroSolBurnerSwap) {
+      const f = b.freshZeroSolBurnerSwap;
+      receiptRows.push({
+        step: "Fresh 0-SOL Browser Burner — 0.007 SOL Top-Up + Live Swap (2 mUSDC → NO)",
+        label: f.label,
+        signer: f.signer,
+        sig: f.signature,
+        proof: `Slot ${f.slot} · 0→7,000,000 lamports funding (${shortAddr(f.fundingSignature)}) · Actual −2.000000 mUSDC / +${f.actualNoOutUi} NO`,
+      });
+    }
   }
   if (ctrl?.receipts) {
     for (const item of ctrl.receipts) {
@@ -1923,7 +2428,8 @@ export function renderProofPage(manifest, liveCheck, liveMainnetCheck = null) {
         <div class="kpi"><div class="k">PREDICT Program</div><div class="v xs"><a href="${solscanAddr(manifest.programId, "mainnet-beta")}" target="_blank">${esc(shortAddr(manifest.programId))}</a></div></div>
         <div class="kpi"><div class="k">Mainnet RPC Slot</div><div class="v">${esc(liveMainnetCheck?.mainnetSlot ?? "—")}</div></div>
         <div class="kpi"><div class="k">Devnet RPC Slot</div><div class="v">${esc(liveCheck?.devnetSlot ?? "—")}</div></div>
-        <div class="kpi"><div class="k">Git Commit SHA</div><div class="v xs">${esc((manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
+        <div class="kpi"><div class="k">Live Build SHA</div><div class="v xs">${esc((manifest.buildCommitSha || manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
+        <div class="kpi"><div class="k">Proof Captured SHA</div><div class="v xs">${esc((manifest.proofCapturedCommit || manifest.commitSha || "").slice(0, 12) || "uncommitted")}</div></div>
       </div>
     </section>
 
