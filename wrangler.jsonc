@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "clearline-solana",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "SOLANA_DEVNET_FALLBACK_RPC": "https://api.devnet.solana.com",
+    "SOLANA_MAINNET_FALLBACK_RPC": "https://solana-rpc.publicnode.com",
+    "PHOENIX_API_BASE": "https://perp-api.phoenix.trade",
+    "PREDICT_FAUCET_URL": "https://pm-amm-devnet.vercel.app/api/faucet",
+    "PREDICT_PROGRAM_ID": "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y",
+    "DEVNET_MUSDC_MINT": "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ",
+    "CLEARLINE_REPO_URL": "https://github.com/duybao01/clearline-solana",
+    "CLEARLINE_APP_URL": "https://clearline-solana.tranduybaocloud2026.workers.dev"
+  }
+}

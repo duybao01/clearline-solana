@@ -1,0 +1,176 @@
+{
+  "completedAt": "2026-12-08T06:02:34.718Z",
+  "cluster": "devnet",
+  "programId": "GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y",
+  "collateralMint": "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ",
+  "role": "short_lifecycle_proof",
+  "market": {
+    "name": "ClearLine AVGO 1m Proof >= $313.78",
+    "marketId": 45493202805008,
+    "marketPda": "C3RbRAbSaEcmTZqbs86v1a6Y9eHb62cS3VzUJBZA42Qv",
+    "authority": "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs",
+    "yesMint": "4XwEzdhTrvzQXAZfWDFtk6xuUFXN7jEcL7seQe7WwW12",
+    "noMint": "6LZ9i9RZ1rzQHK3JcFEG2obgfK7WWwZPaAEPtAzCAREp",
+    "vault": "DZE3zzC8tfrWq7Tub7y4eXWMx49H2gVeWzzKavBLRgg4",
+    "startTs": 1796706447,
+    "endTs": 1796706787,
+    "endIso": "2026-12-08T05:13:07.000Z",
+    "seedDepositMusdc": 100,
+    "createSignature": "2qtJx3tdUttawJVTFHxCurPkRYt5aVRH2iqcEuHYjFe5bppaH7a9toin2XUxgm8rw9AJRjwa5HXHL3UVY4rvtg2f"
+  },
+  "resolutionRule": {
+    "underlying": "AVGO",
+    "strikeUsd": 313.78,
+    "comparison": "YES iff markClose >= strikeUsd, else NO",
+    "timeframe": "1m",
+    "includePartial": false,
+    "requireIsFinal": true,
+    "expectedCandleOpenMs": 1796706840000,
+    "expectedCandleOpenIso": "2026-12-08T05:14:00.000Z",
+    "expectedCandleCloseMs": 1796706900000,
+    "candleEndpoint": "https://perp-api.phoenix.trade/v1/candles_v2/AVGO?timeframe=1m&from=1796706780000&to=1796707020000&includePartial=false",
+    "observedCandle": {
+      "time": 1796706840000,
+      "open": 314.49,
+      "high": 314.54,
+      "low": 314.49,
+      "close": 314.54,
+      "markOpen": 314.39,
+      "markHigh": 314.53,
+      "markLow": 314.39,
+      "markClose": 314.53,
+      "volume": 0.019,
+      "volumeQuote": 5.97561,
+      "tradeCount": 2,
+      "isFinal": true
+    },
+    "winningSide": "yes",
+    "resolverAuthority": "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs"
+  },
+  "receipts": {
+    "allowedSwap": {
+      "label": "internal_qa_allowed_swap",
+      "signer": "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS",
+      "direction": "usdcToYes",
+      "amountInRaw": 5000000,
+      "quotedOutRaw": 9651542,
+      "minOutputRaw": 9555026,
+      "actualOutRaw": "9651330",
+      "signature": "3Ruvh5NThYF4VzVseJ1EwYrBYSmNxKMWErB5Mu77pjHwnx3ZdUaLuPaDdhKh2kNbpdPPde6xjBZJi8vxyv1PYB6E",
+      "slot": 530712286,
+      "tokenDeltas": {
+        "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ": {
+          "pre": "1000000000",
+          "post": "995000000",
+          "delta": "-5000000"
+        },
+        "4XwEzdhTrvzQXAZfWDFtk6xuUFXN7jEcL7seQe7WwW12": {
+          "pre": "0",
+          "post": "9651330",
+          "delta": "9651330"
+        },
+        "6LZ9i9RZ1rzQHK3JcFEG2obgfK7WWwZPaAEPtAzCAREp": {
+          "pre": "0",
+          "post": "0",
+          "delta": "0"
+        }
+      }
+    },
+    "rejected6007Swap": {
+      "label": "internal_qa_native_6007_rejection",
+      "signer": "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS",
+      "direction": "usdcToYes",
+      "amountInRaw": 5000000,
+      "signature": "2R2F89sUJjKZBxQDKmVktj618MAhkS2Dsbq8B6HuRnzrDbffsJzRBpgFqz6kbS5mgCjgm8W1Rxi2nMLx3agPaviV",
+      "slot": 530712291,
+      "metaErr": {
+        "InstructionError": [
+          3,
+          {
+            "Custom": 6007
+          }
+        ]
+      },
+      "allTokenDeltasZero": true,
+      "tokenDeltas": {
+        "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ": {
+          "pre": "995000000",
+          "post": "995000000",
+          "delta": "0"
+        },
+        "4XwEzdhTrvzQXAZfWDFtk6xuUFXN7jEcL7seQe7WwW12": {
+          "pre": "9651330",
+          "post": "9651330",
+          "delta": "0"
+        },
+        "6LZ9i9RZ1rzQHK3JcFEG2obgfK7WWwZPaAEPtAzCAREp": {
+          "pre": "0",
+          "post": "0",
+          "delta": "0"
+        }
+      }
+    },
+    "qaOppositeCoverageSwap": {
+      "label": "internal_qa_dual_side_coverage",
+      "note": "Internal QA holds both sides prior to observation strictly to guarantee positive mUSDC claim verification regardless of real future AVGO markClose.",
+      "signer": "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS",
+      "direction": "usdcToNo",
+      "amountInRaw": 5000000,
+      "signature": "8tQava8dBnSH5LUPA8t41LkiX9hdyhw84ig4aNp2fcPSSiYDphq5VyN11iMQtunsZm58R1B9MMk6yMQLyQAK5F7",
+      "slot": 530712296,
+      "tokenDeltas": {
+        "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ": {
+          "pre": "995000000",
+          "post": "990000000",
+          "delta": "-5000000"
+        },
+        "4XwEzdhTrvzQXAZfWDFtk6xuUFXN7jEcL7seQe7WwW12": {
+          "pre": "9651330",
+          "post": "9651330",
+          "delta": "0"
+        },
+        "6LZ9i9RZ1rzQHK3JcFEG2obgfK7WWwZPaAEPtAzCAREp": {
+          "pre": "0",
+          "post": "9948060",
+          "delta": "9948060"
+        }
+      }
+    },
+    "resolveMarket": {
+      "label": "deployer_resolve_from_final_phoenix_candle",
+      "signer": "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs",
+      "winningSide": "yes",
+      "signature": "5A5CsCd3ip1TDYb5u7fVeFYkdw9bSksWZcQe2g1rZ5wPTgfZmY99QKPjXnD3K9Bqq5nRYyWSbmvcF6xdp2q2myLc",
+      "slot": 530726002
+    },
+    "claimWinnings": {
+      "label": "internal_qa_positive_musdc_claim",
+      "signer": "88aazbFmMSdiX7c7gVp4SUiBPdcgBynaX2kZJLgd6LxS",
+      "signature": "2AuDptvbP2FC9Uduu1ExxmUhi1kudVAUh8zAiLwUwkqVFt3W7GxQqaCqtFUisHChspB4QZ87GNnevRi7dBWJ2MiK",
+      "slot": 530726020,
+      "musdcGainRaw": "9651330",
+      "musdcGainUi": 9.65133,
+      "tokenDeltas": {
+        "3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ": {
+          "pre": "990000000",
+          "post": "999651330",
+          "delta": "9651330"
+        },
+        "4XwEzdhTrvzQXAZfWDFtk6xuUFXN7jEcL7seQe7WwW12": {
+          "pre": "9651330",
+          "post": "0",
+          "delta": "-9651330"
+        },
+        "6LZ9i9RZ1rzQHK3JcFEG2obgfK7WWwZPaAEPtAzCAREp": {
+          "pre": "9948060",
+          "post": "0",
+          "delta": "-9948060"
+        }
+      }
+    }
+  },
+  "finalMarketState": {
+    "resolved": true,
+    "winner": "yes"
+  }
+}

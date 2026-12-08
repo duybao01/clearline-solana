@@ -1,0 +1,651 @@
+/**
+ * ClearLine Cloudflare Worker Backend
+ * Routes:
+ *   GET  /                 - AVGO Catalyst Decision & Execution Desk UI
+ *   GET  /proof            - Live RPC-checked Proof & Verification Page
+ *   GET  /health           - Service & config healthcheck
+ *   GET  /api/markets      - Live Devnet RPC decode of Earnings, Practice, and Short Lifecycle markets
+ *   GET  /api/decision     - Live Phoenix Mainnet + Devnet pm-AMM decision JSON (same schema as UI + download)
+ *   GET  /api/proof.json   - Canonical machine-readable submission manifest
+ *   POST /api/faucet       - PREDICT Devnet mUSDC faucet + strictly capped micro-SOL gas drip when sol=0
+ *   POST /api/swap/prepare - Fresh live-quoted unsigned GV1FMGHR::swap transaction + pre-sign card
+ *   POST /api/rpc/devnet   - Strictly allowlisted Devnet JSON-RPC proxy (never leaks RPC keys)
+ */
+
+import { fetchAvgoCandles, fetchAvgoConfig, fetchAvgoOrderbook, fetchPhoenixTrader } from "./phoenix.mjs";
+import {
+  MUSDC_MINT,
+  PM_AMM_PROGRAM_ID,
+  buildPmAmmSizeCurve,
+  decodeMarketAccount,
+  marketState,
+  quoteSwap,
+} from "./pm-amm-core.mjs";
+import { evaluateDecision, parsePhoenixAvgoTrader } from "./decision-engine.mjs";
+import { buildSignedGasDripTx, buildUnsignedSwapTx } from "./solana-tx.mjs";
+import { PROOF_MANIFEST } from "./proof-data.mjs";
+import { renderDeskPage, renderProofPage } from "./ui.mjs";
+
+const ALLOWED_DEVNET_RPC_METHODS = new Set([
+  "getBalance",
+  "getTokenAccountsByOwner",
+  "getSignatureStatuses",
+  "getTransaction",
+  "sendTransaction",
+  "getLatestBlockhash",
+  "getSlot",
+  "getBlockTime",
+  "getAccountInfo",
+]);
+
+const GAS_DRIP_LAMPORTS = 4_000_000; // 0.004 SOL (enough for ATA init + several swaps)
+const MIN_SOL_SKIP_DRIP = 3_000_000; // skip drip if wallet already >= 0.003 SOL
+const DRIP_WALLET_COOLDOWN_MS = 60 * 60 * 1000;
+const DRIP_IP_COOLDOWN_MS = 10 * 60 * 1000;
+const dripWalletHistory = new Map();
+const dripIpHistory = new Map();
+
+function sanitizeError(err) {
+  return String(err?.message || err || "Unknown error")
+    .replace(/api-key=[^&\s"']+/gi, "api-key=[REDACTED]")
+    .replace(/https?:\/\/[^\s"']*helius[^\s"']*/gi, "[RPC_REDACTED]");
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+      ...extraHeaders,
+    },
+  });
+}
+
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function getDevnetRpcUrl(env) {
+  return env?.HELIUS_DEVNET_RPC || env?.SOLANA_DEVNET_FALLBACK_RPC || "https://api.devnet.solana.com";
+}
+
+async function devnetRpc(env, method, params) {
+  const url = getDevnetRpcUrl(env);
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Devnet RPC HTTP ${res.status}`);
+  }
+  const body = await res.json();
+  if (body.error) {
+    throw new Error(`Devnet RPC error ${body.error.code ?? ""}: ${body.error.message ?? JSON.stringify(body.error)}`);
+  }
+  return body.result;
+}
+
+async function fetchLiveChainClock(env) {
+  const slot = await devnetRpc(env, "getSlot", [{ commitment: "confirmed" }]);
+  let blockTime = null;
+  try {
+    blockTime = await devnetRpc(env, "getBlockTime", [slot]);
+  } catch {
+    blockTime = null;
+  }
+  return {
+    slot,
+    nowTs: typeof blockTime === "number" && blockTime > 0 ? blockTime : Math.floor(Date.now() / 1000),
+    timeSource: typeof blockTime === "number" && blockTime > 0 ? "devnet_block_time" : "edge_clock_fallback",
+  };
+}
+
+async function loadLiveMarkets(env) {
+  const mkts = PROOF_MANIFEST.markets || {};
+  const lc = PROOF_MANIFEST.shortLifecycle || null;
+  const ctrl = PROOF_MANIFEST.timelockController || null;
+
+  const entries = [];
+  if (mkts.avgoEarnings?.marketPda) {
+    entries.push({ key: "earnings", meta: mkts.avgoEarnings });
+  }
+  if (mkts.avgoPractice?.marketPda) {
+    entries.push({ key: "practice", meta: mkts.avgoPractice });
+  }
+  if (lc?.market?.marketPda) {
+    entries.push({ key: "shortLifecycle", meta: { ...lc.market, role: "short_lifecycle_proof", resolutionContract: lc.resolutionRule } });
+  }
+  if (ctrl?.lockedMarket?.marketPda) {
+    entries.push({ key: "controllerLocked", meta: ctrl.lockedMarket });
+  }
+
+  const [clock, accountsRes] = await Promise.all([
+    fetchLiveChainClock(env),
+    entries.length
+      ? devnetRpc(env, "getMultipleAccounts", [entries.map((e) => e.meta.marketPda), { encoding: "base64", commitment: "confirmed" }])
+      : Promise.resolve({ context: { slot: 0 }, value: [] }),
+  ]);
+
+  const result = {};
+  for (let i = 0; i < entries.length; i++) {
+    const { key, meta } = entries[i];
+    const acct = accountsRes?.value?.[i];
+    if (!acct?.data?.[0]) {
+      result[key] = { ...meta, liveStatus: "NOT_FOUND_ON_RPC", decoded: null, state: null };
+      continue;
+    }
+    const decoded = decodeMarketAccount(acct.data[0]);
+    const st = marketState(decoded, clock.nowTs);
+    const tradable = !st.resolved && !st.expired && st.lEff > 0;
+    const curveYes = buildPmAmmSizeCurve(st, "usdcToYes", [1, 10, 50], clock.nowTs, 100);
+    const curveNo = buildPmAmmSizeCurve(st, "usdcToNo", [1, 10, 50], clock.nowTs, 100);
+    result[key] = {
+      key,
+      role: meta.role,
+      name: decoded.name || meta.name,
+      marketPda: meta.marketPda,
+      authority: decoded.authority,
+      collateralMint: decoded.collateralMint,
+      yesMint: decoded.yesMint,
+      noMint: decoded.noMint,
+      vault: decoded.vault,
+      startTs: decoded.startTs,
+      endTs: decoded.endTs,
+      endIso: new Date(decoded.endTs * 1000).toISOString(),
+      initialPriceBps: decoded.initialPriceBps,
+      resolved: st.resolved,
+      expired: st.expired,
+      winner: st.winner,
+      tradable,
+      secondsLeft: st.secondsLeft,
+      spotPriceYes: Math.round(st.priceYes * 1e6) / 1e6,
+      spotPriceNo: Math.round(st.priceNo * 1e6) / 1e6,
+      lEffUi: Math.round((st.lEff / 1e6) * 100) / 100,
+      liveStatus: st.resolved ? `RESOLVED_${(st.winner || "").toUpperCase()}` : st.expired ? "PENDING_RESOLUTION_TRADING_CLOSED" : "OPEN_TRADABLE",
+      resolutionContract: meta.resolutionContract || null,
+      createSignature: meta.createSignature || null,
+      curveYes,
+      curveNo,
+      // Keep raw numeric state for engine consumption
+      _state: st,
+      _decoded: {
+        authority: decoded.authority,
+        collateralMint: decoded.collateralMint,
+        yesMint: decoded.yesMint,
+        noMint: decoded.noMint,
+        vault: decoded.vault,
+        name: decoded.name,
+        endTs: decoded.endTs,
+      },
+    };
+  }
+
+  return {
+    capturedAt: new Date().toISOString(),
+    devnetSlot: accountsRes?.context?.slot ?? clock.slot,
+    chainNowTs: clock.nowTs,
+    timeSource: clock.timeSource,
+    programId: PM_AMM_PROGRAM_ID,
+    collateralMint: MUSDC_MINT,
+    markets: result,
+  };
+}
+
+function stripInternal(m) {
+  if (!m) return null;
+  const copy = { ...m };
+  delete copy._state;
+  delete copy._decoded;
+  return copy;
+}
+
+async function handleApiDecision(url, env) {
+  const sp = url.searchParams;
+  const wallet = (sp.get("wallet") || "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm").trim();
+  const subParam = sp.get("sub");
+  const marketKey = sp.get("market") === "practice" ? "practice" : "earnings";
+  const slippageBps = Math.max(10, Math.min(2000, Number(sp.get("slippageBps") || 100) || 100));
+  const minExp = Math.max(0, Math.min(1, Number(sp.get("minExp") ?? 0.6)));
+  const funding = Number(sp.get("funding") || 0) || 0;
+  const stressMode = sp.get("stressMode") === "1";
+  const stressQty = stressMode ? Math.max(0.001, Math.min(500, Number(sp.get("stressQty") || 10) || 10)) : null;
+  const stressSide = stressMode && (sp.get("stressSide") === "LONG" || sp.get("stressSide") === "SHORT") ? sp.get("stressSide") : null;
+
+  const [cfgRes, obRes, traderRes, candlesRes, mktsRes] = await Promise.all([
+    fetchAvgoConfig(60),
+    fetchAvgoOrderbook(10),
+    fetchPhoenixTrader(wallet, 5),
+    fetchAvgoCandles({ timeframe: "1m", includePartial: false, ttlSec: 15 }).catch(() => null),
+    loadLiveMarkets(env),
+  ]);
+
+  let trader = parsePhoenixAvgoTrader(traderRes.rawTrader, cfgRes.config, subParam);
+  let positionMode = "LIVE_PHOENIX_WALLET";
+  let positionModeLabel = "Live Phoenix Mainnet Wallet (side, qty, subaccount read live from /v1/trader/state)";
+
+  if (stressMode && stressQty) {
+    const baseLotsDiv = 10 ** (cfgRes.config.baseLotsDecimals ?? 3);
+    const chosenSide = stressSide || (trader.side !== "FLAT" ? trader.side : "SHORT");
+    const lots = Math.round(stressQty * baseLotsDiv) * (chosenSide === "SHORT" ? -1 : 1);
+    positionMode = "HYPOTHETICAL_SIZE_STRESS_TEST";
+    positionModeLabel = `Hypothetical Size Stress-Test (${chosenSide} ${stressQty} AVGO on LIVE Phoenix L2 + LIVE Devnet pm-AMM pool — NOT live wallet qty)`;
+    trader = {
+      ...trader,
+      side: chosenSide,
+      basePositionLots: lots,
+      qtyAvgo: stressQty,
+      activePosition: {
+        ...(trader.activePosition || {}),
+        subaccountIndex: trader.subaccountIndex ?? 0,
+        basePositionLots: lots,
+        qtyAvgo: stressQty,
+        signedQtyAvgo: chosenSide === "SHORT" ? -stressQty : stressQty,
+        side: chosenSide,
+        entryPriceUsd: obRes.orderbook.mid,
+        derivedMarkUsd: obRes.orderbook.mid,
+        positionValueUsd: Math.round(stressQty * obRes.orderbook.mid * (chosenSide === "SHORT" ? -1 : 1) * 1e6) / 1e6,
+        liquidationPriceUsd: null,
+        liquidationStatus: "NOT_APPLICABLE_STRESS_TEST",
+      },
+    };
+  }
+
+  const selectedMkt = mktsRes.markets[marketKey] || mktsRes.markets.practice || mktsRes.markets.earnings;
+  const practiceMkt = mktsRes.markets.practice || null;
+  // Use selected market for decision; if selected market is closed/expired, also attach open practice market for live execution
+  const decisionPmState = selectedMkt?._state || practiceMkt?._state || null;
+  const strike = Number(sp.get("strike")) || selectedMkt?.resolutionContract?.strikeUsd || 325;
+
+  // Smart default maxLoss if omitted: calibrated to ~52% of far-adverse Hold loss so decision tradeoffs are immediately visible
+  const S0Est = trader?.activePosition?.derivedMarkUsd ?? obRes.orderbook.mid;
+  const farMoveEst = trader.side === "SHORT" ? Math.max(S0Est * 1.15, strike * 1.08) - S0Est : S0Est - Math.min(S0Est * 0.85, strike * 0.92);
+  const autoMaxLoss = trader.qtyAvgo > 0 ? Math.max(0.05, Math.round(trader.qtyAvgo * Math.max(farMoveEst, 20) * 0.52 * 10000) / 10000) : 1;
+  const maxLossParam = sp.get("maxLoss");
+  const maxAcceptableLossUsd = maxLossParam !== null && maxLossParam !== "" && Number.isFinite(Number(maxLossParam))
+    ? Math.max(0.01, Number(maxLossParam))
+    : autoMaxLoss;
+
+  const latestFinalBar = (candlesRes?.candles?.bars || []).filter((b) => b.isFinal).slice(-1)[0] || null;
+  const decision = evaluateDecision({
+    trader,
+    orderbook: obRes.orderbook,
+    pmMarket: decisionPmState,
+    nowTs: mktsRes.chainNowTs,
+    strike,
+    maxAcceptableLossUsd,
+    minExposureRatio: minExp,
+    slippageBps,
+    fundingAssumptionUsd: funding,
+    tickSizeUsd: cfgRes.config.tickSizeUsd,
+  });
+
+  // Compute recommended live execution target (fallback to Practice if Earnings is closed!)
+  const executionMarket = selectedMkt?.tradable ? selectedMkt : (practiceMkt?.tradable ? practiceMkt : selectedMkt);
+  const earningsClosedRedirect = Boolean(selectedMkt && !selectedMkt.tradable && practiceMkt?.tradable);
+
+  return {
+    schemaVersion: "clearline-decision-v1",
+    capturedAt: new Date().toISOString(),
+    commitSha: PROOF_MANIFEST.commitSha,
+    positionMode,
+    positionModeLabel,
+    snapshots: {
+      phoenixConfig: { fetchedAt: cfgRes.fetchedAt, ageSeconds: cfgRes.ageSeconds, cacheHit: cfgRes.cacheHit, earningsDatesV2: cfgRes.config.earningsDatesV2, takerFee: cfgRes.config.takerFee, baseLotsDecimals: cfgRes.config.baseLotsDecimals },
+      phoenixOrderbook: { slot: obRes.orderbook.slot, fetchedAt: obRes.fetchedAt, ageSeconds: obRes.ageSeconds, cacheHit: obRes.cacheHit, topBid: obRes.orderbook.topBid, topAsk: obRes.orderbook.topAsk, mid: obRes.orderbook.mid, bidCount: obRes.orderbook.bidCount, askCount: obRes.orderbook.askCount },
+      phoenixTrader: { wallet, slot: traderRes.rawTrader?.slot ?? null, fetchedAt: traderRes.fetchedAt, ageSeconds: traderRes.ageSeconds, cacheHit: traderRes.cacheHit },
+      phoenixLatestFinal1mCandle: latestFinalBar,
+      devnetPmAmm: { slot: mktsRes.devnetSlot, chainNowTs: mktsRes.chainNowTs, timeSource: mktsRes.timeSource },
+    },
+    selectedMarket: stripInternal(selectedMkt),
+    executionMarket: stripInternal(executionMarket),
+    earningsClosedRedirect,
+    decision,
+  };
+}
+
+async function handleApiFaucet(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+  const wallet = String(body?.wallet || "").trim();
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(wallet)) {
+    return jsonResponse({ ok: false, error: "Invalid Solana Devnet wallet address" }, 400);
+  }
+
+  const faucetUrl = env?.PREDICT_FAUCET_URL || "https://pm-amm-devnet.vercel.app/api/faucet";
+  let faucetStatus = 500;
+  let faucetData = {};
+  try {
+    const fRes = await fetch(faucetUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wallet }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    faucetStatus = fRes.status;
+    faucetData = await fRes.json().catch(() => ({}));
+  } catch (err) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: `PREDICT Devnet faucet unreachable: ${sanitizeError(err)}`,
+        retryAfterSeconds: 30,
+        historicalReceiptsUrl: "/proof",
+      },
+      502,
+    );
+  }
+
+  if (faucetStatus === 429) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: faucetData?.error || "PREDICT Devnet faucet rate-limited (HTTP 429). Wait and retry, or inspect verified historical receipts on /proof.",
+        upstreamStatus: 429,
+        retryAfterSeconds: Number(faucetData?.retryAfterSeconds || 60),
+        historicalReceiptsUrl: "/proof",
+      },
+      429,
+    );
+  }
+
+  if (faucetStatus >= 400 || !faucetData?.ok) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: faucetData?.error || `PREDICT Devnet faucet returned HTTP ${faucetStatus}`,
+        upstreamStatus: faucetStatus,
+        historicalReceiptsUrl: "/proof",
+      },
+      faucetStatus >= 400 ? faucetStatus : 502,
+    );
+  }
+
+  // Check if wallet needs Devnet micro-SOL gas drip (when PREDICT faucet sol reserve is dry)
+  let gasDrip = { attempted: false, sent: false, reason: "faucet_supplied_sol" };
+  try {
+    const balRes = await devnetRpc(env, "getBalance", [wallet, { commitment: "confirmed" }]);
+    const balLamports = Number(balRes?.value || 0);
+    if (balLamports >= MIN_SOL_SKIP_DRIP) {
+      gasDrip = { attempted: false, sent: false, reason: "wallet_already_has_gas", balanceSol: balLamports / 1e9 };
+    } else if (!env?.DEVNET_GAS_FUNDER_SECRET) {
+      gasDrip = { attempted: false, sent: false, reason: "gas_drip_not_configured" };
+    } else {
+      const now = Date.now();
+      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+      const lastW = dripWalletHistory.get(wallet) || 0;
+      const ipHits = (dripIpHistory.get(ip) || []).filter((t) => now - t < DRIP_IP_COOLDOWN_MS);
+      if (now - lastW < DRIP_WALLET_COOLDOWN_MS) {
+        gasDrip = { attempted: true, sent: false, reason: "wallet_cooldown", retryAfterSeconds: Math.ceil((DRIP_WALLET_COOLDOWN_MS - (now - lastW)) / 1000) };
+      } else if (ipHits.length >= 4) {
+        gasDrip = { attempted: true, sent: false, reason: "ip_rate_limited", retryAfterSeconds: Math.ceil((DRIP_IP_COOLDOWN_MS - (now - ipHits[0])) / 1000) };
+      } else {
+        const secretArr = JSON.parse(env.DEVNET_GAS_FUNDER_SECRET);
+        const bh = await devnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]);
+        const signed = buildSignedGasDripTx({
+          funderSecretArray: secretArr,
+          recipientPubkeyStr: wallet,
+          lamports: GAS_DRIP_LAMPORTS,
+          recentBlockhash: bh.value.blockhash,
+        });
+        const sig = await devnetRpc(env, "sendTransaction", [signed.rawBase64, { encoding: "base64", preflightCommitment: "confirmed" }]);
+        dripWalletHistory.set(wallet, now);
+        ipHits.push(now);
+        dripIpHistory.set(ip, ipHits);
+        gasDrip = {
+          attempted: true,
+          sent: true,
+          lamports: GAS_DRIP_LAMPORTS,
+          sol: GAS_DRIP_LAMPORTS / 1e9,
+          signature: sig,
+          funder: signed.funderPubkey,
+          note: "Devnet-only micro-SOL gas top-up (PREDICT faucet SOL reserve was 0).",
+        };
+      }
+    }
+  } catch (err) {
+    gasDrip = { attempted: true, sent: false, reason: sanitizeError(err) };
+  }
+
+  return jsonResponse({
+    ok: true,
+    cluster: "devnet",
+    wallet,
+    musdc: {
+      amount: faucetData.amount ?? 1000,
+      signature: faucetData.signature ?? null,
+      upstreamSol: faucetData.sol ?? 0,
+      upstreamSolSkipped: faucetData.solSkipped ?? null,
+    },
+    gasDrip,
+  });
+}
+
+async function handleApiSwapPrepare(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+  }
+  const signer = String(body?.signer || "").trim();
+  const marketKey = body?.marketKey === "earnings" ? "earnings" : "practice";
+  const direction = body?.direction === "usdcToNo" ? "usdcToNo" : "usdcToYes";
+  const amountInUsdc = Number(body?.amountInUsdc);
+  const slippageBps = Math.max(10, Math.min(2000, Number(body?.slippageBps || 100)));
+  const mode = body?.mode === "test_6007" ? "test_6007" : "normal";
+
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(signer)) {
+    return jsonResponse({ ok: false, error: "Invalid signer pubkey" }, 400);
+  }
+  if (!Number.isFinite(amountInUsdc) || amountInUsdc <= 0 || amountInUsdc > 200) {
+    return jsonResponse({ ok: false, error: "amountInUsdc must be between 0.01 and 200 mUSDC" }, 400);
+  }
+
+  // Always read FRESH chain market state & blockhash right before signing
+  const [mktsRes, bhRes] = await Promise.all([
+    loadLiveMarkets(env),
+    devnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]),
+  ]);
+
+  const mkt = mktsRes.markets[marketKey];
+  if (!mkt || !mkt._state) {
+    return jsonResponse({ ok: false, error: `Market '${marketKey}' not found on Devnet` }, 404);
+  }
+  if (!mkt.tradable) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: `Market '${mkt.name}' is not tradable (${mkt.liveStatus}). Switch to AVGO Practice Market to execute a live Devnet swap.`,
+        practiceMarketPda: mktsRes.markets.practice?.marketPda || null,
+      },
+      409,
+    );
+  }
+
+  const amountInRaw = Math.round(amountInUsdc * 1e6);
+  const quote = quoteSwap(mkt._state, direction, amountInRaw, mktsRes.chainNowTs, slippageBps);
+  const effectiveMinOutRaw = mode === "test_6007" ? quote.outRaw * 2 : quote.minOutputRaw;
+
+  const built = buildUnsignedSwapTx({
+    signerPubkeyStr: signer,
+    marketPdaStr: mkt.marketPda,
+    marketDecoded: mkt._decoded,
+    direction,
+    amountInRaw: quote.amountInRaw,
+    minOutputRaw: effectiveMinOutRaw,
+    recentBlockhash: bhRes.value.blockhash,
+  });
+
+  return jsonResponse({
+    ok: true,
+    mode,
+    cluster: "devnet",
+    programId: PM_AMM_PROGRAM_ID,
+    messageBase64: built.messageBase64,
+    accounts: built.accounts,
+    blockhash: bhRes.value.blockhash,
+    lastValidBlockHeight: bhRes.value.lastValidBlockHeight,
+    quote: {
+      ...quote,
+      effectiveMinOutputRaw: effectiveMinOutRaw,
+      effectiveMinOutputUi: effectiveMinOutRaw / 1e6,
+    },
+    preSignCard: {
+      cluster: "Solana Devnet (Test Tokens — NOT Mainnet Cash)",
+      programId: PM_AMM_PROGRAM_ID,
+      marketPda: mkt.marketPda,
+      marketName: mkt.name,
+      marketRole: mkt.role,
+      marketEndIso: mkt.endIso,
+      collateralMint: mkt.collateralMint,
+      direction,
+      tokenSide: direction === "usdcToYes" ? "YES" : "NO",
+      maxSpendMusdc: quote.amountInUi,
+      expectedOutShares: quote.outUi,
+      minOutputShares: effectiveMinOutRaw / 1e6,
+      minOutputRaw: effectiveMinOutRaw,
+      amountInRaw: quote.amountInRaw,
+      pricePerShare: quote.pricePerShare,
+      maxPricePerShare: effectiveMinOutRaw > 0 ? quote.amountInRaw / effectiveMinOutRaw : null,
+      slippageBps: mode === "test_6007" ? "IMPOSSIBLE (200% — deliberate 6007 test)" : slippageBps,
+      quotedAtChainTs: mktsRes.chainNowTs,
+      quotedAtIso: new Date(mktsRes.chainNowTs * 1000).toISOString(),
+      expiresInSeconds: 45,
+    },
+  });
+}
+
+async function handleApiRpcProxy(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+  const method = body?.method;
+  if (typeof method !== "string" || !ALLOWED_DEVNET_RPC_METHODS.has(method)) {
+    return jsonResponse(
+      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32601, message: `Method '${method}' is not allowlisted on ClearLine Devnet proxy.` } },
+      403,
+    );
+  }
+  const params = Array.isArray(body?.params) ? body.params : [];
+  try {
+    const result = await devnetRpc(env, method, params);
+    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, result }, 200);
+  } catch (err) {
+    return jsonResponse(
+      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32000, message: sanitizeError(err) } },
+      502,
+    );
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+        },
+      });
+    }
+
+    try {
+      if (pathname === "/health") {
+        return jsonResponse({
+          ok: true,
+          service: "clearline-solana",
+          cluster: "devnet",
+          phoenixCluster: "mainnet-beta (read-only)",
+          programId: PM_AMM_PROGRAM_ID,
+          collateralMint: MUSDC_MINT,
+          commitSha: PROOF_MANIFEST.commitSha,
+          markets: {
+            avgoEarnings: PROOF_MANIFEST.markets?.avgoEarnings?.marketPda || null,
+            avgoPractice: PROOF_MANIFEST.markets?.avgoPractice?.marketPda || null,
+            shortLifecycle: PROOF_MANIFEST.shortLifecycle?.market?.marketPda || null,
+            controllerLocked: PROOF_MANIFEST.timelockController?.lockedMarket?.marketPda || null,
+          },
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      if (pathname === "/api/markets" && request.method === "GET") {
+        const res = await loadLiveMarkets(env);
+        const clean = {};
+        for (const [k, v] of Object.entries(res.markets)) clean[k] = stripInternal(v);
+        return jsonResponse({ ...res, markets: clean });
+      }
+
+      if (pathname === "/api/decision" && request.method === "GET") {
+        const payload = await handleApiDecision(url, env);
+        return jsonResponse(payload);
+      }
+
+      if (pathname === "/api/proof.json" && request.method === "GET") {
+        const live = await loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err) }));
+        const liveSummary = {};
+        if (live.markets) {
+          for (const [k, v] of Object.entries(live.markets)) liveSummary[k] = stripInternal(v);
+        }
+        return jsonResponse({
+          ...PROOF_MANIFEST,
+          liveRpcCheck: live.error ? { ok: false, error: live.error } : { ok: true, devnetSlot: live.devnetSlot, chainNowTs: live.chainNowTs, markets: liveSummary },
+        });
+      }
+
+      if (pathname === "/api/faucet" && request.method === "POST") {
+        return await handleApiFaucet(request, env);
+      }
+
+      if (pathname === "/api/swap/prepare" && request.method === "POST") {
+        return await handleApiSwapPrepare(request, env);
+      }
+
+      if (pathname === "/api/rpc/devnet" && request.method === "POST") {
+        return await handleApiRpcProxy(request, env);
+      }
+
+      if (pathname === "/proof" && request.method === "GET") {
+        const live = await loadLiveMarkets(env).catch((err) => ({ error: sanitizeError(err), markets: {} }));
+        const cleanMarkets = {};
+        for (const [k, v] of Object.entries(live.markets || {})) cleanMarkets[k] = stripInternal(v);
+        return htmlResponse(renderProofPage(PROOF_MANIFEST, { ...live, markets: cleanMarkets }));
+      }
+
+      if (pathname === "/" && request.method === "GET") {
+        const initial = await handleApiDecision(url, env).catch((err) => ({ error: sanitizeError(err) }));
+        const liveMkts = await loadLiveMarkets(env).catch(() => ({ markets: {} }));
+        const cleanMarkets = {};
+        for (const [k, v] of Object.entries(liveMkts.markets || {})) cleanMarkets[k] = stripInternal(v);
+        return htmlResponse(renderDeskPage(PROOF_MANIFEST, initial, cleanMarkets));
+      }
+
+      return jsonResponse({ ok: false, error: "Not found" }, 404);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: sanitizeError(err) }, 500);
+    }
+  },
+};

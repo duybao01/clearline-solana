@@ -1,0 +1,840 @@
+{
+  "capturedAt": "2026-12-08T05:01:22.994Z",
+  "deployer": {
+    "address": "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs",
+    "devnetSlot": 530710749,
+    "solLamports": 5000000000,
+    "solUi": 5,
+    "musdcRaw": 1000000000,
+    "musdcUi": 1000
+  },
+  "phoenixAvgo": {
+    "config": {
+      "symbol": "AVGO",
+      "assetId": 66,
+      "marketPubkey": "2YrxmiNkyd7ikCorvw2acVyQqRocX9yrvwveX4hxCQZ5",
+      "marketStatus": "active",
+      "tickSize": 10,
+      "tickSizeUsd": 0.01,
+      "baseLotsDecimals": 3,
+      "takerFee": 0.00035,
+      "makerFee": 0.00005,
+      "riskFactors": {
+        "maintenance": 50,
+        "maintenanceBps": 5000,
+        "backstop": 20,
+        "backstopBps": 2000,
+        "highRisk": 10,
+        "highRiskBps": 1000,
+        "upnl": 100,
+        "upnlBps": 10000,
+        "upnlForWithdrawals": 1,
+        "upnlForWithdrawalsBps": 100,
+        "cancelOrder": 75,
+        "cancelOrderBps": 7500
+      },
+      "statsSnapshot": {
+        "slot": 478866145,
+        "slotIndex": 199,
+        "openInterestBaseLots": "41029",
+        "fundingStartIntervalTimestamp": "1796706000",
+        "cumulativeFundingRate": "20702"
+      },
+      "earningsDatesV2": [
+        {
+          "date": "2026-12-09",
+          "time": "amc"
+        }
+      ]
+    },
+    "orderbook": {
+      "slot": 478866145,
+      "bidCount": 58,
+      "askCount": 54,
+      "bids": [
+        [
+          313.88,
+          0.97
+        ],
+        [
+          313.71,
+          6.789
+        ],
+        [
+          313.61,
+          25.216
+        ],
+        [
+          313.45,
+          29.095
+        ],
+        [
+          313.28,
+          38.794
+        ],
+        [
+          313.02,
+          61.1
+        ],
+        [
+          312.7,
+          113.796
+        ],
+        [
+          312.01,
+          300.976
+        ],
+        [
+          308.91,
+          22.63
+        ],
+        [
+          308.9,
+          22.63
+        ],
+        [
+          308.89,
+          22.63
+        ],
+        [
+          308.88,
+          22.63
+        ],
+        [
+          308.87,
+          22.63
+        ],
+        [
+          308.86,
+          22.63
+        ],
+        [
+          308.85,
+          22.63
+        ],
+        [
+          308.84,
+          22.63
+        ],
+        [
+          308.83,
+          22.63
+        ],
+        [
+          308.82,
+          22.63
+        ],
+        [
+          308.81,
+          22.63
+        ],
+        [
+          308.8,
+          22.63
+        ],
+        [
+          308.79,
+          22.63
+        ],
+        [
+          308.78,
+          22.63
+        ],
+        [
+          308.77,
+          22.63
+        ],
+        [
+          308.76,
+          22.63
+        ],
+        [
+          308.75,
+          22.63
+        ],
+        [
+          308.74,
+          22.63
+        ],
+        [
+          308.73,
+          22.63
+        ],
+        [
+          308.72,
+          22.63
+        ],
+        [
+          308.71,
+          22.63
+        ],
+        [
+          308.7,
+          22.63
+        ],
+        [
+          308.69,
+          22.63
+        ],
+        [
+          308.68,
+          22.63
+        ],
+        [
+          308.67,
+          22.63
+        ],
+        [
+          308.66,
+          22.63
+        ],
+        [
+          308.65,
+          22.63
+        ],
+        [
+          308.64,
+          22.63
+        ],
+        [
+          308.63,
+          22.63
+        ],
+        [
+          308.62,
+          22.63
+        ],
+        [
+          308.61,
+          22.63
+        ],
+        [
+          308.6,
+          22.63
+        ],
+        [
+          308.59,
+          22.63
+        ],
+        [
+          308.58,
+          22.63
+        ],
+        [
+          308.57,
+          22.63
+        ],
+        [
+          308.56,
+          22.63
+        ],
+        [
+          308.55,
+          22.63
+        ],
+        [
+          308.54,
+          22.63
+        ],
+        [
+          308.53,
+          22.63
+        ],
+        [
+          308.52,
+          22.63
+        ],
+        [
+          308.51,
+          22.63
+        ],
+        [
+          308.5,
+          22.63
+        ],
+        [
+          308.49,
+          22.63
+        ],
+        [
+          308.48,
+          22.63
+        ],
+        [
+          308.47,
+          22.63
+        ],
+        [
+          308.46,
+          22.63
+        ],
+        [
+          308.45,
+          22.63
+        ],
+        [
+          308.44,
+          14.083
+        ],
+        [
+          307.36,
+          640.304
+        ],
+        [
+          281,
+          0.148
+        ]
+      ],
+      "asks": [
+        [
+          314,
+          0.97
+        ],
+        [
+          314.14,
+          6.789
+        ],
+        [
+          314.24,
+          25.216
+        ],
+        [
+          314.4,
+          25.863
+        ],
+        [
+          314.57,
+          38.794
+        ],
+        [
+          314.86,
+          64.333
+        ],
+        [
+          315.36,
+          107.33
+        ],
+        [
+          316.18,
+          300.976
+        ],
+        [
+          319.28,
+          22.63
+        ],
+        [
+          319.29,
+          22.63
+        ],
+        [
+          319.3,
+          22.63
+        ],
+        [
+          319.31,
+          22.63
+        ],
+        [
+          319.32,
+          22.63
+        ],
+        [
+          319.33,
+          22.63
+        ],
+        [
+          319.34,
+          22.63
+        ],
+        [
+          319.35,
+          22.63
+        ],
+        [
+          319.36,
+          22.63
+        ],
+        [
+          319.37,
+          22.63
+        ],
+        [
+          319.38,
+          22.63
+        ],
+        [
+          319.39,
+          22.63
+        ],
+        [
+          319.4,
+          22.63
+        ],
+        [
+          319.41,
+          22.63
+        ],
+        [
+          319.42,
+          22.63
+        ],
+        [
+          319.43,
+          22.63
+        ],
+        [
+          319.44,
+          22.63
+        ],
+        [
+          319.45,
+          22.63
+        ],
+        [
+          319.46,
+          22.63
+        ],
+        [
+          319.47,
+          22.63
+        ],
+        [
+          319.48,
+          22.63
+        ],
+        [
+          319.49,
+          22.63
+        ],
+        [
+          319.5,
+          22.63
+        ],
+        [
+          319.51,
+          22.63
+        ],
+        [
+          319.52,
+          22.63
+        ],
+        [
+          319.53,
+          22.63
+        ],
+        [
+          319.54,
+          22.63
+        ],
+        [
+          319.55,
+          22.63
+        ],
+        [
+          319.56,
+          22.63
+        ],
+        [
+          319.57,
+          22.63
+        ],
+        [
+          319.58,
+          22.63
+        ],
+        [
+          319.59,
+          22.63
+        ],
+        [
+          319.6,
+          22.63
+        ],
+        [
+          319.61,
+          22.63
+        ],
+        [
+          319.62,
+          22.63
+        ],
+        [
+          319.63,
+          22.63
+        ],
+        [
+          319.64,
+          22.63
+        ],
+        [
+          319.65,
+          22.63
+        ],
+        [
+          319.66,
+          22.63
+        ],
+        [
+          319.67,
+          22.63
+        ],
+        [
+          319.68,
+          22.63
+        ],
+        [
+          319.69,
+          22.63
+        ],
+        [
+          319.7,
+          22.63
+        ],
+        [
+          319.71,
+          22.63
+        ],
+        [
+          319.72,
+          12.41
+        ],
+        [
+          319.86,
+          640.304
+        ]
+      ]
+    },
+    "candles15m": {
+      "symbol": "AVGO",
+      "timeframe": "15m",
+      "from": 1796702481524,
+      "to": 1796706081524,
+      "bars": [
+        {
+          "time": 1796703300000,
+          "open": 313.33,
+          "high": 313.7,
+          "low": 313.02,
+          "close": 313.43,
+          "markOpen": 312.95,
+          "markHigh": 313.59,
+          "markLow": 312.94,
+          "markClose": 313.27,
+          "volume": 0.171,
+          "volumeQuote": 53.57789,
+          "tradeCount": 18,
+          "isFinal": true
+        },
+        {
+          "time": 1796704200000,
+          "open": 313.51,
+          "high": 314.14,
+          "low": 313.47,
+          "close": 313.68,
+          "markOpen": 313.27,
+          "markHigh": 314.09,
+          "markLow": 313.05,
+          "markClose": 313.68,
+          "volume": 0.173,
+          "volumeQuote": 54.2957,
+          "tradeCount": 17,
+          "isFinal": true
+        },
+        {
+          "time": 1796705100000,
+          "open": 313.68,
+          "high": 314.18,
+          "low": 313.47,
+          "close": 313.74,
+          "markOpen": 313.68,
+          "markHigh": 314.14,
+          "markLow": 313.36,
+          "markClose": 313.55,
+          "volume": 0.168,
+          "volumeQuote": 52.70647,
+          "tradeCount": 17,
+          "isFinal": true
+        },
+        {
+          "time": 1796706000000,
+          "open": 314.04,
+          "high": 314.04,
+          "low": 313.84,
+          "close": 313.84,
+          "markOpen": 313.55,
+          "markHigh": 313.86,
+          "markLow": 313.55,
+          "markClose": 313.84,
+          "volume": 0.025,
+          "volumeQuote": 7.8484,
+          "tradeCount": 2,
+          "isFinal": false
+        }
+      ],
+      "page": {
+        "hasMore": false
+      }
+    },
+    "candles1m": {
+      "symbol": "AVGO",
+      "timeframe": "1m",
+      "from": 1796705481524,
+      "to": 1796706081524,
+      "bars": [
+        {
+          "time": 1796705520000,
+          "open": 313.71,
+          "high": 313.71,
+          "low": 313.71,
+          "close": 313.71,
+          "markOpen": 313.77,
+          "markHigh": 313.77,
+          "markLow": 313.66,
+          "markClose": 313.66,
+          "volume": 0.006,
+          "volumeQuote": 1.88226,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796705580000,
+          "open": 313.8,
+          "high": 313.8,
+          "low": 313.8,
+          "close": 313.8,
+          "markOpen": 313.66,
+          "markHigh": 313.72,
+          "markLow": 313.66,
+          "markClose": 313.72,
+          "volume": 0.014,
+          "volumeQuote": 4.3932,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796705640000,
+          "open": 313.68,
+          "high": 313.68,
+          "low": 313.68,
+          "close": 313.68,
+          "markOpen": 313.72,
+          "markHigh": 313.78,
+          "markLow": 313.68,
+          "markClose": 313.68,
+          "volume": 0.012,
+          "volumeQuote": 3.76416,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796705700000,
+          "open": 313.68,
+          "high": 313.84,
+          "low": 313.63,
+          "close": 313.63,
+          "markOpen": 313.68,
+          "markHigh": 313.69,
+          "markLow": 313.6,
+          "markClose": 313.63,
+          "volume": 0.023,
+          "volumeQuote": 7.21664,
+          "tradeCount": 2,
+          "isFinal": true
+        },
+        {
+          "time": 1796705760000,
+          "open": 313.49,
+          "high": 313.49,
+          "low": 313.49,
+          "close": 313.49,
+          "markOpen": 313.63,
+          "markHigh": 313.63,
+          "markLow": 313.49,
+          "markClose": 313.49,
+          "volume": 0.016,
+          "volumeQuote": 5.01584,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796705820000,
+          "open": 313.58,
+          "high": 313.58,
+          "low": 313.58,
+          "close": 313.58,
+          "markOpen": 313.49,
+          "markHigh": 313.58,
+          "markLow": 313.36,
+          "markClose": 313.58,
+          "volume": 0.011,
+          "volumeQuote": 3.44938,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796705880000,
+          "open": 313.5,
+          "high": 313.5,
+          "low": 313.5,
+          "close": 313.5,
+          "markOpen": 313.58,
+          "markHigh": 313.58,
+          "markLow": 313.5,
+          "markClose": 313.5,
+          "volume": 0.005,
+          "volumeQuote": 1.5675,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796705940000,
+          "open": 313.74,
+          "high": 313.74,
+          "low": 313.74,
+          "close": 313.74,
+          "markOpen": 313.5,
+          "markHigh": 313.6,
+          "markLow": 313.5,
+          "markClose": 313.55,
+          "volume": 0.012,
+          "volumeQuote": 3.76488,
+          "tradeCount": 1,
+          "isFinal": true
+        },
+        {
+          "time": 1796706000000,
+          "open": 314.04,
+          "high": 314.04,
+          "low": 314.04,
+          "close": 314.04,
+          "markOpen": 313.55,
+          "markHigh": 313.86,
+          "markLow": 313.55,
+          "markClose": 313.8,
+          "volume": 0.012,
+          "volumeQuote": 3.76848,
+          "tradeCount": 1,
+          "isFinal": true
+        }
+      ],
+      "page": {
+        "hasMore": false
+      }
+    }
+  },
+  "traderSnapshots": [
+    {
+      "label": "AVGO_ACTIVE_TRADER_1",
+      "address": "BdHBxJjFrR8Ra6wQfp3P5VyinXm7u2EcJ1CRwtN38BBA",
+      "slot": 478866147,
+      "accountState": "cold",
+      "takerFeeOverrideMultiplier": 0,
+      "makerFeeOverrideMultiplier": 1,
+      "subaccountCount": 61,
+      "avgoSubs": [
+        {
+          "subaccountIndex": 0,
+          "basePositionLots": -3,
+          "qtyAvgo": 0.003,
+          "signedQtyAvgo": -0.003,
+          "side": "SHORT",
+          "entryPriceUsd": 313.49,
+          "entryPriceTicks": 31349,
+          "positionValueUsd": -0.94152,
+          "initialMarginUsd": 0.094152,
+          "maintenanceMarginUsd": 0.047076,
+          "liquidationPriceUsd": 20023.6,
+          "liquidationPriceRaw": {
+            "value": 20023600,
+            "decimals": 3,
+            "ui": "20023.600"
+          },
+          "effectiveCollateralUsd": 72.601812,
+          "riskState": "healthy"
+        }
+      ]
+    },
+    {
+      "label": "AVGO_ACTIVE_TRADER_2",
+      "address": "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm",
+      "slot": 478866148,
+      "accountState": "cold",
+      "takerFeeOverrideMultiplier": 0,
+      "makerFeeOverrideMultiplier": 1,
+      "subaccountCount": 61,
+      "avgoSubs": [
+        {
+          "subaccountIndex": 0,
+          "basePositionLots": -10,
+          "qtyAvgo": 0.01,
+          "signedQtyAvgo": -0.01,
+          "side": "SHORT",
+          "entryPriceUsd": 314.04,
+          "entryPriceTicks": 31404,
+          "positionValueUsd": -3.1384,
+          "initialMarginUsd": 0.31384,
+          "maintenanceMarginUsd": 0.15692,
+          "liquidationPriceUsd": 6402.53,
+          "liquidationPriceRaw": {
+            "value": 6402530,
+            "decimals": 3,
+            "ui": "6402.530"
+          },
+          "effectiveCollateralUsd": 74.538528,
+          "riskState": "healthy"
+        }
+      ]
+    },
+    {
+      "label": "AVGO_ACTIVE_TRADER_3",
+      "address": "BJsbrDPdpxvzP35TYJ7gmrcumqxVSqwDeEb4Gg3aV4Ax",
+      "slot": 478866149,
+      "accountState": "cold",
+      "takerFeeOverrideMultiplier": 0,
+      "makerFeeOverrideMultiplier": 1,
+      "subaccountCount": 61,
+      "avgoSubs": [
+        {
+          "subaccountIndex": 0,
+          "basePositionLots": 12,
+          "qtyAvgo": 0.012,
+          "signedQtyAvgo": 0.012,
+          "side": "LONG",
+          "entryPriceUsd": 313.84,
+          "entryPriceTicks": 31384,
+          "positionValueUsd": 3.76608,
+          "initialMarginUsd": 0.376608,
+          "maintenanceMarginUsd": 0.188304,
+          "liquidationPriceUsd": null,
+          "liquidationPriceRaw": {
+            "value": -1,
+            "decimals": 0,
+            "ui": "-1"
+          },
+          "effectiveCollateralUsd": 77.126536,
+          "riskState": "healthy"
+        }
+      ]
+    },
+    {
+      "label": "AVGO_CLOSED_TRADER",
+      "address": "9neW5s72WUe4CvJH48eiB6FSwnJihFXJcvoH5inXjAxf",
+      "slot": 478866150,
+      "accountState": "cold",
+      "takerFeeOverrideMultiplier": 0.9,
+      "makerFeeOverrideMultiplier": 0.9,
+      "subaccountCount": 1,
+      "avgoSubs": []
+    },
+    {
+      "label": "UNINITIALIZED_ZERO_WALLET",
+      "address": "34juMmNUMbMYKCsD4rQgKXLYsn3jQtowfCoLCLfwFeWs",
+      "slot": 478866150,
+      "accountState": "uninitialized",
+      "takerFeeOverrideMultiplier": 1,
+      "makerFeeOverrideMultiplier": 1,
+      "subaccountCount": 0,
+      "avgoSubs": []
+    }
+  ]
+}

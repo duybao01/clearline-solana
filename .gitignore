@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.wrangler/
+dist/
+target/
+demo-build/
+*.mp4
+*.mov
+*.webm
+*.log
+*.keypair.json
+.devnet-keypair.json
+.qa-keypair.json
+.gas-keypair.json
+.program-keypair.json

@@ -1,0 +1,22 @@
+{
+  "name": "clearline-solana",
+  "version": "1.0.0",
+  "description": "ClearLine — Pre-Trade Catalyst Decision Engine (Hold / Trim L2 / Cover / Blend) for Phoenix Perpetuals x PREDICT pm-AMM on Solana",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "snapshot:step0": "node scripts/capture-step0.mjs",
+    "devnet:setup": "node scripts/setup-devnet-markets.cjs",
+    "devnet:short-lifecycle": "node scripts/run-short-lifecycle.cjs",
+    "verify:submission": "node scripts/verify-submission.mjs",
+    "deploy": "npx wrangler deploy"
+  },
+  "dependencies": {
+    "@anchor-lang/core": "^1.0.1",
+    "@pm-amm/sdk": "^0.2.0",
+    "@solana/spl-token": "^0.4.13",
+    "@solana/web3.js": "^1.98.0",
+    "bs58": "^6.0.0"
+  },
+  "license": "MIT"
+}
