@@ -238,6 +238,7 @@ export function verifySwapMessageBytes(messageBytes, expected) {
   let numIxs;
   [numIxs, pos] = readCompactU16(bytes, pos);
   let swapFound = null;
+  let swapCount = 0;
 
   for (let i = 0; i < numIxs; i++) {
     const progIdx = bytes[pos++];
@@ -254,11 +255,28 @@ export function verifySwapMessageBytes(messageBytes, expected) {
     const data = bytes.subarray(pos, pos + dataLen);
     pos += dataLen;
 
-    if (programId === PM_AMM_PROGRAM_ID) {
+    if (programId === "ComputeBudget111111111111111111111111111111") {
+      if (data.length !== 5 || data[0] !== 2) {
+        throw new Error("Only ComputeBudget SetComputeUnitLimit (tag 2) is allowed");
+      }
+      const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const units = dv.getUint32(1, true);
+      if (units === 0 || units > 1_400_000) throw new Error(`Invalid compute unit limit: ${units}`);
+    } else if (programId === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL") {
+      if (data.length !== 1 || data[0] !== 1) {
+        throw new Error("Only ATA CreateIdempotent ([1]) is allowed");
+      }
+      if (acctIndices[0] !== 0) {
+        throw new Error("ATA instruction payer must be fee payer (signer index 0)");
+      }
+    } else if (programId === PM_AMM_PROGRAM_ID) {
+      swapCount++;
+      if (swapCount > 1) throw new Error("Multiple pm-AMM instructions not allowed");
       if (data.length !== 25) throw new Error(`Unexpected pm-AMM ix data length: ${data.length}`);
       for (let d = 0; d < 8; d++) {
         if (data[d] !== SWAP_DISCRIMINATOR[d]) throw new Error("pm-AMM instruction is not swap");
       }
+      if (acctIndices[0] !== 0) throw new Error("Swap signer account must be fee payer (index 0)");
       const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const dirByte = data[8];
       const amountInRaw = BigInt(dv.getUint32(9, true)) | (BigInt(dv.getUint32(13, true)) << 32n);
@@ -276,12 +294,15 @@ export function verifySwapMessageBytes(messageBytes, expected) {
     }
   }
 
-  if (!swapFound) throw new Error("No GV1FMGHR::swap instruction found in transaction");
+  if (!swapFound || swapCount !== 1) throw new Error("Expected exactly 1 GV1FMGHR::swap instruction");
   if (expected.market && swapFound.market !== expected.market) {
     throw new Error(`Market mismatch: got ${swapFound.market}, expected ${expected.market}`);
   }
   if (expected.collateralMint && swapFound.collateralMint !== expected.collateralMint) {
     throw new Error(`Collateral mint mismatch: got ${swapFound.collateralMint}, expected ${expected.collateralMint}`);
+  }
+  if (expected.dirByte != null && swapFound.dirByte !== Number(expected.dirByte)) {
+    throw new Error(`Direction mismatch: got ${swapFound.dirByte}, expected ${expected.dirByte}`);
   }
   if (expected.amountInRaw != null && swapFound.amountInRaw !== String(expected.amountInRaw)) {
     throw new Error(`amountIn mismatch: got ${swapFound.amountInRaw}, expected ${expected.amountInRaw}`);

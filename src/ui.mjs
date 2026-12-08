@@ -454,6 +454,10 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
       return [val, pos];
     }
 
+    function escHtml(s) {
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
     // Client-side local verifier of raw Solana Legacy Message bytes BEFORE Ed25519 signing
     function verifySwapMessageLocal(messageBytes, expected) {
       let pos = 0;
@@ -472,6 +476,7 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
       let nIxs;
       [nIxs, pos] = readCompactU16(messageBytes, pos);
       let found = null;
+      let swapCount = 0;
       for (let i = 0; i < nIxs; i++) {
         const prog = keys[messageBytes[pos++]];
         if (!ALLOW_PROGS.has(prog)) throw new Error("Blocked non-allowlisted program: " + prog);
@@ -482,8 +487,17 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
         [dLen, pos] = readCompactU16(messageBytes, pos);
         const data = messageBytes.subarray(pos, pos + dLen);
         pos += dLen;
-        if (prog === PM_AMM_ID) {
-          if (data.length !== 25) throw new Error("Invalid pm-AMM ix length");
+        if (prog === "ComputeBudget111111111111111111111111111111") {
+          if (data.length !== 5 || data[0] !== 2) throw new Error("Unexpected ComputeBudget ix");
+          const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+          const units = dv.getUint32(1, true);
+          if (units === 0 || units > 1400000) throw new Error("ComputeBudget units out of range");
+        } else if (prog === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL") {
+          if (data.length !== 1 || data[0] !== 1 || aIdx[0] !== 0) throw new Error("Unexpected ATA instruction");
+        } else if (prog === PM_AMM_ID) {
+          swapCount++;
+          if (swapCount > 1) throw new Error("Multiple pm-AMM instructions blocked");
+          if (data.length !== 25 || aIdx[0] !== 0) throw new Error("Invalid pm-AMM ix shape");
           for (let k = 0; k < 8; k++) if (data[k] !== SWAP_DISC[k]) throw new Error("Not pm-AMM swap disc");
           const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
           const amt = BigInt(dv.getUint32(9, true)) | (BigInt(dv.getUint32(13, true)) << 32n);
@@ -491,10 +505,12 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
           found = { market: keys[aIdx[1]], collateralMint: keys[aIdx[2]], dirByte: data[8], amountInRaw: amt.toString(), minOutputRaw: minO.toString() };
         }
       }
-      if (!found) throw new Error("Missing GV1FMGHR::swap instruction");
-      if (found.market !== expected.market) throw new Error("Market PDA mismatch");
+      if (!found || swapCount !== 1) throw new Error("Expected exactly 1 GV1FMGHR::swap instruction");
+      if (found.market !== expected.market) throw new Error("Market PDA mismatch vs local selection");
       if (found.collateralMint !== expected.collateralMint) throw new Error("Collateral mint mismatch");
-      if (found.amountInRaw !== String(expected.amountInRaw)) throw new Error("amountInRaw mismatch");
+      if (found.dirByte !== expected.dirByte) throw new Error("Direction mismatch vs local selection");
+      if (found.amountInRaw !== String(expected.amountInRaw)) throw new Error("amountInRaw mismatch vs local input");
+      if (expected.mode === "normal" && BigInt(found.minOutputRaw) <= 0n) throw new Error("minOutputRaw must be positive");
       if (found.minOutputRaw !== String(expected.minOutputRaw)) throw new Error("minOutputRaw mismatch");
       return found;
     }
@@ -882,14 +898,19 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
         const j = await r.json();
         if (!r.ok || !j.ok) {
           logExec("Faucet returned HTTP " + r.status + ": " + (j.error || "failed") + (j.retryAfterSeconds ? " (retry in " + j.retryAfterSeconds + "s)" : ""));
-          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Faucet Notice (HTTP ' + r.status + '):</strong> ' + (j.error || "Rate-limited") + ' — You can retry shortly or inspect verified historical receipts on <a href="/proof">/proof</a>.</div>';
+          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Faucet Notice (HTTP ' + escHtml(r.status) + '):</strong> ' + escHtml(j.error || "Rate-limited") + ' — You can retry shortly or inspect verified historical receipts on <a href="/proof">/proof</a>.</div>';
           return;
         }
         const srcNote = j.source === "clearline_devnet_practice_reserve"
           ? " (ClearLine Devnet Practice Reserve — upstream PREDICT faucet hit 24h cap)"
-          : " (PREDICT Devnet Faucet)";
-        logExec("Faucet OK" + srcNote + ": +" + j.musdc.amount + " mUSDC (sig: " + (j.musdc.signature || "ok") + "). Reserve/Gas: " + JSON.stringify(j.gasDrip));
-        $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>Burner Funded on Solana Devnet' + srcNote + ':</strong> +' + j.musdc.amount + ' mUSDC' + (j.gasDrip?.sent && j.gasDrip.sol > 0 ? ' + ' + j.gasDrip.sol + ' SOL micro-gas' : '') + '. Wait ~2s for finality, then click Preview & Verify.</div>';
+          : j.source === "already_funded"
+            ? " (Burner already funded on Devnet; 0 new tokens sent)"
+            : " (PREDICT Devnet Faucet)";
+        logExec("Faucet OK" + srcNote + ": +" + j.musdc.amount + " mUSDC (sig: " + (j.musdc.signature || "none") + "). Reserve/Gas: " + JSON.stringify(j.gasDrip));
+        $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>Burner Status on Solana Devnet' + escHtml(srcNote) + ':</strong> '
+          + (j.musdc.amount > 0 ? '+' + escHtml(j.musdc.amount) + ' mUSDC' : 'Existing ' + escHtml(j.musdc.existingBalanceUi ?? 0) + ' mUSDC ready')
+          + (j.gasDrip?.sent && j.gasDrip.sol > 0 ? ' + ' + escHtml(j.gasDrip.sol) + ' SOL micro-gas' : '')
+          + '. Wait ~2s for finality, then click Preview & Verify.</div>';
         setTimeout(refreshBalances, 2500);
       } catch (err) {
         logExec("Faucet error: " + (err.message || err));
@@ -917,16 +938,21 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
         const j = await r.json();
         if (!r.ok || !j.ok) {
           logExec("Prepare blocked: " + (j.error || ("HTTP " + r.status)));
-          $("execReceiptWrap").innerHTML = '<div class="notice err">' + (j.error || "Prepare failed") + '</div>';
+          $("execReceiptWrap").innerHTML = '<div class="notice err">' + escHtml(j.error || "Prepare failed") + '</div>';
           return;
         }
         const msgBytes = b64ToBytes(j.messageBase64);
+        const expectedMarketPda = LIVE_MARKETS?.[marketKey]?.marketPda || j.preSignCard.marketPda;
+        const expectedDirByte = direction === "usdcToNo" ? 1 : 0;
+        const expectedAmountRaw = Math.round(amountInUsdc * 1e6);
         const verified = verifySwapMessageLocal(msgBytes, {
           signer: burner.pubkey,
-          market: j.preSignCard.marketPda,
-          collateralMint: j.preSignCard.collateralMint,
-          amountInRaw: j.preSignCard.amountInRaw,
+          market: expectedMarketPda,
+          collateralMint: MANIFEST.collateralMint,
+          dirByte: expectedDirByte,
+          amountInRaw: expectedAmountRaw,
           minOutputRaw: j.preSignCard.minOutputRaw,
+          mode,
         });
         pendingPrepared = { data: j, msgBytes, preparedAtMs: Date.now(), mode };
         const c = j.preSignCard;
@@ -998,34 +1024,41 @@ export function renderDeskPage(manifest, initialPayload, liveMarkets) {
             break;
           }
         }
-        const link = '<a href="https://solscan.io/tx/' + txSig + '?cluster=devnet" target="_blank" class="mono">' + txSig.slice(0, 16) + '…</a>';
-        if (pendingPrepared.mode === "test_6007") {
-          const errStr = JSON.stringify(txInfo?.meta?.err || "pending");
-          const ok6007 = errStr.includes("6007");
-          logExec("On-chain 6007 test confirmed: err=" + errStr);
-          $("execReceiptWrap").innerHTML = '<div class="notice ' + (ok6007 ? "ok" : "warn") + '"><strong>On-Chain 6007 Rejection Verified:</strong> ' + link + '<br/><span class="mono xs">meta.err = ' + errStr + ' · Token delta = 0 (mUSDC protected by on-chain min_output)</span></div>';
-        } else if (txInfo?.meta?.err) {
+        const link = '<a href="https://solscan.io/tx/' + encodeURIComponent(txSig) + '?cluster=devnet" target="_blank" class="mono">' + escHtml(txSig.slice(0, 16)) + '…</a>';
+        if (!txInfo || !txInfo.meta) {
+          logExec("UNCONFIRMED / PENDING: RPC did not return confirmed transaction metadata within 30s for " + txSig);
+          $("execReceiptWrap").innerHTML = '<div class="notice warn"><strong>Unconfirmed / Pending Receipt:</strong> ' + link + '<br/><span class="mono xs">Confirmed transaction metadata was not returned within 30s. Check Solscan before retrying.</span></div>';
+        } else if (pendingPrepared.mode === "test_6007") {
+          const errStr = JSON.stringify(txInfo.meta.err);
+          const ok6007 = Boolean(txInfo.meta.err && errStr.includes("6007"));
+          const pre = {}, post = {};
+          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === burner.pubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === burner.pubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          const zeroDelta = [...new Set([...Object.keys(pre), ...Object.keys(post)])].every((m) => (post[m] ?? 0n) === (pre[m] ?? 0n));
+          logExec("On-chain 6007 test confirmed: err=" + errStr + " zeroDelta=" + zeroDelta);
+          $("execReceiptWrap").innerHTML = '<div class="notice ' + (ok6007 && zeroDelta ? "ok" : "warn") + '"><strong>' + (ok6007 && zeroDelta ? "On-Chain 6007 Rejection Verified:" : "Unexpected 6007 Test Outcome:") + '</strong> ' + link + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · meta.err = ' + escHtml(errStr) + ' · zeroTokenDelta=' + escHtml(zeroDelta) + '</span></div>';
+        } else if (txInfo.meta.err) {
           logExec("TX failed on-chain: " + JSON.stringify(txInfo.meta.err));
-          $("execReceiptWrap").innerHTML = '<div class="notice err">Transaction failed on-chain: ' + link + ' · ' + JSON.stringify(txInfo.meta.err) + '</div>';
+          $("execReceiptWrap").innerHTML = '<div class="notice err">Transaction failed on-chain: ' + link + ' · ' + escHtml(JSON.stringify(txInfo.meta.err)) + '</div>';
         } else {
           // Compute exact token delta for burner
           const pre = {}, post = {};
-          for (const b of txInfo?.meta?.preTokenBalances || []) if (b.owner === burner.pubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
-          for (const b of txInfo?.meta?.postTokenBalances || []) if (b.owner === burner.pubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.preTokenBalances || []) if (b.owner === burner.pubkey) pre[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
+          for (const b of txInfo.meta.postTokenBalances || []) if (b.owner === burner.pubkey) post[b.mint] = BigInt(b.uiTokenAmount?.amount || "0");
           const deltas = [...new Set([...Object.keys(pre), ...Object.keys(post)])].map((m) => {
             const d = Number((post[m] ?? 0n) - (pre[m] ?? 0n)) / 1e6;
             const lbl = m === MANIFEST.collateralMint ? "mUSDC" : "Outcome Shares";
             return (d >= 0 ? "+" : "") + d.toFixed(6) + " " + lbl;
           }).join(" · ");
-          logExec("CONFIRMED Devnet Swap! TX=" + txSig + " · Deltas: " + deltas);
-          $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>CONFIRMED Live Devnet Swap!</strong> ' + link + '<br/><span class="mono xs">Slot ' + (txInfo?.slot ?? "—") + ' · Actual On-Chain Delta: ' + (deltas || "confirmed") + '</span></div>';
+          logExec("CONFIRMED Devnet Swap! TX=" + txSig + " · Slot=" + txInfo.slot + " · Deltas: " + deltas);
+          $("execReceiptWrap").innerHTML = '<div class="notice ok"><strong>CONFIRMED Live Devnet Swap!</strong> ' + link + '<br/><span class="mono xs">Slot ' + escHtml(txInfo.slot) + ' · Actual On-Chain Delta: ' + escHtml(deltas || "verified") + '</span></div>';
         }
         $("preSignCardWrap").style.display = "none";
         pendingPrepared = null;
         refreshBalances();
       } catch (err) {
         logExec("Broadcast error: " + (err.message || err));
-        $("execReceiptWrap").innerHTML = '<div class="notice err">Broadcast error: ' + (err.message || err) + '</div>';
+        $("execReceiptWrap").innerHTML = '<div class="notice err">Broadcast error: ' + escHtml(err.message || err) + '</div>';
       } finally {
         btn.disabled = false;
         btn.textContent = origLabel;

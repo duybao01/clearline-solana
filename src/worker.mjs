@@ -365,7 +365,7 @@ async function handleApiFaucet(request, env) {
     faucetData = { error: sanitizeError(err) };
   }
 
-  // 2. Check wallet balances and top up missing Devnet micro-SOL and/or fallback Devnet test mUSDC from ClearLine Practice Reserve
+  // 2. Fail-closed Devnet balance check before deciding reserve top-up
   let balLamports = 0;
   let balMusdcRaw = 0n;
   try {
@@ -373,18 +373,27 @@ async function handleApiFaucet(request, env) {
       devnetRpc(env, "getBalance", [wallet, { commitment: "confirmed" }]),
       devnetRpc(env, "getTokenAccountsByOwner", [wallet, { mint: MUSDC_MINT }, { encoding: "jsonParsed", commitment: "confirmed" }]),
     ]);
-    balLamports = Number(balRes?.value || 0);
+    balLamports = Number(balRes?.value ?? -1);
+    if (!Number.isFinite(balLamports) || balLamports < 0) throw new Error("Invalid balance response");
     for (const t of tokRes?.value || []) {
       balMusdcRaw += BigInt(t.account?.data?.parsed?.info?.tokenAmount?.amount || "0");
     }
-  } catch {
-    // proceed cautiously
+  } catch (err) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: "Unable to verify current Devnet wallet balances; failing closed before sending reserve funds.",
+        retryAfterSeconds: 15,
+        historicalReceiptsUrl: "/proof",
+      },
+      503,
+    );
   }
 
   const needSol = balLamports < MIN_SOL_SKIP_DRIP ? GAS_DRIP_LAMPORTS : 0;
   const needMusdc = !predictOk && balMusdcRaw < MIN_MUSDC_SKIP_DRIP ? RESERVE_MUSDC_DRIP_RAW : 0n;
 
-  let reserveDrip = { attempted: false, sent: false, reason: "not_needed" };
+  let reserveDrip = { attempted: false, sent: false, reason: "already_sufficient_balance" };
   if ((needSol > 0 || needMusdc > 0n) && env?.DEVNET_GAS_FUNDER_SECRET) {
     const now = Date.now();
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
@@ -395,6 +404,10 @@ async function handleApiFaucet(request, env) {
     } else if (ipHits.length >= 6) {
       reserveDrip = { attempted: true, sent: false, reason: "ip_rate_limited", retryAfterSeconds: Math.ceil((DRIP_IP_COOLDOWN_MS - (now - ipHits[0])) / 1000) };
     } else {
+      // Reserve cooldown slot BEFORE broadcast to prevent concurrent double-drip races inside isolate
+      dripWalletHistory.set(wallet, now);
+      ipHits.push(now);
+      dripIpHistory.set(ip, ipHits);
       try {
         const secretArr = JSON.parse(env.DEVNET_GAS_FUNDER_SECRET);
         const bh = await devnetRpc(env, "getLatestBlockhash", [{ commitment: "confirmed" }]);
@@ -406,9 +419,6 @@ async function handleApiFaucet(request, env) {
           recentBlockhash: bh.value.blockhash,
         });
         const sig = await devnetRpc(env, "sendTransaction", [signed.rawBase64, { encoding: "base64", preflightCommitment: "confirmed" }]);
-        dripWalletHistory.set(wallet, now);
-        ipHits.push(now);
-        dripIpHistory.set(ip, ipHits);
         reserveDrip = {
           attempted: true,
           sent: true,
@@ -419,9 +429,10 @@ async function handleApiFaucet(request, env) {
           funder: signed.funderPubkey,
           note: predictOk
             ? "Devnet-only micro-SOL gas top-up (PREDICT faucet SOL reserve was 0)."
-            : `Supplied from ClearLine Devnet Practice Reserve because upstream PREDICT faucet returned HTTP ${faucetStatus} (${faucetData?.error || "daily cap"}).`,
+            : `Supplied from ClearLine Devnet Practice Reserve because upstream PREDICT faucet returned HTTP ${faucetStatus}.`,
         };
       } catch (err) {
+        dripWalletHistory.delete(wallet);
         reserveDrip = { attempted: true, sent: false, reason: sanitizeError(err) };
       }
     }
@@ -432,7 +443,7 @@ async function handleApiFaucet(request, env) {
     return jsonResponse(
       {
         ok: false,
-        error: faucetData?.error || `PREDICT Devnet faucet returned HTTP ${faucetStatus} and ClearLine reserve was unavailable (${reserveDrip.reason}).`,
+        error: "Devnet faucet rate-limited or unavailable; wait and retry or inspect verified historical receipts on /proof.",
         upstreamStatus: faucetStatus,
         retryAfterSeconds: reserveDrip.retryAfterSeconds || Number(faucetData?.retryAfterSeconds || 60),
         historicalReceiptsUrl: "/proof",
@@ -441,16 +452,22 @@ async function handleApiFaucet(request, env) {
     );
   }
 
+  const fundingSource = predictOk
+    ? "predict_faucet_plus_gas_drip"
+    : reserveDrip.sent
+      ? "clearline_devnet_practice_reserve"
+      : "already_funded";
+
   return jsonResponse({
     ok: true,
     cluster: "devnet",
     wallet,
-    source: predictOk ? "predict_faucet_plus_gas_drip" : "clearline_devnet_practice_reserve",
+    source: fundingSource,
     musdc: {
-      amount: predictOk ? (faucetData.amount ?? 1000) : (reserveDrip.sent ? reserveDrip.musdcUi : Number(balMusdcRaw) / 1e6),
+      amount: predictOk ? (faucetData.amount ?? 1000) : (reserveDrip.sent ? reserveDrip.musdcUi : 0),
+      existingBalanceUi: Number(balMusdcRaw) / 1e6,
       signature: predictOk ? (faucetData.signature ?? null) : (reserveDrip.signature ?? null),
       upstreamStatus: faucetStatus,
-      upstreamError: predictOk ? null : (faucetData?.error || `HTTP ${faucetStatus}`),
     },
     gasDrip: reserveDrip,
   });
@@ -552,29 +569,54 @@ async function handleApiSwapPrepare(request, env) {
 }
 
 async function handleApiRpcProxy(request, env) {
+  let rawText;
+  try {
+    rawText = await request.text();
+    if (rawText.length > 12_288) {
+      return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "RPC payload exceeds 12KB limit" } }, 413);
+    }
+  } catch {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid request body" } }, 400);
+  }
   let body;
   try {
-    body = await request.json();
+    body = JSON.parse(rawText);
   } catch {
     return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
   }
   const method = body?.method;
   if (typeof method !== "string" || !ALLOWED_DEVNET_RPC_METHODS.has(method)) {
     return jsonResponse(
-      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32601, message: `Method '${method}' is not allowlisted on ClearLine Devnet proxy.` } },
+      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32601, message: "RPC method is not allowlisted on ClearLine Devnet proxy." } },
       403,
     );
   }
   const params = Array.isArray(body?.params) ? body.params : [];
+  if (params.length > 3) {
+    return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Too many RPC params" } }, 400);
+  }
+  if (method === "sendTransaction") {
+    if (typeof params[0] !== "string" || params[0].length === 0 || params[0].length > 4096) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid serialized transaction parameter" } }, 400);
+    }
+  } else if (method === "getBalance" || method === "getAccountInfo" || method === "getTokenAccountsByOwner") {
+    if (typeof params[0] !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(params[0])) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "Invalid Solana pubkey parameter" } }, 400);
+    }
+  } else if (method === "getSignatureStatuses") {
+    if (!Array.isArray(params[0]) || params[0].length === 0 || params[0].length > 5) {
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32602, message: "getSignatureStatuses accepts 1-5 signatures" } }, 400);
+    }
+  }
   try {
     const rpcBody = await devnetRpcRaw(env, method, params);
     if (rpcBody?.error) {
-      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: rpcBody.error.code ?? -32000, message: sanitizeError(rpcBody.error.message || JSON.stringify(rpcBody.error)), data: rpcBody.error.data ?? undefined } }, 200);
+      return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, error: { code: Number(rpcBody.error.code) || -32000, message: sanitizeError(rpcBody.error.message || "RPC error") } }, 200);
     }
     return jsonResponse({ jsonrpc: "2.0", id: body?.id ?? 1, result: rpcBody?.result }, 200);
   } catch (err) {
     return jsonResponse(
-      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32000, message: sanitizeError(err) } },
+      { jsonrpc: "2.0", id: body?.id ?? 1, error: { code: -32000, message: "Devnet RPC temporarily unavailable" } },
       502,
     );
   }

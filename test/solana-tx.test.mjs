@@ -44,9 +44,24 @@ test("buildUnsignedSwapTx produces verifiable GV1FMGHR::swap message bytes and c
         signer,
         market: marketPda,
         collateralMint: MUSDC_MINT,
+        dirByte: 0,
         amountInRaw: 2_000_000,
         minOutputRaw: 4_999_999,
       }),
     /minOutput mismatch/,
+  );
+
+  // Direction mismatch must throw (Audit #2 regression)
+  assert.throws(
+    () =>
+      verifySwapMessageBytes(built.messageBytes, {
+        signer,
+        market: marketPda,
+        collateralMint: MUSDC_MINT,
+        dirByte: 1,
+        amountInRaw: 2_000_000,
+        minOutputRaw: 4_800_000,
+      }),
+    /Direction mismatch/,
   );
 });
